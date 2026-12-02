@@ -1,26 +1,37 @@
 {
-  "version": "2.5.16",
-  "versionCode": 244,
+  "version": "2.5.17",
+  "versionCode": 245,
   "packageName": "me.rerere.rikkahub.st",
   "minAndroidSdk": 26,
-  "publishedAt": "2026-11-15T00:00:00Z",
+  "publishedAt": "2026-12-02T10:00:00Z",
   "artifactStatus": "READY",
-  "targetArtifactName": "rikkast-2.5.16-1115.apk",
-  "changelog": "1. 修复工具调用问题，移除 Python 3 的误导提示（应用内置 Python 3.12，在 workspace 里需要 Python 3 可开 VPN 让 AI 安装并写入记忆）2. 新增主动记忆提醒，支持自定义提醒提示词，优化记忆功能3. 修复一键导入助手只能选一个文件的问题4. 新增 rikkahub 备份兼容，可导入 rikkahub 备份包，但不支持 SSH 远程工作区",
+  "targetArtifactName": "rikkaST-2.5.17.apk",
+  "changelog": "1. 新增 WebView 面板展示方案开关（默认开），开启后助手每条回复由一个 WebView 宿主统一管理多面板，关闭后与之前版本一致 2. 设置-知识库新增本地 Embedding 自选模型，可下载默认模型或导入自己下载的模型 3. 可以导入 DeepSeek 官方 App 导出的聊天数据 4. 可以使用 DeepSeek 官方 ASR/TTS 5. 优化助手消息按段拆分气泡 6. 新增上游「富文本引擎」开关选项（默认关），位于 LaTeX 渲染选项附近 7. 新增导出「可以导入上游的备份包」，原理上可以支持上游的备份包 8. 备份包可选导出第三方插件 9. 优化助手管理页与扩展管理 UI 10. 优化消息结构预览功能 11. 对齐部分 SillyTavern 语义 12. 优化软件性能，降低负载",
   "downloads": [
     {
+      "name": "rikkaST-2.5.17.apk",
+      "url": "https://github.com/yufanx79-gif/rikkaST/releases/download/v2.5.17/rikkaST-2.5.17.apk",
+      "size": "69,885,471 bytes (约 66.6 MB)",
+      "abi": "arm64-v8a",
+      "sha256": "1ca3e5c848e233dc4394eec43efe295f86d5d3727ceb768104656919bcad5580",
+      "status": "ready",
+      "targetReleaseName": "v2.5.17",
+      "version": "2.5.17",
+      "versionCode": 245
+    }
+  ],
+  "historicalArtifacts": [
+    {
       "name": "rikkast-2.5.16-1115.apk",
+      "version": "2.5.16",
+      "versionCode": 244,
+      "status": "historical-reference",
       "url": "https://github.com/yufanx79-gif/rikkaST/releases/download/v2.5.16/rikkast-2.5.16-1115.apk",
       "size": "67,009,666 bytes (约 63.9 MB)",
       "abi": "arm64-v8a",
       "sha256": "f290b43a1268e8da29aa9fb9bcfa4315111d47fbb33dff879b5d15c185bba37f",
-      "status": "ready",
-      "targetReleaseName": "v2.5.16",
-      "version": "2.5.16",
-      "versionCode": 244
-    }
-  ],
-  "historicalArtifacts": [
+      "certificateSha256": "b01fb58500aa307fbba70a0c0f242d949b131435e81b16acbd3e5b365ee45748"
+    },
     {
       "name": "rikkaST-2.5.10-public-20261028.apk",
       "version": "2.5.10",
@@ -29,7 +40,8 @@
       "url": "https://github.com/yufanx79-gif/rikkaST/releases/download/v2.5.10-public-20261028/rikkaST-2.5.10-public-20261028.apk",
       "size": "66,957,418 bytes (约 67.0 MB)",
       "abi": "arm64-v8a",
-      "sha256": "15ea34ec705bbb5dd66d2715c20a764d88b9254acf4424cfb96932131400f56b"
+      "sha256": "15ea34ec705bbb5dd66d2715c20a764d88b9254acf4424cfb96932131400f56b",
+      "certificateSha256": "b01fb58500aa307fbba70a0c0f242d949b131435e81b16acbd3e5b365ee45748"
     },
     {
       "name": "rikkaST-2.5.10-public-20261027.apk",

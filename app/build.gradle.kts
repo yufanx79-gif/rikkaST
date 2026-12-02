@@ -57,8 +57,8 @@ android {
         applicationId = "me.rerere.rikkahub.st"  // 独立包名：可与官方 RikkaHub 共存，互不覆盖（debug 变体自动加 .debug 后缀）
         minSdk = 26
         targetSdk = 37
-        versionCode = 244 // 2.5.16-20261115：工具调用修复 + 主动记忆 + 一键导入 + rikkahub 备份兼容（> 243）
-        versionName = "2.5.16"
+        versionCode = 245 // 2.5.17：WebView 面板共享宿主开关 + 本地 Embedding 自选模型 + 上游备份兼容
+        versionName = "2.5.17"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
