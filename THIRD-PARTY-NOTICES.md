@@ -213,3 +213,15 @@ Chaquopy 在构建时从 PyPI 安装以下通用依赖（用于 `execute_python`
 `web-ui/` 是一个独立的 pnpm 项目；其 npm 依赖由 `package.json` / `pnpm-lock.yaml` 声明，构建时安装，**不随本仓库 vendored**。每个依赖保留其自身许可证。
 
 *本文件由项目维护者汇总。若发现遗漏或错误，欢迎提 Issue 更正。*
+
+### ONNX Runtime
+- Copyright (c) Microsoft Corporation
+- License: **MIT License**
+- Source: https://github.com/microsoft/onnxruntime
+- Note: 用于知识库本地离线语义向量化（ONNX 推理引擎）。
+
+### BGE-Small-ZH v1.5 (BAAI/bge-small-zh-v1.5)
+- Copyright (c) Beijing Academy of Artificial Intelligence (BAAI)
+- License: **MIT License**
+- Source: https://huggingface.co/BAAI/bge-small-zh-v1.5 (ONNX INT8 量化版参考 https://huggingface.co/Xenova/bge-small-zh-v1.5)
+- Note: 作为可选按需下载的本地中文向量模型提供（通过 GitHub Releases 附件分发，未打包进 APK）。

@@ -18,6 +18,7 @@ import kotlin.uuid.Uuid
  *   NATURAL → activateNaturalOrder；LIST → activateListOrder；
  *   POOLED → activatePooledOrder；MANUAL 且非用户输入 → shuffle 取 1
  * - talkativeness 掷骰（:1282-1288）：`talkativeness >= rollValue` 才入选；>0 才算 chatty
+ * - NATURAL bannedUser（:1246）：`!isUserInput && lastMessage && !lastMessage.is_user && lastMessage.name`
  */
 class GroupSpeakerSelectorTest {
 
@@ -79,7 +80,7 @@ class GroupSpeakerSelectorTest {
         val all = GroupSpeakerSelector.pickNatural(listOf(a, b, c), "", null, false)
         assertEquals(setOf(a.id, b.id, c.id), all.toSet())
 
-        // allowSelfResponses=false → 上一位发言者被 ban（对齐 ST bannedId）
+        // allowSelfResponses=false 且非用户输入 → 上一位发言者被 ban（对齐 ST bannedUser）
         val banned = GroupSpeakerSelector.pickNatural(listOf(a, b, c), "", b.id, false)
         assertEquals(setOf(a.id, c.id), banned.toSet())
         assertFalse(banned.contains(b.id))
@@ -87,6 +88,24 @@ class GroupSpeakerSelectorTest {
         // allowSelfResponses=true → 不 ban
         val allowed = GroupSpeakerSelector.pickNatural(listOf(a, b, c), "", b.id, true)
         assertEquals(setOf(a.id, b.id, c.id), allowed.toSet())
+    }
+
+    @Test
+    fun `NATURAL user input does not ban last speaker even when allowSelfResponses is false`() {
+        val alice = member("Alice", 0.0f)
+        val bob = member("Bob", 1.0f)
+        // 用户直接 @Alice 且上一条刚好是 Alice 发言：对齐 ST group-chats.js:1246，isUserInput=true 不应 ban Alice
+        val picked = GroupSpeakerSelector.pick(
+            strategy = GroupActivationStrategy.NATURAL,
+            members = listOf(alice, bob),
+            enabledMembers = listOf(alice, bob),
+            userInput = "Alice 你来回答一下",
+            lastSpeakerId = alice.id,
+            allowSelfResponses = false,
+            isUserInput = true,
+        )
+        assertTrue("用户输入时 @上一位发言者不应被 ban", picked.contains(alice.id))
+        assertTrue(picked.contains(bob.id))
     }
 
     @Test
@@ -252,16 +271,39 @@ class GroupSpeakerSelectorTest {
     // ==================== 统一入口 ====================
 
     @Test
-    fun `pick dispatches each strategy without throwing`() {
-        val a = member("A", 0.5f)
-        val b = member("B", 0.5f)
-        for (s in GroupActivationStrategy.entries) {
-            GroupSpeakerSelector.pick(
-                strategy = s,
-                members = listOf(a, b), enabledMembers = listOf(a, b),
-                userInput = "hello", lastSpeakerId = null,
-            )
-        }
-        assertTrue(true)
+    fun `pick dispatches each strategy with valid enabled subset`() {
+        val a = member("Alice", 0.5f)
+        val b = member("Bob", 0.5f)
+        val enabledIds = setOf(a.id, b.id)
+
+        val naturalRes = GroupSpeakerSelector.pick(
+            strategy = GroupActivationStrategy.NATURAL,
+            members = listOf(a, b), enabledMembers = listOf(a, b),
+            userInput = "hello", lastSpeakerId = null, isUserInput = true,
+        )
+        assertTrue("NATURAL must pick at least 1 enabled member", naturalRes.isNotEmpty())
+        assertTrue(naturalRes.all { it in enabledIds })
+
+        val listRes = GroupSpeakerSelector.pick(
+            strategy = GroupActivationStrategy.LIST,
+            members = listOf(a, b), enabledMembers = listOf(a, b),
+            userInput = "hello", lastSpeakerId = null, isUserInput = true,
+        )
+        assertEquals(listOf(a.id, b.id), listRes)
+
+        val pooledRes = GroupSpeakerSelector.pick(
+            strategy = GroupActivationStrategy.POOLED,
+            members = listOf(a, b), enabledMembers = listOf(a, b),
+            userInput = "hello", lastSpeakerId = null, isUserInput = true,
+        )
+        assertEquals(1, pooledRes.size)
+        assertTrue(pooledRes[0] in enabledIds)
+
+        val manualRes = GroupSpeakerSelector.pick(
+            strategy = GroupActivationStrategy.MANUAL,
+            members = listOf(a, b), enabledMembers = listOf(a, b),
+            userInput = "hello", lastSpeakerId = null, manualSpeakerId = null, isUserInput = true,
+        )
+        assertTrue("MANUAL with null manualSpeakerId on user input must return empty", manualRes.isEmpty())
     }
 }

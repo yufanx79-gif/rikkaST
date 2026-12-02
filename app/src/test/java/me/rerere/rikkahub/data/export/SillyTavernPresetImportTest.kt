@@ -497,9 +497,9 @@ class SillyTavernPresetImportTest {
             me.rerere.ai.ui.UIMessage.system("Mid-chat System Note"),
         )
         val processed = me.rerere.rikkahub.data.ai.applyPromptPostProcessing(rawMessages, "semi")
+        assertEquals(2, processed.size)
         assertEquals(MessageRole.SYSTEM, processed[0].role)
         assertEquals(MessageRole.USER, processed[1].role)
-        assertEquals(MessageRole.USER, processed[2].role)
 
         // 验证 buildPresetMergedCustomBodies 将预设采样器透传到 CustomBody
         val mergedBodies = me.rerere.rikkahub.data.ai.buildPresetMergedCustomBodies(emptyList(), emptyList(), cfg)

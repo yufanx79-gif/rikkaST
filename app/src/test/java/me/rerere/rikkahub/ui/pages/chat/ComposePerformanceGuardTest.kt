@@ -99,7 +99,7 @@ class ComposePerformanceGuardTest {
         )
         assertTrue(
             "自动跟随应改为「消息条数变化」驱动",
-            s.contains("LaunchedEffect(conversationUpdated.messageNodes.size)"),
+            s.contains("LaunchedEffect(conversationUpdated.messageNodes.size"),
         )
     }
 

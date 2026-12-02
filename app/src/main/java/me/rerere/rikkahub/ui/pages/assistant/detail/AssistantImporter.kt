@@ -42,6 +42,7 @@ import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.ToolPolicy
 import me.rerere.rikkahub.data.model.Lorebook
+import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.ai.core.MessageRole
@@ -67,6 +68,7 @@ import kotlin.uuid.Uuid
 data class TavernImportResult(
     val assistant: Assistant,
     val newLorebooks: List<Lorebook> = emptyList(),  // 从内嵌世界书创建的新Lorebook
+    val newQuickMessages: List<QuickMessage> = emptyList(),  // 从角色卡 extensions 提取的快速回复 (QR)
 )
 
 /**
@@ -244,7 +246,12 @@ private suspend fun importSelectedCards(
                         assets = assistant.tavernData?.assets.orEmpty(),
                     )
                 }
-                successes += TavernImportResult(assistant = assistant, newLorebooks = lorebooks)
+                val cardQrs = extractCardQuickReplies(assistant)
+                successes += TavernImportResult(
+                    assistant = assistant,
+                    newLorebooks = lorebooks,
+                    newQuickMessages = cardQrs,
+                )
             }
             .onFailure { e ->
                 e.printStackTrace()
@@ -1571,4 +1578,153 @@ internal fun ensureAssistantAvatarAlias(
             targetFile.writeBytes(bytes)
         }
     }
+}
+
+private val CARD_QR_EXTENSION_KEYS = listOf(
+    "quick_replies",
+    "quickReplies",
+    "quick_reply",
+    "quickReply",
+    "quick_reply_v2",
+    "quickReplyV2",
+    "qr",
+    "qrList",
+    "qr_list",
+    "qr_set",
+    "qrSet",
+)
+
+private fun parseQrBool(el: JsonElement?): Boolean =
+    el?.jsonPrimitiveOrNull?.contentOrNull?.toBooleanStrictOrNull() ?: false
+
+private fun parseQrItemObj(obj: JsonObject, setName: String, setEnabled: Boolean): QuickMessage? {
+    val label = obj["label"]?.jsonPrimitiveOrNull?.contentOrNull
+        ?: obj["title"]?.jsonPrimitiveOrNull?.contentOrNull
+        ?: obj["name"]?.jsonPrimitiveOrNull?.contentOrNull
+        ?: ""
+    val value = obj["message"]?.jsonPrimitiveOrNull?.contentOrNull
+        ?: obj["value"]?.jsonPrimitiveOrNull?.contentOrNull
+        ?: obj["content"]?.jsonPrimitiveOrNull?.contentOrNull
+        ?: ""
+    if (label.isBlank() && value.isBlank()) return null
+    val onStartup = parseQrBool(obj["executeOnStartup"])
+    val onUser = parseQrBool(obj["executeOnUser"])
+    val onAi = parseQrBool(obj["executeOnAi"])
+    val onChatChange = parseQrBool(obj["executeOnChatChange"])
+    val onGroup = parseQrBool(obj["executeOnGroupMemberDraft"])
+    val autoId = obj["automationId"]?.jsonPrimitiveOrNull?.contentOrNull.orEmpty()
+    val isHidden = parseQrBool(obj["isHidden"]) || parseQrBool(obj["hidden"])
+    val ctxMenu = !(obj["contextList"] as? JsonArray).isNullOrEmpty()
+    return QuickMessage(
+        title = label.ifBlank { value.take(24) },
+        content = value,
+        autoExecute = onStartup || onUser || onAi,
+        setName = setName,
+        setEnabled = setEnabled,
+        automationId = autoId,
+        executeOnStartup = onStartup,
+        executeOnUser = onUser,
+        executeOnAi = onAi,
+        executeOnChatChange = onChatChange,
+        executeOnGroupMemberDraft = onGroup,
+        contextMenu = ctxMenu,
+        hidden = isHidden,
+    )
+}
+
+private fun collectQuickRepliesFromElement(
+    element: JsonElement?,
+    defaultSetName: String,
+    defaultSetEnabled: Boolean,
+    out: MutableList<QuickMessage>,
+) {
+    if (element == null) return
+    when (element) {
+        is kotlinx.serialization.json.JsonPrimitive -> {
+            val raw = element.contentOrNull?.trim().orEmpty()
+            if (raw.startsWith("{") || raw.startsWith("[")) {
+                runCatching { Json.parseToJsonElement(raw) }.getOrNull()?.let { parsed ->
+                    collectQuickRepliesFromElement(parsed, defaultSetName, defaultSetEnabled, out)
+                }
+            }
+        }
+        is JsonArray -> {
+            element.forEach { child ->
+                collectQuickRepliesFromElement(child, defaultSetName, defaultSetEnabled, out)
+            }
+        }
+        is JsonObject -> {
+            val setName = element["name"]?.jsonPrimitiveOrNull?.contentOrNull
+                ?.takeIf { it.isNotBlank() } ?: defaultSetName
+            val disabled = parseQrBool(element["disable"]) || parseQrBool(element["disabled"])
+            val enabled = defaultSetEnabled && !disabled
+
+            var matchedContainer = false
+            (element["qrList"] as? JsonArray)?.let { arr ->
+                matchedContainer = true
+                arr.forEach { item ->
+                    (item as? JsonObject)?.let { parseQrItemObj(it, setName, enabled)?.let(out::add) }
+                }
+            }
+            (element["sets"] as? JsonObject)?.let { setsObj ->
+                matchedContainer = true
+                setsObj.forEach { (k, v) ->
+                    collectQuickRepliesFromElement(v, k.ifBlank { setName }, enabled, out)
+                }
+            }
+            (element["sets"] as? JsonArray)?.let { setsArr ->
+                matchedContainer = true
+                setsArr.forEach { v -> collectQuickRepliesFromElement(v, setName, enabled, out) }
+            }
+            for (nestedKey in listOf("quick_replies", "quickReplies", "list", "items")) {
+                element[nestedKey]?.let { nested ->
+                    matchedContainer = true
+                    collectQuickRepliesFromElement(nested, setName, enabled, out)
+                }
+            }
+            if (!matchedContainer) {
+                parseQrItemObj(element, defaultSetName, defaultSetEnabled)?.let(out::add)
+            }
+        }
+    }
+}
+
+/**
+ * 从角色卡 `data.extensions` 提取内嵌快速回复（Quick Replies / QR）。
+ * 兼容 ST 常见内嵌形态：quick_replies / quickReplies / quickReplyV2 / qr / qrList / qr_set 及字符串化 JSON。
+ */
+internal fun parseCardQuickReplies(
+    extensions: JsonObject?,
+    cardName: String = "",
+): List<QuickMessage> {
+    if (extensions == null) return emptyList()
+    val defaultSet = cardName.takeIf { it.isNotBlank() } ?: "Card QR"
+    val out = mutableListOf<QuickMessage>()
+    for (key in CARD_QR_EXTENSION_KEYS) {
+        val el = extensions[key] ?: continue
+        collectQuickRepliesFromElement(el, defaultSet, true, out)
+    }
+    return out.distinctBy { it.title to it.content }
+}
+
+/** 从已解析的 Assistant（优先 extensionsRaw，回退 extensions Map）提取角色卡内嵌 QR。 */
+internal fun extractCardQuickReplies(assistant: Assistant): List<QuickMessage> {
+    val tav = assistant.tavernData ?: return emptyList()
+    val rawObj = tav.extensionsRaw.takeIf { it.isNotBlank() }?.let { raw ->
+        runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull()
+    }
+    val merged = linkedMapOf<String, JsonElement>()
+    tav.extensions.forEach { (k, v) ->
+        if (k.isNotBlank()) {
+            val trimmed = v.trim()
+            merged[k] = if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                runCatching { Json.parseToJsonElement(trimmed) }.getOrElse { kotlinx.serialization.json.JsonPrimitive(v) }
+            } else {
+                kotlinx.serialization.json.JsonPrimitive(v)
+            }
+        }
+    }
+    rawObj?.forEach { (k, v) -> merged[k] = v }
+    if (merged.isEmpty()) return emptyList()
+    return parseCardQuickReplies(JsonObject(merged), assistant.name)
 }

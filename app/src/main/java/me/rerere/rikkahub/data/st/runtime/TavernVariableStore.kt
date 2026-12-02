@@ -14,6 +14,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import me.rerere.rikkahub.data.st.macro.JsNumberNormalizer
 
@@ -23,11 +24,13 @@ import me.rerere.rikkahub.data.st.macro.JsNumberNormalizer
  * 作用域对齐 SillyTavern：
  * - global → `extension_settings.variables.global`
  * - chat   → `chat_metadata.variables`（键为 conversationId）
- * - message 级（`chat[i].variables[swipe]`）由消息桥在 JS 侧按只读视图提供。
+ * - scoped → `char:<id>` / `preset:<name>` / `script:<id>` 等独立隔离存储
+ * - message 级（`chat[i].variables[swipe]`）由消息桥按楼层与 swipe 索引对齐透传。
  *
  * 形态为 JSON 树（支持嵌套对象/数组，JSON Patch 可作用于任意路径），
- * 内存同步读写（宏引擎/输出变压器直接调用）+ 去抖异步落盘
- * （`filesDir/st_runtime/vars.json`）。
+ * 内存同步读写（宏引擎/输出变压器直接调用）+ 800ms 真正去抖异步串行落盘
+ * （`filesDir/st_runtime/vars.json`）。磁盘 I/O 仅持有独立 `fileWriteLock`，
+ * 绝不在持有内存 `lock` 期间阻塞并发读，且排空循环确保 I/O 窗口内的新写零丢失。
  */
 object TavernVariableStore {
     private val json = Json { ignoreUnknownKeys = true }
@@ -36,8 +39,10 @@ object TavernVariableStore {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
+    private val fileWriteLock = Any()
 
     @Volatile private var appContext: Context? = null
+    @Volatile private var testFileOverride: File? = null
     @Volatile private var loaded = false
     @Volatile private var dirty = false
     private var flushJob: Job? = null
@@ -49,6 +54,7 @@ object TavernVariableStore {
     /** 记录已在运行时同步/初始化过的会话与全局标志，以及显式删除墓碑，防止从旧 Settings 快照复活已删除变量 */
     private val initializedChats = linkedSetOf<String>()
     @Volatile private var globalInitialized = false
+    @Volatile private var legacyImported = false
     private val deletedChatKeys = linkedMapOf<String, LinkedHashSet<String>>()
     private val deletedGlobalKeys = linkedSetOf<String>()
 
@@ -66,6 +72,9 @@ object TavernVariableStore {
     private fun varsFile(context: Context): File =
         File(context.filesDir, "st_runtime/vars.json")
 
+    private fun resolveVarsFile(): File? =
+        testFileOverride ?: appContext?.let { varsFile(it) }
+
     // ==================== 生命周期 ====================
 
     fun ensureInitialized(context: Context) {
@@ -73,22 +82,50 @@ object TavernVariableStore {
         synchronized(lock) {
             if (loaded) return
             appContext = context.applicationContext
-            runCatching { loadLocked(context.applicationContext) }
+            runCatching { loadLocked(varsFile(context.applicationContext)) }
                 .onFailure { dirty = false }
             loaded = true
         }
     }
 
-    private fun loadLocked(context: Context) {
-        val f = varsFile(context)
+    /** 仅用于 JVM 单测：绑定临时落盘文件并执行真实加载，无需 Android Context。 */
+    internal fun initWithFileForTest(file: File) {
+        synchronized(lock) {
+            flushJob?.cancel()
+            flushJob = null
+            chats.clear()
+            global.clear()
+            scoped.clear()
+            messageVars.clear()
+            initializedChats.clear()
+            globalInitialized = false
+            legacyImported = false
+            deletedChatKeys.clear()
+            deletedGlobalKeys.clear()
+            dirty = false
+            testFileOverride = file
+            runCatching { loadLocked(file) }
+                .onFailure { dirty = false }
+            loaded = true
+        }
+    }
+
+    private fun loadLocked(f: File) {
         if (!f.exists()) return
         val root = json.parseToJsonElement(f.readText()) as? JsonObject ?: return
-        (root["global"] as? JsonObject)?.forEach { (k, v) -> global[k] = v }
+        // 既有 vars.json（含升级前无 legacyImported 字段的旧文件）均视为已完成旧 Settings 迁移，
+        // 防止冷启动重复 importLegacy 复活已删除变量或已删除会话。
+        legacyImported = (root["legacyImported"] as? JsonPrimitive)?.booleanOrNull ?: true
+        (root["global"] as? JsonObject)?.let { globalObj ->
+            globalInitialized = true
+            globalObj.forEach { (k, v) -> global[k] = v }
+        }
         (root["chats"] as? JsonObject)?.forEach { (chatKey, tree) ->
             val obj = tree as? JsonObject ?: return@forEach
             val map = linkedMapOf<String, JsonElement>()
             obj.forEach { (k, v) -> map[k] = v }
             chats[chatKey] = map
+            initializedChats.add(chatKey)
         }
         (root["scoped"] as? JsonObject)?.forEach { (scopeKey, tree) ->
             val obj = tree as? JsonObject ?: return@forEach
@@ -101,21 +138,28 @@ object TavernVariableStore {
         }
     }
 
-    /** App 启动迁移：把旧宏变量（Settings.macroGlobalVariables/macroChatVariables）合并进树。 */
+    /** App 启动迁移：把旧宏变量（Settings.macroGlobalVariables/macroChatVariables）合并进树（仅执行一次，落盘标记防冷启动复活）。 */
     fun importLegacy(legacyGlobal: Map<String, String>, legacyChats: Map<String, Map<String, String>>) {
         synchronized(lock) {
+            if (legacyImported) return
             legacyGlobal.forEach { (k, v) ->
-                if (!global.containsKey(k)) global[k] = JsonPrimitive(v)
+                if (!global.containsKey(k) && k !in deletedGlobalKeys) global[k] = JsonPrimitive(v)
             }
             legacyChats.forEach { (chatKey, vars) ->
+                val deletedKeys = deletedChatKeys[chatKey]
                 val map = chats.getOrPut(chatKey) { linkedMapOf() }
                 vars.forEach { (k, v) ->
-                    if (!map.containsKey(k)) map[k] = JsonPrimitive(v)
+                    if (!map.containsKey(k) && deletedKeys?.contains(k) != true) map[k] = JsonPrimitive(v)
                 }
+                initializedChats.add(chatKey)
             }
+            legacyImported = true
+            globalInitialized = true
             if (legacyGlobal.isNotEmpty() || legacyChats.isNotEmpty()) markDirtyLocked()
         }
     }
+
+    fun isLegacyImported(): Boolean = synchronized(lock) { legacyImported }
 
     // ==================== 读（返回副本，树只读语义） ====================
 
@@ -139,6 +183,7 @@ object TavernVariableStore {
 
     fun replaceMessageVars(chatKey: String, element: JsonElement) = synchronized(lock) {
         messageVars[chatKey] = element
+        _mutationVersion.incrementAndGet()
         markDirtyLocked()
     }
 
@@ -147,21 +192,27 @@ object TavernVariableStore {
         chats[chatKey]?.mapValues { (_, v) -> stringify(v) } ?: emptyMap()
     }
 
-    fun isGlobalInitialized(): Boolean = synchronized(lock) { globalInitialized }
+    fun isGlobalInitialized(): Boolean = synchronized(lock) { globalInitialized || legacyImported }
 
-    fun isChatInitialized(chatKey: String): Boolean = synchronized(lock) { chatKey in initializedChats }
+    fun isChatInitialized(chatKey: String): Boolean = synchronized(lock) { legacyImported || chatKey in initializedChats }
 
     fun isDeleted(chatKey: String?, name: String): Boolean = synchronized(lock) {
         if (chatKey == null) name in deletedGlobalKeys else deletedChatKeys[chatKey]?.contains(name) == true
     }
 
     fun clearForTest() = synchronized(lock) {
+        flushJob?.cancel()
+        flushJob = null
+        testFileOverride = null
+        loaded = false
+        dirty = false
         chats.clear()
         global.clear()
         scoped.clear()
         messageVars.clear()
         initializedChats.clear()
         globalInitialized = false
+        legacyImported = false
         deletedChatKeys.clear()
         deletedGlobalKeys.clear()
         _mutationVersion.incrementAndGet()
@@ -171,6 +222,8 @@ object TavernVariableStore {
 
     fun replaceGlobal(obj: JsonObject) = synchronized(lock) {
         globalInitialized = true
+        val removedKeys = global.keys - obj.keys
+        deletedGlobalKeys.addAll(removedKeys)
         global.clear()
         obj.forEach { (k, v) ->
             if (global.size < MAX_KEYS_PER_SCOPE) {
@@ -184,6 +237,11 @@ object TavernVariableStore {
 
     fun replaceChat(chatKey: String, obj: JsonObject) = synchronized(lock) {
         initializedChats.add(chatKey)
+        val oldKeys = chats[chatKey]?.keys.orEmpty()
+        val removedKeys = oldKeys - obj.keys
+        if (removedKeys.isNotEmpty()) {
+            deletedChatKeys.getOrPut(chatKey) { linkedSetOf() }.addAll(removedKeys)
+        }
         val map = linkedMapOf<String, JsonElement>()
         obj.forEach { (k, v) -> if (map.size < MAX_KEYS_PER_SCOPE) map[k] = v }
         chats[chatKey] = map
@@ -206,10 +264,70 @@ object TavernVariableStore {
     fun mutateChat(chatKey: String, block: (MutableMap<String, JsonElement>) -> Unit) = synchronized(lock) {
         initializedChats.add(chatKey)
         val map = chats.getOrPut(chatKey) { linkedMapOf() }
+        val beforeKeys = map.keys.toSet()
         block(map)
         while (map.size > MAX_KEYS_PER_SCOPE) {
             map.remove(map.keys.first())
         }
+        val removedKeys = beforeKeys - map.keys
+        if (removedKeys.isNotEmpty()) {
+            deletedChatKeys.getOrPut(chatKey) { linkedSetOf() }.addAll(removedKeys)
+        }
+        deletedChatKeys[chatKey]?.removeAll(map.keys)
+        _mutationVersion.incrementAndGet()
+        markDirtyLocked()
+    }
+
+    /**
+     * 克隆会话变量与消息级变量到新分支/书签会话。
+     *
+     * @param maxMessageCount 可选消息楼层上限（在中间楼层 fork/checkpoint 时传 `targetNodeIndex + 1`，
+     *   同步截断 `messageVars` 数组，防止被截断后续楼层的消息变量错位带入新会话）。
+     */
+    fun cloneChat(
+        sourceChatKey: String,
+        targetChatKey: String,
+        maxMessageCount: Int? = null,
+    ) = synchronized(lock) {
+        if (sourceChatKey == targetChatKey) return@synchronized
+        deletedChatKeys.remove(targetChatKey)
+        val srcVars = chats[sourceChatKey]
+        if (srcVars != null) {
+            chats[targetChatKey] = LinkedHashMap(srcVars)
+            initializedChats.add(targetChatKey)
+        }
+        val srcMsgVars = messageVars[sourceChatKey]
+        if (srcMsgVars != null) {
+            messageVars[targetChatKey] = if (maxMessageCount != null && srcMsgVars is JsonArray) {
+                JsonArray(srcMsgVars.take(maxMessageCount.coerceAtLeast(0)))
+            } else {
+                srcMsgVars
+            }
+        }
+        if (srcVars != null || srcMsgVars != null) {
+            _mutationVersion.incrementAndGet()
+            markDirtyLocked()
+        }
+    }
+
+    /** 删除指定楼层对应的消息级变量条目（供原生 UI 删楼与 JS 删楼保持索引对齐）。 */
+    fun trimMessageVarAt(chatKey: String, nodeIndex: Int) = synchronized(lock) {
+        val existing = messageVars[chatKey] as? JsonArray ?: return@synchronized
+        if (nodeIndex !in existing.indices) return@synchronized
+        messageVars[chatKey] = JsonArray(existing.filterIndexed { idx, _ -> idx != nodeIndex })
+        _mutationVersion.incrementAndGet()
+        markDirtyLocked()
+    }
+
+    /** 删除指定楼层下单个 swipe 对应的消息级变量条目（供 `swipeDeleteNode` 保持 swipe 索引对齐）。 */
+    fun removeMessageSwipeVarAt(chatKey: String, nodeIndex: Int, swipeIndex: Int) = synchronized(lock) {
+        val existing = messageVars[chatKey] as? JsonArray ?: return@synchronized
+        if (nodeIndex !in existing.indices) return@synchronized
+        val nodeSwipes = existing[nodeIndex] as? JsonArray ?: return@synchronized
+        if (swipeIndex !in nodeSwipes.indices) return@synchronized
+        val updatedSwipes = JsonArray(nodeSwipes.filterIndexed { idx, _ -> idx != swipeIndex })
+        val updatedAll = existing.mapIndexed { idx, el -> if (idx == nodeIndex) updatedSwipes else el }
+        messageVars[chatKey] = JsonArray(updatedAll)
         _mutationVersion.incrementAndGet()
         markDirtyLocked()
     }
@@ -217,8 +335,11 @@ object TavernVariableStore {
     fun removeChat(chatKey: String) = synchronized(lock) {
         initializedChats.remove(chatKey)
         deletedChatKeys.remove(chatKey)
-        if (chats.remove(chatKey) != null) markDirtyLocked()
-        messageVars.remove(chatKey)
+        val removedVars = chats.remove(chatKey) != null
+        val removedMsgVars = messageVars.remove(chatKey) != null
+        if (removedVars || removedMsgVars) {
+            markDirtyLocked()
+        }
         _mutationVersion.incrementAndGet()
     }
 
@@ -244,11 +365,16 @@ object TavernVariableStore {
 
     fun macroSet(chatKey: String?, name: String, value: String) = synchronized(lock) {
         if (chatKey == null) {
+            globalInitialized = true
             deletedGlobalKeys.remove(name)
         } else {
+            initializedChats.add(chatKey)
             deletedChatKeys[chatKey]?.remove(name)
         }
         val map = if (chatKey == null) global else chats.getOrPut(chatKey) { linkedMapOf() }
+        if (map.size >= MAX_KEYS_PER_SCOPE && !map.containsKey(name)) {
+            map.remove(map.keys.first())
+        }
         map[name] = JsonPrimitive(value)
         _mutationVersion.incrementAndGet()
         markDirtyLocked()
@@ -256,9 +382,11 @@ object TavernVariableStore {
 
     fun macroDelete(chatKey: String?, name: String) = synchronized(lock) {
         if (chatKey == null) {
+            globalInitialized = true
             deletedGlobalKeys.add(name)
             global.remove(name)
         } else {
+            initializedChats.add(chatKey)
             deletedChatKeys.getOrPut(chatKey) { linkedSetOf() }.add(name)
             chats[chatKey]?.remove(name)
         }
@@ -273,11 +401,16 @@ object TavernVariableStore {
     /** 对齐 ST add（与 InMemoryMacroVariableStore.addImpl 完全一致）：数组 push；纯数字相加；否则字符串拼接。 */
     fun macroAdd(chatKey: String?, name: String, value: String): String = synchronized(lock) {
         if (chatKey == null) {
+            globalInitialized = true
             deletedGlobalKeys.remove(name)
         } else {
+            initializedChats.add(chatKey)
             deletedChatKeys[chatKey]?.remove(name)
         }
         val map = if (chatKey == null) global else chats.getOrPut(chatKey) { linkedMapOf() }
+        if (map.size >= MAX_KEYS_PER_SCOPE && !map.containsKey(name)) {
+            map.remove(map.keys.first())
+        }
         val result = computeAdd(map[name], value)
         map[name] = result
         _mutationVersion.incrementAndGet()
@@ -334,43 +467,70 @@ object TavernVariableStore {
 
     private fun markDirtyLocked() {
         dirty = true
-        val ctx = appContext ?: return
-        if (flushJob?.isActive == true) return
+        if (resolveVarsFile() == null) return
+        // 真正 800ms 去抖：取消尚未触发的旧延时任务重新计时；
+        // 若已有 writeNow 正在写盘，其外层排空循环在释放锁后会再次检查 dirty 并续写，零丢写。
+        flushJob?.cancel()
         flushJob = scope.launch {
             delay(FLUSH_DEBOUNCE_MS)
-            runCatching { writeNow(ctx) }
+            runCatching { writeNow() }
         }
     }
 
     /** 立即落盘（生成结束等关键节点可主动调用）。 */
     fun flushNow() {
-        val ctx = appContext ?: return
-        scope.launch { runCatching { writeNow(ctx) } }
+        if (resolveVarsFile() == null) return
+        synchronized(lock) {
+            flushJob?.cancel()
+            flushJob = null
+        }
+        scope.launch { runCatching { writeNow() } }
     }
 
-    private fun writeNow(context: Context) {
-        val payload: String
+    /** 仅用于 JVM 单测：同步阻塞排空落盘，验证原子文件写入与并发零丢写。 */
+    internal fun flushNowBlockingForTest() {
         synchronized(lock) {
-            if (!dirty) return
-            val root = JsonObject(
-                mapOf(
-                    "version" to JsonPrimitive(1),
-                    "global" to JsonObject(global.toMap()),
-                    "chats" to JsonObject(chats.mapValues { (_, v) -> JsonObject(v.toMap()) }),
-                    "scoped" to JsonObject(scoped.mapValues { (_, v) -> JsonObject(v.toMap()) }),
-                    "messageVars" to JsonObject(messageVars.toMap()),
-                )
-            )
-            payload = json.encodeToString(JsonObject.serializer(), root)
-            dirty = false
+            flushJob?.cancel()
+            flushJob = null
         }
-        val f = varsFile(context)
-        f.parentFile?.mkdirs()
-        val tmp = File(f.parentFile, "${f.name}.tmp")
-        tmp.writeText(payload)
-        if (!tmp.renameTo(f)) {
-            f.writeText(payload)
-            tmp.delete()
+        writeNow()
+    }
+
+    private fun writeNow() {
+        val f = resolveVarsFile() ?: return
+        synchronized(fileWriteLock) {
+            while (true) {
+                val payload: String = synchronized(lock) {
+                    if (!dirty) return
+                    val root = JsonObject(
+                        mapOf(
+                            "version" to JsonPrimitive(1),
+                            "legacyImported" to JsonPrimitive(legacyImported),
+                            "global" to JsonObject(global.toMap()),
+                            "chats" to JsonObject(chats.mapValues { (_, v) -> JsonObject(v.toMap()) }),
+                            "scoped" to JsonObject(scoped.mapValues { (_, v) -> JsonObject(v.toMap()) }),
+                            "messageVars" to JsonObject(messageVars.toMap()),
+                        )
+                    )
+                    dirty = false
+                    json.encodeToString(JsonObject.serializer(), root)
+                }
+                // 磁盘 I/O 完全脱离内存 lock，不阻塞主线程/Bridge 线程并发读；失败时恢复 dirty 标记以便重试
+                try {
+                    f.parentFile?.mkdirs()
+                    val tmp = File(f.parentFile, "${f.name}.tmp")
+                    tmp.writeText(payload)
+                    if (!tmp.renameTo(f)) {
+                        f.writeText(payload)
+                        tmp.delete()
+                    }
+                } catch (t: Throwable) {
+                    synchronized(lock) { dirty = true }
+                    throw t
+                }
+                val stillDirty = synchronized(lock) { dirty }
+                if (!stillDirty) return
+            }
         }
     }
 }

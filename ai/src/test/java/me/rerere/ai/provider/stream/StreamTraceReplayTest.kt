@@ -411,6 +411,7 @@ class StreamTraceReplayTest {
                         put("title", annotation.title)
                         put("url", annotation.url)
                     })
+                else -> Unit
                 }
             }
         }

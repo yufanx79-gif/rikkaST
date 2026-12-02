@@ -173,15 +173,16 @@ class RegexScriptEngineTest {
     // ==================== getRegexedString 过滤矩阵 ====================
 
     @Test
-    fun `plain script applies on both channels`() {
+    fun `non-ephemeral script applies only on persisted channel and skips display or prompt channels`() {
         val s = script("a", "b")
+        // 对齐 ST engine.js:357：非临时脚本仅在 !isMarkdown && !isPrompt 落盘通道生效，防止双执行
         assertEquals("b", RegexScriptEngine.getRegexedString("a", listOf(s), RegexPlacement.AI_OUTPUT))
         assertEquals(
-            "b",
+            "a",
             RegexScriptEngine.getRegexedString("a", listOf(s), RegexPlacement.AI_OUTPUT, isMarkdown = true),
         )
         assertEquals(
-            "b",
+            "a",
             RegexScriptEngine.getRegexedString("a", listOf(s), RegexPlacement.AI_OUTPUT, isPrompt = true),
         )
     }

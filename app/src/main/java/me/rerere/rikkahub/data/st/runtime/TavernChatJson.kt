@@ -19,6 +19,7 @@ import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
+import me.rerere.rikkahub.data.model.checkpointLink
 import me.rerere.rikkahub.data.model.isHidden
 import me.rerere.rikkahub.data.model.toMessageNode
 import me.rerere.rikkahub.data.model.withHidden
@@ -66,6 +67,7 @@ internal object TavernChatJsonCache {
         val isHidden: Boolean,
         val speakerName: String,
         val altGreetingCount: Int,
+        val checkpointLinkId: String?,
     )
 
     private val lock = Any()
@@ -96,6 +98,7 @@ internal object TavernChatJsonCache {
             node.messages.map { it.toText() }
         }
         val sendDate = current.createdAt.toString()
+        val checkpointLinkId = current.checkpointLink?.conversationId?.takeIf { it.isNotBlank() }
         val key = NodeCacheKey(
             nodeId = node.id.toString(),
             index = index,
@@ -109,6 +112,7 @@ internal object TavernChatJsonCache {
             isHidden = current.isHidden,
             speakerName = speakerName,
             altGreetingCount = effectiveAltCount,
+            checkpointLinkId = checkpointLinkId,
         )
         synchronized(lock) {
             nodeMap[key]?.let { return it to true }
@@ -127,7 +131,14 @@ internal object TavernChatJsonCache {
                     swipesList.forEach { s -> add(JsonPrimitive(s)) }
                 },
             )
-            put("extra", buildJsonObject {})
+            put(
+                "extra",
+                buildJsonObject {
+                    if (checkpointLinkId != null) {
+                        put("bookmark_link", checkpointLinkId)
+                    }
+                },
+            )
         }.toString()
         synchronized(lock) {
             nodeMap[key] = built
@@ -140,6 +151,32 @@ internal object TavernChatJsonCache {
             nodeMap.clear()
             lastCacheHits = 0
         }
+    }
+}
+
+/**
+ * 当第 0 楼为助手开场白且尚未将角色卡 `alternateGreetings` 展开进 `node.messages` 时，
+ * 若请求访问 `requestedSwipeIndex > 0`（如 `jumpToSwipe(0, k)` 或 `createBranch(0, { swipeId: k })`），
+ * 按与 [TavernChatJsonCache.getOrBuildNodeJson] 一致的顺序展开全部开场白分支。
+ */
+internal fun expandFirstGreetingMessagesIfNeeded(
+    node: MessageNode,
+    messageIndex: Int,
+    requestedSwipeIndex: Int,
+    alternateGreetings: List<String>,
+): List<UIMessage> {
+    if (messageIndex != 0 || requestedSwipeIndex <= 0 || node.messages.size != 1) {
+        return node.messages
+    }
+    val firstMsg = node.messages.firstOrNull() ?: return node.messages
+    if (firstMsg.role != MessageRole.ASSISTANT) return node.messages
+    val validAlt = alternateGreetings.filter { it.isNotBlank() }
+    if (validAlt.isEmpty()) return node.messages
+    return listOf(firstMsg) + validAlt.map { gText ->
+        firstMsg.copy(
+            id = kotlin.uuid.Uuid.random(),
+            parts = listOf(UIMessagePart.Text(gText)),
+        )
     }
 }
 
@@ -216,6 +253,7 @@ fun applyTavernChatUpdates(
         val obj = el as? JsonObject ?: continue
         val messageId = obj["message_id"]?.jsonPrimitiveOrNull?.intOrNull
             ?: obj["id"]?.jsonPrimitiveOrNull?.intOrNull
+            ?: obj["index"]?.jsonPrimitiveOrNull?.intOrNull
             ?: continue
         if (messageId !in nodes.indices) continue
 

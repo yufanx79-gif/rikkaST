@@ -17,7 +17,9 @@ import me.rerere.document.PdfParser
 import me.rerere.document.PptxParser
 import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.dao.KnowledgeBaseDao
+import me.rerere.rikkahub.data.datastore.EmbeddingEngineMode
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.knowledge.local.LocalEmbeddingModelManager
 import me.rerere.rikkahub.data.db.entity.KnowledgeChunkEntity
 import me.rerere.rikkahub.data.db.entity.KnowledgeSourceAssistantEntity
 import me.rerere.rikkahub.data.db.entity.KnowledgeSourceEntity
@@ -44,7 +46,30 @@ class KnowledgeBaseService(
     private val chunker: DocumentChunker,
     private val providerManager: ProviderManager,
     private val settingsStore: SettingsStore,
+    private val localModelManager: LocalEmbeddingModelManager,
 ) {
+    companion object {
+        private val STYLE_BLOCK_RE = Regex("""<style\b[^>]*>[\s\S]*?</style>""", RegexOption.IGNORE_CASE)
+        private val SCRIPT_BLOCK_RE = Regex("""<script\b[^>]*>[\s\S]*?</script>""", RegexOption.IGNORE_CASE)
+        private val HTML_COMMENT_RE = Regex("""<!--[\s\S]*?-->""")
+        private val HTML_TAG_RE = Regex("""<[^>]+>""")
+        private val MULTI_BLANK_RE = Regex("""[ \t\u000B\u000C\r]+""")
+        private val MULTI_NEWLINE_RE = Regex("""\n{3,}""")
+
+        internal fun stripHtmlForKnowledge(raw: String): String {
+            if (raw.isBlank()) return ""
+            if (!raw.contains('<')) return raw.trim()
+            return raw
+                .replace(STYLE_BLOCK_RE, " ")
+                .replace(SCRIPT_BLOCK_RE, " ")
+                .replace(HTML_COMMENT_RE, " ")
+                .replace(HTML_TAG_RE, " ")
+                .replace(MULTI_BLANK_RE, " ")
+                .replace(MULTI_NEWLINE_RE, "\n\n")
+                .trim()
+        }
+    }
+
     private val dao: KnowledgeBaseDao = database.knowledgeBaseDao()
     private val writableDb get() = database.openHelper.writableDatabase
 
@@ -299,7 +324,7 @@ class KnowledgeBaseService(
                 conversation.messageNodes.forEach { node ->
                     val speaker = if (node.role == MessageRole.ASSISTANT) "AI" else "User"
                     node.messages.forEach { msg ->
-                        val msgText = msg.toText()
+                        val msgText = stripHtmlForKnowledge(msg.toText())
                         if (msgText.isNotBlank()) {
                             appendLine("$speaker: $msgText")
                         }
@@ -401,34 +426,45 @@ class KnowledgeBaseService(
         }
         if (chunks.isEmpty()) return@withContext null
 
-        val model = findEmbeddingModel(settings) ?: run {
-            embeddingProgress.value = null
-            Log.w(TAG, "No embedding model configured")
-            return@withContext "未配置向量模型，请在模型设置中添加一个 Embedding 模型"
+        val useLocal = shouldUseLocalEmbedding(settings)
+        if (!useLocal) {
+            if (settings.displaySetting.embeddingEngineMode == EmbeddingEngineMode.LOCAL_ONLY) {
+                embeddingProgress.value = null
+                return@withContext "未安装本地向量模型，请在知识库设置中下载或导入模型"
+            }
+            if (findEmbeddingModel(settings) == null) {
+                embeddingProgress.value = null
+                Log.w(TAG, "No embedding model configured")
+                return@withContext "未配置向量模型，请在知识库下载本地离线模型或配置云端 Embedding 模型"
+            }
         }
 
-        Log.i(TAG, "Embedding ${chunks.size} unembedded chunks...")
+        Log.i(TAG, "Embedding ${chunks.size} unembedded chunks (local=$useLocal)...")
         embeddingProgress.value = EmbeddingProgress(chunks.size, 0)
-        val batchSize = 5
+        val batchSize = if (useLocal) 8 else 5
         chunks.chunked(batchSize).forEachIndexed { batchIndex, batch ->
             embeddingProgress.value = EmbeddingProgress(chunks.size, batchIndex * batchSize)
             try {
                 val texts = batch.map { it.text }
-                val provider = model.findProvider(settings.providers) ?: return@forEachIndexed
-                val providerImpl = providerManager.getProviderByType(provider)
-                val result = providerImpl.generateEmbedding(provider, EmbeddingGenerationParams(
-                    model = model,
-                    input = texts,
-                ))
-                result.embeddings.forEachIndexed { i, embedding ->
-                    writableDb.execSQL(
-                        "UPDATE knowledge_chunks SET embedding = ?, embedding_dim = ? WHERE id = ?",
-                        arrayOf(
-                            KnowledgeChunkEntity.floatsToBytes(embedding),
-                            embedding.size,
-                            batch[i].id
+                val (embeddings, err) = computeEmbeddings(texts, settings, isQuery = false)
+                if (embeddings == null) {
+                    Log.w(TAG, "Batch $batchIndex embedding skipped: $err")
+                    return@forEachIndexed
+                }
+                embeddings.forEachIndexed { i, embedding ->
+                    if (i < batch.size) {
+                        writableDb.execSQL(
+                            "UPDATE knowledge_chunks SET embedding = ?, embedding_dim = ? WHERE id = ?",
+                            arrayOf(
+                                KnowledgeChunkEntity.floatsToBytes(embedding),
+                                embedding.size,
+                                batch[i].id
+                            )
                         )
-                    )
+                        synchronized(decodedEmbeddings) {
+                            decodedEmbeddings.remove(batch[i].id)
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to embed batch $batchIndex", e)
@@ -519,37 +555,27 @@ class KnowledgeBaseService(
                 // 懒embedding：首次搜索时自动embed未处理的chunks
                 ensureEmbeddings(settings)
 
-                val model = findEmbeddingModel(settings)
-                if (model != null) {
-                    val provider = model.findProvider(settings.providers)
-                    if (provider != null) {
-                        val providerImpl = providerManager.getProviderByType(provider)
-                        val queryEmbedding = providerImpl.generateEmbedding(provider, EmbeddingGenerationParams(
-                            model = model,
-                            input = listOf(query),
-                        )).embeddings.firstOrNull()
-
-                        if (queryEmbedding != null) {
-                            val embeddedChunks = if (assistantId != null) {
-                                dao.getEmbeddedChunksForAssistant(assistantId)
-                            } else {
-                                dao.getAllEmbeddedChunks()
-                            }
-                            embeddedChunks.forEach { chunk ->
-                                val chunkEmbedding = chunk.embedding?.let { KnowledgeChunkEntity.bytesToFloats(it) }
-                                if (chunkEmbedding != null && chunkEmbedding.size == queryEmbedding.size) {
-                                    val score = cosineSimilarity(queryEmbedding, chunkEmbedding)
-                                    if (score >= scoreThreshold) {
-                                        val key = chunk.id
-                                        val existing = results[key]
-                                        results[key] = KnowledgeSearchResult(
-                                            chunk = chunk.toDomain(),
-                                            score = maxOf(existing?.score ?: 0f, score),
-                                            source = KnowledgeSource(),
-                                            matchType = if (existing != null) MatchType.HYBRID else MatchType.EMBEDDING,
-                                        )
-                                    }
-                                }
+                val (queryEmbeddings, _) = computeEmbeddings(listOf(query), settings, isQuery = true)
+                val queryEmbedding = queryEmbeddings?.firstOrNull()
+                if (queryEmbedding != null) {
+                    val embeddedChunks = if (assistantId != null) {
+                        dao.getEmbeddedChunksForAssistant(assistantId)
+                    } else {
+                        dao.getAllEmbeddedChunks()
+                    }
+                    embeddedChunks.forEach { chunk ->
+                        val chunkEmbedding = chunk.embedding?.let { KnowledgeChunkEntity.bytesToFloats(it) }
+                        if (chunkEmbedding != null && chunkEmbedding.size == queryEmbedding.size) {
+                            val score = cosineSimilarity(queryEmbedding, chunkEmbedding)
+                            if (score >= scoreThreshold) {
+                                val key = chunk.id
+                                val existing = results[key]
+                                results[key] = KnowledgeSearchResult(
+                                    chunk = chunk.toDomain(),
+                                    score = maxOf(existing?.score ?: 0f, score),
+                                    source = KnowledgeSource(),
+                                    matchType = if (existing != null) MatchType.HYBRID else MatchType.EMBEDDING,
+                                )
                             }
                         }
                     }
@@ -824,14 +850,9 @@ class KnowledgeBaseService(
         withContext(Dispatchers.IO) {
             try {
                 val kbSettings = settings.kbInjectionSettings
-                val model = findEmbeddingModel(settings) ?: return@withContext emptyList()
                 ensureEmbeddings(settings)
-                val provider = model.findProvider(settings.providers) ?: return@withContext emptyList()
-                val providerImpl = providerManager.getProviderByType(provider)
-                val emb = providerImpl.generateEmbedding(
-                    provider,
-                    EmbeddingGenerationParams(model = model, input = listOf(query)),
-                ).embeddings.firstOrNull() ?: return@withContext emptyList()
+                val (embs, _) = computeEmbeddings(listOf(query), settings, isQuery = true)
+                val emb = embs?.firstOrNull() ?: return@withContext emptyList()
 
                 val embeddedChunks = if (assistantId != null) {
                     dao.getEmbeddedChunksForAssistant(assistantId)
@@ -976,6 +997,68 @@ class KnowledgeBaseService(
             Log.e(TAG, "readDocument failed", e)
             null
         }
+    }
+
+    /**
+     * 清空已存向量并按当前激活的本地/云端向量模型全量重建（切换模型或维度变化时使用）。
+     */
+    suspend fun rebuildAllEmbeddings(settings: Settings): String? = withContext(Dispatchers.IO) {
+        try {
+            writableDb.execSQL("UPDATE knowledge_chunks SET embedding = NULL, embedding_dim = 0")
+            synchronized(decodedEmbeddings) { decodedEmbeddings.clear() }
+            synchronized(searchMemo) { searchMemo.clear() }
+            ensureEmbeddings(settings)
+        } catch (e: Exception) {
+            embeddingProgress.value = null
+            Log.e(TAG, "rebuildAllEmbeddings failed", e)
+            e.message ?: "重建向量失败"
+        }
+    }
+
+    private fun shouldUseLocalEmbedding(settings: Settings): Boolean {
+        val ds = settings.displaySetting
+        if (!ds.embeddingEnabled) return false
+        return when (ds.embeddingEngineMode) {
+            EmbeddingEngineMode.LOCAL_ONLY -> localModelManager.hasReadyModel(ds.activeLocalEmbeddingModelId)
+            EmbeddingEngineMode.AUTO -> localModelManager.hasReadyModel(ds.activeLocalEmbeddingModelId)
+            EmbeddingEngineMode.REMOTE_ONLY -> false
+        }
+    }
+
+    private suspend fun computeEmbeddings(
+        texts: List<String>,
+        settings: Settings,
+        isQuery: Boolean,
+    ): Pair<List<List<Float>>?, String?> {
+        val ds = settings.displaySetting
+        if (!ds.embeddingEnabled) return null to null
+
+        if (shouldUseLocalEmbedding(settings)) {
+            val localVecs = localModelManager.embed(
+                texts = texts,
+                preferredModelId = ds.activeLocalEmbeddingModelId,
+                isQuery = isQuery,
+            )
+            if (localVecs != null) {
+                return localVecs to null
+            }
+            if (ds.embeddingEngineMode == EmbeddingEngineMode.LOCAL_ONLY) {
+                return null to "未安装本地向量模型"
+            }
+        } else if (ds.embeddingEngineMode == EmbeddingEngineMode.LOCAL_ONLY) {
+            return null to "未安装本地向量模型"
+        }
+
+        val model = findEmbeddingModel(settings)
+            ?: return null to "未配置向量模型，请在知识库下载本地离线模型或配置云端 Embedding 模型"
+        val provider = model.findProvider(settings.providers)
+            ?: return null to "未找到向量模型对应的服务商"
+        val providerImpl = providerManager.getProviderByType(provider)
+        val result = providerImpl.generateEmbedding(
+            provider,
+            EmbeddingGenerationParams(model = model, input = texts),
+        )
+        return result.embeddings to null
     }
 
     private fun findEmbeddingModel(settings: Settings): me.rerere.ai.provider.Model? {

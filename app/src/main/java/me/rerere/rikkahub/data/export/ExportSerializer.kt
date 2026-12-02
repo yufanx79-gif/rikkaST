@@ -996,8 +996,19 @@ data class StActivePresetConfig(
     val forbidOverridesJailbreak: Boolean = false,
     /** 预设中 main 条目的原始内容（若存在且启用） */
     val mainPromptContent: String? = null,
-    /** 预设中 jailbreak / nsfw 条目的原始内容（若存在且启用） */
+    val mainPromptRole: MessageRole = MessageRole.SYSTEM,
+    /** 预设中 jailbreak 条目的原始内容（若存在且启用） */
     val jailbreakPromptContent: String? = null,
+    val jailbreakPromptRole: MessageRole = MessageRole.SYSTEM,
+    val jailbreakIsAtDepth: Boolean = false,
+    /** 预设中 nsfw（Auxiliary Prompt）条目的原始内容（若存在且启用） */
+    val nsfwPromptContent: String? = null,
+    val nsfwPromptRole: MessageRole = MessageRole.SYSTEM,
+    val nsfwIsAtDepth: Boolean = false,
+    /** 预设中 enhanceDefinitions（角色定义增强）条目的原始内容（若存在且启用） */
+    val enhanceDefinitionsContent: String? = null,
+    val enhanceDefinitionsRole: MessageRole = MessageRole.SYSTEM,
+    val enhanceDefinitionsIsAtDepth: Boolean = false,
     /** 预设中 openai_max_context / max_context 上下文窗口上限（供世界书百分比预算计算） */
     val maxContext: Int? = null,
     /** prompt_order 中启用的内置插槽顺序（如 charDescription, charPersonality, scenario 等） */
@@ -1018,6 +1029,8 @@ data class StActivePresetConfig(
     val logitBias: Map<String, Float> = emptyMap(),
     /** 预设中的 guidance_scale / cfg_scale（默认 1.0f） */
     val cfgScale: Float = 1.0f,
+    /** SillyTavern 高级采样器参数（DRY / XTC / Mirostat / Dynatemp / Smoothing） */
+    val advancedSamplers: me.rerere.ai.provider.AdvancedSamplers? = null,
     /** 预设中的 negative_prompt（CFG 负向提示词） */
     val negativePrompt: String = "",
     /** 预设中的 custom_stopping_strings / stopping_strings */
@@ -1113,19 +1126,50 @@ private fun parseActiveStPresetConfigUncached(
         var forbidMain = false
         var forbidJb = false
         var mainContent: String? = null
+        var mainRole = MessageRole.SYSTEM
         var jbContent: String? = null
+        var jbRole = MessageRole.SYSTEM
+        var jbAtDepth = false
+        var nsfwContent: String? = null
+        var nsfwRole = MessageRole.SYSTEM
+        var nsfwAtDepth = false
+        var enhanceDefContent: String? = null
+        var enhanceDefRole = MessageRole.SYSTEM
+        var enhanceDefAtDepth = false
+        fun parseSlotRole(obj: JsonObject): MessageRole = when ((obj["role"] as? JsonPrimitive)?.contentOrNull?.lowercase()) {
+            "user" -> MessageRole.USER
+            "assistant" -> MessageRole.ASSISTANT
+            else -> MessageRole.SYSTEM
+        }
+        fun isAtDepthPos(obj: JsonObject): Boolean =
+            (obj["injection_position"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() == 1
         promptsArr?.forEach { el ->
             val o = el as? JsonObject ?: return@forEach
             val id = (o["identifier"] as? JsonPrimitive)?.contentOrNull
             val fob = (o["forbid_overrides"] as? JsonPrimitive)?.booleanOrNull == true
             val c = (o["content"] as? JsonPrimitive)?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
-            if (id == "main") {
-                if (fob) forbidMain = true
-                if (c != null) mainContent = c
-            }
-            if (id == "jailbreak" || id == "nsfw") {
-                if (fob) forbidJb = true
-                if (c != null && (jbContent == null || id == "jailbreak")) jbContent = c
+            when (id) {
+                "main" -> {
+                    if (fob) forbidMain = true
+                    mainRole = parseSlotRole(o)
+                    if (c != null) mainContent = c
+                }
+                "jailbreak" -> {
+                    if (fob) forbidJb = true
+                    jbRole = parseSlotRole(o)
+                    jbAtDepth = isAtDepthPos(o)
+                    if (c != null) jbContent = c
+                }
+                "nsfw" -> {
+                    nsfwRole = parseSlotRole(o)
+                    nsfwAtDepth = isAtDepthPos(o)
+                    if (c != null) nsfwContent = c
+                }
+                "enhanceDefinitions" -> {
+                    enhanceDefRole = parseSlotRole(o)
+                    enhanceDefAtDepth = isAtDepthPos(o)
+                    if (c != null) enhanceDefContent = c
+                }
             }
         }
         val presetMaxContext = (root["openai_max_context"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
@@ -1197,7 +1241,16 @@ private fun parseActiveStPresetConfigUncached(
             forbidOverridesMain = forbidMain,
             forbidOverridesJailbreak = forbidJb,
             mainPromptContent = if ("main" in disabledMarkers) null else mainContent,
+            mainPromptRole = mainRole,
             jailbreakPromptContent = if ("jailbreak" in disabledMarkers) null else jbContent,
+            jailbreakPromptRole = jbRole,
+            jailbreakIsAtDepth = jbAtDepth,
+            nsfwPromptContent = if ("nsfw" in disabledMarkers) null else nsfwContent,
+            nsfwPromptRole = nsfwRole,
+            nsfwIsAtDepth = nsfwAtDepth,
+            enhanceDefinitionsContent = if ("enhanceDefinitions" in disabledMarkers) null else enhanceDefContent,
+            enhanceDefinitionsRole = enhanceDefRole,
+            enhanceDefinitionsIsAtDepth = enhanceDefAtDepth,
             maxContext = presetMaxContext,
             orderedMarkers = orderedMarkers,
             disabledMarkers = disabledMarkers,
@@ -1211,6 +1264,42 @@ private fun parseActiveStPresetConfigUncached(
                 ?: (root["cfg_scale"] as? JsonPrimitive)?.contentOrNull?.toFloatOrNull()
                 ?: 1.0f,
             negativePrompt = str("negative_prompt").orEmpty(),
+            advancedSamplers = run {
+                fun flt(key: String, def: Float): Float =
+                    (root[key] as? JsonPrimitive)?.contentOrNull?.toFloatOrNull() ?: def
+                fun intVal(key: String, def: Int): Int =
+                    (root[key] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: def
+                val breakers: List<String> = when (val b = root["dry_sequence_breakers"]) {
+                    is JsonArray -> b.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                    is JsonPrimitive -> b.contentOrNull?.let { raw ->
+                        runCatching {
+                            (Json.parseToJsonElement(raw) as? JsonArray)
+                                ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+                                .orEmpty()
+                        }.getOrDefault(emptyList())
+                    }.orEmpty()
+                    else -> emptyList()
+                }
+                val parsed = me.rerere.ai.provider.AdvancedSamplers(
+                    dryMultiplier = flt("dry_multiplier", 0f),
+                    dryBase = flt("dry_base", 1.75f),
+                    dryAllowedLength = intVal("dry_allowed_length", 2),
+                    dryPenaltyLastN = intVal("dry_penalty_last_n", 0),
+                    drySequenceBreakers = breakers,
+                    xtcThreshold = flt("xtc_threshold", 0.1f),
+                    xtcProbability = flt("xtc_probability", 0f),
+                    mirostatMode = intVal("mirostat_mode", 0),
+                    mirostatTau = flt("mirostat_tau", 5.0f),
+                    mirostatEta = flt("mirostat_eta", 0.1f),
+                    dynatemp = bool("dynatemp"),
+                    minTemp = flt("min_temp", 0f),
+                    maxTemp = flt("max_temp", 2.0f),
+                    dynatempExponent = flt("dynatemp_exponent", 1.0f),
+                    smoothingFactor = flt("smoothing_factor", 0f),
+                    smoothingCurve = flt("smoothing_curve", 1.0f),
+                )
+                if (parsed.hasAnyActive()) parsed else null
+            },
             customStoppingStrings = parseInjectionTriggers(root["custom_stopping_strings"] ?: root["stopping_strings"]),
             promptPostProcessing = str("prompt_post_processing").orEmpty(),
             startReplyWith = str("start_reply_with").orEmpty(),

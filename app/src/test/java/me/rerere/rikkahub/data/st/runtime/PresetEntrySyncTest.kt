@@ -333,4 +333,67 @@ class PresetEntrySyncTest {
         // 再跑一遍不应有任何变化
         assertEquals(afterRoot, reconcileModeInjectionsFromPreset(afterRoot, group, patched))
     }
+
+    @Test
+    fun promptsEnabledFlipWinsWhenPromptOrderUnchangedAndMirrorsBack() {
+        val assistantId = Uuid.random()
+        val prevJson = presetJson(
+            prompts = listOf(Triple("main", "主提示", true), Triple("nsfw_off", "关闭NSFW", true)),
+            order = listOf("main" to true, "nsfw_off" to true),
+        )
+        val incomingJson = presetJson(
+            prompts = listOf(Triple("main", "主提示", true), Triple("nsfw_off", "关闭NSFW", false)),
+            order = listOf("main" to true, "nsfw_off" to true),
+        )
+        val mainId = entry(group, "main", true).id
+        val nsfwId = entry(group, "nsfw_off", true).id
+        val assistant = me.rerere.rikkahub.data.model.Assistant(
+            id = assistantId,
+            name = "测试助手",
+            modeInjectionIds = setOf(mainId, nsfwId),
+        )
+        val before = Settings(
+            modeInjections = listOf(entry(group, "main", true), entry(group, "nsfw_off", true)),
+            tavernPresets = JsonObject(mapOf(group to JsonPrimitive(prevJson))).toString(),
+            assistants = listOf(assistant),
+        )
+
+        val after = normalizeAndReconcilePresetWrite(before, group, incomingJson, assistantId)
+
+        assertFalse(
+            "prompts[].enabled 翻转时不得被未改动的 prompt_order 吞掉",
+            after.modeInjections.first { it.id == nsfwId }.enabled,
+        )
+        assertFalse(
+            "助手绑定也必须同步移除已关条目",
+            nsfwId in after.assistants.first { it.id == assistantId }.modeInjectionIds,
+        )
+        val savedRoot = Json.parseToJsonElement(after.tavernPresets).jsonObject
+        val savedPreset = Json.parseToJsonElement(savedRoot[group]!!.jsonPrimitive.content).jsonObject
+        val savedOrder = savedPreset["prompt_order"]!!.jsonArray[0].jsonObject["order"]!!.jsonArray
+        val nsfwOrder = savedOrder.first { it.jsonObject["identifier"]!!.jsonPrimitive.content == "nsfw_off" }.jsonObject
+        assertFalse("prompt_order 必须被双向镜像为 false", nsfwOrder["enabled"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun internalPresetNameMismatchResolvesCanonicalBucket() {
+        val assistantId = Uuid.random()
+        val prevJson = """{"name":"Default","prompts":[{"identifier":"x","name":"X","enabled":true}],"prompt_order":[{"character_id":100001,"order":[{"identifier":"x","enabled":true}]}]}"""
+        val incomingJson = """{"name":"Default","prompts":[{"identifier":"x","name":"X","enabled":false}],"prompt_order":[{"character_id":100001,"order":[{"identifier":"x","enabled":false}]}]}"""
+        val xId = entry("真实预设桶名", "x", true).id
+        val assistant = me.rerere.rikkahub.data.model.Assistant(
+            id = assistantId,
+            name = "测试助手",
+            modeInjectionIds = setOf(xId),
+        )
+        val before = Settings(
+            modeInjections = listOf(entry("真实预设桶名", "x", true)),
+            tavernPresets = JsonObject(mapOf("真实预设桶名" to JsonPrimitive(prevJson))).toString(),
+            assistants = listOf(assistant),
+        )
+
+        val after = normalizeAndReconcilePresetWrite(before, "Default", incomingJson, assistantId)
+        assertFalse("错桶名必须映射到真实桶名并关闭对应条目", after.modeInjections.single().enabled)
+        assertFalse("助手绑定必须移除", xId in after.assistants.single().modeInjectionIds)
+    }
 }

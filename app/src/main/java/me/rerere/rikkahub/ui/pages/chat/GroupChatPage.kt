@@ -21,7 +21,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
+import dev.chrisbanes.haze.hazeSource
 import dev.chrisbanes.haze.rememberHazeState
+import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Color
+import me.rerere.rikkahub.ui.components.ai.ChatBlurPolicy
+import me.rerere.rikkahub.ui.components.ai.ChatTopBarCapsule
+import me.rerere.rikkahub.ui.components.ai.chatInputHaze
+import me.rerere.rikkahub.ui.components.ai.rememberIsMemoryCritical
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -126,38 +133,147 @@ internal fun prepareGroupGenerationHistoryAndPrompt(
     }
 }
 
+internal data class GroupBottomBarSurfaceStyle(
+    val alpha: Float,
+    val tonalElevationDp: Int,
+    val shadowElevationDp: Int,
+)
+
 /**
- * 按生成模式构造本次生成使用的助手（对齐酒馆）：
- * SWAP = 只用当前发言成员自己的角色卡；
- * APPEND / APPEND_DISABLED = 合并全体成员角色卡（禁言成员仅 APPEND_DISABLED 时包含），
- * 且在拼接前先将每个成员字段中的 `{{char}}` 替换为该成员自己的名字，防止被后续统一替换成当前发言者名字。
+ * 群聊底栏 Surface 降级样式纯函数：
+ * - 开启模糊且未临界低内存：透明无阴影（由内部 ChatInput 的 Haze 玻璃态承担）；
+ * - 开启模糊且处于临界低内存：与顶栏一致降级为 0.86f 半透明磨砂底色且无 elevation，避免遮盖 ChatInput；
+ * - 未开启模糊：不透明默认样式（tonal=2dp, shadow=4dp）。
+ */
+internal fun resolveGroupBottomBarSurfaceStyle(
+    enableBlurEffect: Boolean,
+    isMemoryCritical: Boolean,
+): GroupBottomBarSurfaceStyle = when {
+    enableBlurEffect && !isMemoryCritical -> GroupBottomBarSurfaceStyle(
+        alpha = 0.0f,
+        tonalElevationDp = 0,
+        shadowElevationDp = 0,
+    )
+    enableBlurEffect && isMemoryCritical -> GroupBottomBarSurfaceStyle(
+        alpha = ChatBlurPolicy.resolveBlurSurfaceAlpha(
+            enableBlurEffect = true,
+            isFrostedGlass = false,
+            isMemoryCritical = true,
+        ),
+        tonalElevationDp = 0,
+        shadowElevationDp = 0,
+    )
+    else -> GroupBottomBarSurfaceStyle(
+        alpha = 1.0f,
+        tonalElevationDp = 2,
+        shadowElevationDp = 4,
+    )
+}
+
+private data class EmbeddedEntryDedupKey(
+    val keys: List<String>,
+    val secondaryKeys: List<String>,
+    val content: String,
+    val position: Int,
+    val depth: Int,
+)
+
+/**
+ * 按生成模式构造本次生成使用的助手（对齐酒馆 group-chats.js:547-571）：
+ * - SWAP = 只用当前发言成员自己的角色卡；
+ * - APPEND / APPEND_DISABLED = 合并全体成员角色卡（禁言成员仅 APPEND_DISABLED 时包含，但当前强制发言的 speaker 始终豁免包含）；
+ * - 拼接前先将每个成员字段中的 `{{char}}` 安全转义替换为该成员自己的名字，并为缺少 `<START>` 的 `mesExample` 补齐前缀；
+ * - 完整聚合 `pool` 内所有成员的 `lorebookIds`、同名外置启用世界书 ID 及 `embeddedBook.entries`（按 5 元组去重、speaker 优先、重排无冲突 ID）。
  */
 internal fun buildGenerationSpeaker(
     gc: GroupChat,
     members: List<Assistant>,
     speaker: Assistant,
+    allLorebooks: List<Lorebook> = emptyList(),
 ): Assistant {
     val base = if (gc.chatModelId != null) speaker.copy(chatModelId = gc.chatModelId) else speaker
     if (gc.generationMode == GroupGenerationMode.SWAP) return base
-    val tav = base.tavernData ?: return base
     val includeDisabled = gc.generationMode == GroupGenerationMode.APPEND_DISABLED
-    val pool = members.filter { includeDisabled || it.id !in gc.disabledMemberIds }
+    val pool = members.filter { includeDisabled || it.id !in gc.disabledMemberIds || it.id == speaker.id }
     if (pool.size <= 1) return base
 
-    fun join(getter: (TavernCharacterData) -> String): String =
+    fun join(
+        getter: (TavernCharacterData) -> String,
+        preprocess: ((String) -> String)? = null,
+    ): String =
         pool.mapNotNull { m ->
-            val raw = m.tavernData?.let(getter)?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val raw = m.tavernData?.let(getter)?.trim()?.takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+            val processed = if (preprocess != null) preprocess(raw) else raw
             val memberName = m.tavernData?.nickname?.takeIf { it.isNotBlank() } ?: m.name
-            GROUP_CHAR_MACRO_REGEX.replace(raw, memberName)
+            GROUP_CHAR_MACRO_REGEX.replace(processed, Regex.escapeReplacement(memberName))
         }.joinToString("\n")
 
-    return base.copy(
-        tavernData = tav.copy(
-            description = join { it.description },
-            personality = join { it.personality },
-            scenario = join { it.scenario },
-            mesExample = join { it.mesExample },
+    val matchedEmbeddedBookIds = if (allLorebooks.isNotEmpty()) {
+        val bookNames = pool.mapNotNull { m ->
+            m.tavernData?.embeddedBook?.name?.trim()?.takeIf { it.isNotEmpty() }
+        }
+        if (bookNames.isEmpty()) {
+            emptySet()
+        } else {
+            allLorebooks
+                .filter { lb -> lb.enabled && bookNames.any { bn -> lb.name.trim().equals(bn, ignoreCase = true) } }
+                .map { it.id }
+                .toSet()
+        }
+    } else {
+        emptySet()
+    }
+    val mergedLorebookIds = (base.lorebookIds + pool.flatMap { it.lorebookIds } + matchedEmbeddedBookIds).toSet()
+
+    // 聚合内嵌角色书 entries：speaker 优先，按 (keys, secondaryKeys, content, position, depth) 组合键去重，分配连续无冲突 id
+    val orderedForBook = buildList {
+        pool.find { it.id == speaker.id }?.let { add(it) }
+        pool.filterTo(this) { it.id != speaker.id }
+    }
+    val booksInPool = orderedForBook.mapNotNull { it.tavernData?.embeddedBook }
+    val mergedEmbeddedBook = if (booksInPool.isEmpty()) {
+        base.tavernData?.embeddedBook
+    } else {
+        val primaryBook = base.tavernData?.embeddedBook ?: booksInPool.first()
+        val seenKeys = LinkedHashSet<EmbeddedEntryDedupKey>()
+        val dedupedEntries = mutableListOf<TavernBookEntry>()
+        for (book in booksInPool) {
+            for (entry in book.entries) {
+                val dedupKey = EmbeddedEntryDedupKey(
+                    keys = entry.keys.map { it.trim() },
+                    secondaryKeys = entry.secondaryKeys.map { it.trim() },
+                    content = entry.content,
+                    position = entry.position,
+                    depth = entry.depth,
+                )
+                if (seenKeys.add(dedupKey)) {
+                    dedupedEntries.add(entry.copy(id = dedupedEntries.size))
+                }
+            }
+        }
+        primaryBook.copy(entries = dedupedEntries)
+    }
+
+    val hasAnyTavernData = base.tavernData != null || pool.any { it.tavernData != null }
+    val mergedTavernData = if (!hasAnyTavernData) {
+        null
+    } else {
+        val baseTav = base.tavernData ?: TavernCharacterData(name = base.name)
+        baseTav.copy(
+            description = join({ it.description }),
+            personality = join({ it.personality }),
+            scenario = join({ it.scenario }),
+            mesExample = join(
+                getter = { it.mesExample },
+                preprocess = { raw -> if (!raw.startsWith("<START>")) "<START>\n$raw" else raw },
+            ),
+            embeddedBook = mergedEmbeddedBook,
         )
+    }
+
+    return base.copy(
+        lorebookIds = mergedLorebookIds,
+        tavernData = mergedTavernData,
     )
 }
 
@@ -186,7 +302,7 @@ private suspend fun regenerateGroupMessage(
     }
 
     // 2. 用该发言人重新生成（正确区分最后一条是 USER 还是 ASSISTANT 接力，绝不把 ASSISTANT 消息当成 USER prompt）
-    val effectiveSpeaker = buildGenerationSpeaker(gc, members, speaker)
+    val effectiveSpeaker = buildGenerationSpeaker(gc, members, speaker, settings.lorebooks)
     val conv = chatService.getConversationFlow(convId).value
     val history = buildHistoryWithNames(conv.messageNodes, conv.speakerMap, members)
     if (history.isEmpty()) return
@@ -346,9 +462,9 @@ fun GroupChatPage(groupId: String) {
             chatService.initializeConversation(existingId)
             chatService.updateConversationState(existingId) { conv }
             chatService.saveConversation(existingId, conv)
-            settingsStore.update(settings.copy(
-                groupChats = settings.groupChats.map { if (it.id == gcId) it.copy(conversationId = existingId) else it }
-            ))
+            settingsStore.update { s ->
+                s.copy(groupChats = s.groupChats.map { if (it.id == gcId) it.copy(conversationId = existingId) else it })
+            }
         } else {
             chatService.initializeConversation(existingId)
         }
@@ -358,6 +474,11 @@ fun GroupChatPage(groupId: String) {
     if (currentConvId == null) return
 
     var selectedSpeakerId by remember { mutableStateOf(enabledMembers.firstOrNull()?.id) }
+    LaunchedEffect(enabledMembers) {
+        if (selectedSpeakerId == null || enabledMembers.none { it.id == selectedSpeakerId }) {
+            selectedSpeakerId = enabledMembers.firstOrNull()?.id
+        }
+    }
     var showSettings by remember { mutableStateOf(false) }
     var showAddMember by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
@@ -440,28 +561,75 @@ fun GroupChatPage(groupId: String) {
         }
     }
 
+    val gcMemoryCritical = rememberIsMemoryCritical(enabled = settings.displaySetting.enableBlurEffect)
+    val gcBlurOn = ChatBlurPolicy.shouldAttachDualHazeSources(settings.displaySetting.enableBlurEffect, gcMemoryCritical)
+    val gcScrolledUnderTopBar by remember(listState) {
+        derivedStateOf { listState.canScrollBackward }
+    }
+    val gcBgColor = MaterialTheme.colorScheme.background
+    Surface(
+        color = gcBgColor,
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(gcBgColor)
+                .then(if (gcBlurOn) Modifier.hazeSource(state = hazeState, zIndex = 0f) else Modifier),
+        )
     Scaffold(
+        containerColor = Color.Transparent,
         topBar = {
             LargeFlexibleTopAppBar(
                 title = { Text(gc.name.ifBlank { "群聊" }) },
-                navigationIcon = { BackButton() },
-                actions = {
-                    IconButton(onClick = { showAddMember = true }) {
-                        Icon(HugeIcons.UserAdd01, contentDescription = "添加成员")
+                navigationIcon = {
+                    ChatTopBarCapsule(
+                        hazeState = hazeState,
+                        displaySetting = settings.displaySetting,
+                        showBackground = gcScrolledUnderTopBar,
+                        isMemoryCritical = gcMemoryCritical,
+                        modifier = Modifier.padding(start = 8.dp, end = 4.dp),
+                    ) {
+                        BackButton()
                     }
-                    IconButton(onClick = { showSettings = true }) {
-                        Icon(HugeIcons.Settings03, contentDescription = "群聊设置")
+                },
+                actions = {
+                    ChatTopBarCapsule(
+                        hazeState = hazeState,
+                        displaySetting = settings.displaySetting,
+                        showBackground = gcScrolledUnderTopBar,
+                        isMemoryCritical = gcMemoryCritical,
+                        modifier = Modifier.padding(start = 4.dp, end = 8.dp),
+                    ) {
+                        IconButton(onClick = { showAddMember = true }) {
+                            Icon(HugeIcons.UserAdd01, contentDescription = "添加成员")
+                        }
+                        IconButton(onClick = { showSettings = true }) {
+                            Icon(HugeIcons.Settings03, contentDescription = "群聊设置")
+                        }
                     }
                 },
                 scrollBehavior = scrollBehavior,
-                colors = CustomColors.topBarColors,
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = Color.Transparent,
+                    scrolledContainerColor = Color.Transparent,
+                ),
             )
         },
         bottomBar = {
+            val bottomBarStyle = resolveGroupBottomBarSurfaceStyle(
+                enableBlurEffect = settings.displaySetting.enableBlurEffect,
+                isMemoryCritical = gcMemoryCritical,
+            )
             Surface(
-                tonalElevation = 2.dp,
-                color = MaterialTheme.colorScheme.surface,
-                shadowElevation = 4.dp,
+                tonalElevation = bottomBarStyle.tonalElevationDp.dp,
+                color = when {
+                    bottomBarStyle.alpha <= 0f -> Color.Transparent
+                    settings.displaySetting.enableBlurEffect ->
+                        MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = bottomBarStyle.alpha)
+                    else -> MaterialTheme.colorScheme.surface
+                },
+                shadowElevation = bottomBarStyle.shadowElevationDp.dp,
             ) {
                 Column {
                     // 排队状态
@@ -480,7 +648,7 @@ fun GroupChatPage(groupId: String) {
                         if (gc.activationStrategy == GroupActivationStrategy.MANUAL) {
                             var expanded by remember { mutableStateOf(false) }
                             Box(modifier = Modifier.padding(start = 4.dp)) {
-                                val speaker = members.find { it.id == selectedSpeakerId }
+                                val speaker = enabledMembers.find { it.id == selectedSpeakerId }
                                 Surface(
                                     onClick = { expanded = true },
                                     shape = RoundedCornerShape(8.dp),
@@ -507,17 +675,25 @@ fun GroupChatPage(groupId: String) {
                                     }
                                 }
                                 DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                                    members.forEach { m ->
+                                    if (enabledMembers.isEmpty()) {
                                         DropdownMenuItem(
-                                            text = { Text(m.name) },
-                                            onClick = {
-                                                selectedSpeakerId = m.id
-                                                expanded = false
-                                            },
-                                            leadingIcon = {
-                                                UIAvatar(value = m.avatar, name = m.name, modifier = Modifier.size(20.dp))
-                                            },
+                                            text = { Text("无可用成员") },
+                                            onClick = { expanded = false },
+                                            enabled = false,
                                         )
+                                    } else {
+                                        enabledMembers.forEach { m ->
+                                            DropdownMenuItem(
+                                                text = { Text(m.name) },
+                                                onClick = {
+                                                    selectedSpeakerId = m.id
+                                                    expanded = false
+                                                },
+                                                leadingIcon = {
+                                                    UIAvatar(value = m.avatar, name = m.name, modifier = Modifier.size(20.dp))
+                                                },
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -528,6 +704,7 @@ fun GroupChatPage(groupId: String) {
                             loading = isGenerating,
                             settings = settings,
                             hazeState = hazeState,
+                            isMemoryCritical = gcMemoryCritical,
                             enableSearch = false,
                             onUpdateSearchMode = {},
                             chatModelId = gc.chatModelId,
@@ -628,7 +805,7 @@ fun GroupChatPage(groupId: String) {
                                                 )
                                             }
 
-                                            val effectiveSpeaker = buildGenerationSpeaker(gc, members, speaker)
+                                            val effectiveSpeaker = buildGenerationSpeaker(gc, members, speaker, settings.lorebooks)
 
                                             // 构建历史（不含最新的user消息+占位消息，但包含之前的群聊消息）
                                             val currentConv = chatService.getConversationFlow(currentConvId).value
@@ -777,9 +954,17 @@ fun GroupChatPage(groupId: String) {
     ) { innerPadding ->
         LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize().padding(innerPadding).padding(horizontal = 12.dp),
+            modifier = Modifier
+                .fillMaxSize()
+                .topFadingEdge(innerPadding.calculateTopPadding() + 24.dp)
+                .then(if (gcBlurOn) Modifier.hazeSource(state = hazeState, zIndex = 1f) else Modifier),
             verticalArrangement = Arrangement.spacedBy(8.dp),
-            contentPadding = PaddingValues(bottom = 8.dp),
+            contentPadding = PaddingValues(
+                start = 12.dp,
+                end = 12.dp,
+                top = innerPadding.calculateTopPadding(),
+                bottom = 8.dp + innerPadding.calculateBottomPadding(),
+            ),
         ) {
             itemsIndexed(messageNodes, key = { _, n -> n.id }) { index, node ->
                 val speakerId = speakerMap[node.id]
@@ -801,6 +986,7 @@ fun GroupChatPage(groupId: String) {
                 ChatMessage(
                     node = node,
                     assistant = speaker ?: members.firstOrNull(),
+                    extraModeInjectionIds = conversation?.modeInjectionIds.orEmpty(),
                     model = null,
                     loading = (isGenerating || queueStatus.contains("正在")) && index >= messageNodes.lastIndex - 2,
                     lastMessage = index == messageNodes.lastIndex,
@@ -893,6 +1079,8 @@ fun GroupChatPage(groupId: String) {
     }
 
     // —— 群聊设置对话框 ——
+    }
+
     if (showSettings) {
         ModalBottomSheet(
             onDismissRequest = { showSettings = false },
@@ -1109,8 +1297,16 @@ fun GroupChatPage(groupId: String) {
                                         onCheckedChange = { v ->
                                             scope.launch {
                                             settingsStore.update { s ->
-                                                val newDisabled = if (v) gc.disabledMemberIds - m.id else gc.disabledMemberIds + m.id
-                                                s.copy(groupChats = s.groupChats.map { if (it.id == gcId) it.copy(disabledMemberIds = newDisabled) else it })
+                                                s.copy(groupChats = s.groupChats.map { item ->
+                                                    if (item.id == gcId) {
+                                                        val newDisabled = if (v) {
+                                                            item.disabledMemberIds - m.id
+                                                        } else {
+                                                            (item.disabledMemberIds + m.id).distinct()
+                                                        }
+                                                        item.copy(disabledMemberIds = newDisabled)
+                                                    } else item
+                                                })
                                             }
                                             }
                                         }
@@ -1236,7 +1432,7 @@ fun GroupChatPage(groupId: String) {
                 showDeleteConfirm = false
                 scope.launch {
                     runCatching {
-                        conversationRepo.getConversationById(currentConvId)?.let { conversationRepo.deleteConversation(it) }
+                        chatService.deleteConversation(currentConvId)
                     }
                     settingsStore.update { s -> s.copy(groupChats = s.groupChats.filterNot { it.id == gcId }) }
                     navController.popBackStack()
@@ -1275,14 +1471,22 @@ private suspend fun runAutoChat(
     onWaiting: () -> Unit,
     onEmptyReply: (name: String) -> Unit,
 ) {
-    val autoDelay = gc.autoModeDelay
-    if (autoDelay <= 0) return
-
-    // 对齐酒馆：每轮一批；用户发消息（代次变化）即打断，另有固定轮数上限防止无限接话
-    val maxAutoRounds = if (gc.autoChatRounds <= 0) Int.MAX_VALUE else gc.autoChatRounds.coerceAtLeast(1)
     var round = 0
-    while (isCurrent() && round < maxAutoRounds) {
+    while (isCurrent()) {
+        val latestSettings = settingsStore.settingsFlow.value
+        val latestGc = latestSettings.groupChats.find { it.id == gc.id } ?: break
+        val autoDelay = latestGc.autoModeDelay
+        if (autoDelay <= 0) break
+
+        // 对齐酒馆：每轮一批；用户发消息（代次变化）即打断，另有固定轮数上限防止无限接话
+        val maxAutoRounds = if (latestGc.autoChatRounds <= 0) Int.MAX_VALUE else latestGc.autoChatRounds.coerceAtLeast(1)
+        if (round >= maxAutoRounds) break
         round++
+
+        val latestMembers = latestGc.memberIds.mapNotNull { id -> latestSettings.assistants.find { it.id == id } }
+        val latestEnabledMembers = latestMembers.filter { it.id !in latestGc.disabledMemberIds }
+        if (latestEnabledMembers.isEmpty()) break
+
         val conv = chatService.getConversationFlow(convId).value
         val lastSpeakerId = conv.messageNodes.lastOrNull()?.let { conv.speakerMap[it.id] }
 
@@ -1292,13 +1496,13 @@ private suspend fun runAutoChat(
 
         // 选人
         val picked = GroupSpeakerSelector.pick(
-            strategy = gc.activationStrategy,
-            members = members,
-            enabledMembers = enabledMembers,
+            strategy = latestGc.activationStrategy,
+            members = latestMembers,
+            enabledMembers = latestEnabledMembers,
             userInput = lastText,
             lastSpeakerId = lastSpeakerId,
             speakerHistory = getSpeakerHistory(conv.messageNodes, conv.speakerMap),
-            allowSelfResponses = gc.allowSelfResponses,
+            allowSelfResponses = latestGc.allowSelfResponses,
             isUserInput = false,
         )
         if (picked.isEmpty()) break
@@ -1306,8 +1510,8 @@ private suspend fun runAutoChat(
         var generatedCount = 0
         for ((idx, sid) in picked.withIndex()) {
             if (!isCurrent()) return
-            val speaker = members.find { it.id == sid } ?: continue
-            onSpeakerStart(speaker.name, round, maxAutoRounds)
+            val speaker = latestMembers.find { it.id == sid } ?: continue
+            onSpeakerStart(speaker.name, round, if (latestGc.autoChatRounds <= 0) 0 else maxAutoRounds)
 
             val placeholderNode = UIMessage.assistant("").toMessageNode()
             chatService.updateConversationState(convId) { c ->
@@ -1317,19 +1521,18 @@ private suspend fun runAutoChat(
                 )
             }
 
-            val effectiveSpeaker = buildGenerationSpeaker(gc, members, speaker)
+            val effectiveSpeaker = buildGenerationSpeaker(latestGc, latestMembers, speaker, latestSettings.lorebooks)
 
             val currentConv = chatService.getConversationFlow(convId).value
             val historyNodes = currentConv.messageNodes.dropLast(1)
-            val history = buildHistoryWithNames(historyNodes, currentConv.speakerMap, members)
-            // 自动接话模式下以最后一条AI回复作为prompt
-            val prompt = history.lastOrNull()?.let { it.toText() } ?: lastText
-            val historyWithoutLast = history.dropLast(1)
+            val history = buildHistoryWithNames(historyNodes, currentConv.speakerMap, latestMembers)
+            // 保持真实消息角色与时序，不把上一条 ASSISTANT 回复误当成 USER prompt
+            val (historyWithoutLast, prompt) = prepareGroupGenerationHistoryAndPrompt(history)
 
             try {
                 val response = chatService.generateForAssistant(
                     assistant = effectiveSpeaker,
-                    settings = settings,
+                    settings = latestSettings,
                     prompt = prompt,
                     history = historyWithoutLast,
                     conversationId = convId,
@@ -1385,10 +1588,13 @@ private suspend fun runAutoChat(
         }
 
         if (generatedCount == 0) break
-        if (round < maxAutoRounds) {
-            onWaiting()
-            kotlinx.coroutines.delay(autoDelay * 1000L)
-        }
+        val postSettings = settingsStore.settingsFlow.value
+        val postGc = postSettings.groupChats.find { it.id == gc.id } ?: break
+        val nextDelay = postGc.autoModeDelay
+        val nextMaxRounds = if (postGc.autoChatRounds <= 0) Int.MAX_VALUE else postGc.autoChatRounds.coerceAtLeast(1)
+        if (nextDelay <= 0 || round >= nextMaxRounds) break
+        onWaiting()
+        kotlinx.coroutines.delay(nextDelay * 1000L)
     }
 }
 
@@ -1419,11 +1625,10 @@ private suspend fun runForcedSpeaker(
             speakerMap = c.speakerMap + (placeholderNode.id to speaker.id),
         )
     }
-    val effectiveSpeaker = buildGenerationSpeaker(gc, members, speaker)
+    val effectiveSpeaker = buildGenerationSpeaker(gc, members, speaker, settings.lorebooks)
     val currentConv = chatService.getConversationFlow(convId).value
     val history = buildHistoryWithNames(currentConv.messageNodes.dropLast(1), currentConv.speakerMap, members)
-    val prompt = history.lastOrNull()?.toText() ?: ""
-    val historyWithoutLast = history.dropLast(1)
+    val (historyWithoutLast, prompt) = prepareGroupGenerationHistoryAndPrompt(history)
     return try {
         val response = chatService.generateForAssistant(
             assistant = effectiveSpeaker,

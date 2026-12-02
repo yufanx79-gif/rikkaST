@@ -414,6 +414,8 @@ private fun MessagePartsBlock(
                                         model = model,
                                         assistant = assistant,
                                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
+                                        depth = messageDepth,
+                                        extraModeInjectionIds = extraModeInjectionIds,
                                     )
                                 }
                             }
@@ -569,7 +571,7 @@ private fun MessagePartsBlock(
                                         isUser = role == MessageRole.USER,
                                         bubbleOpacity = settings.displaySetting.bubbleOpacity,
                                         showAssistantBubble = settings.displaySetting.showAssistantBubble,
-                                        modifier = if (segIsPanelHtml) bubbleModifier else bubbleModifier.animateContentSize(),
+                                        modifier = if (segIsPanelHtml || !loading) bubbleModifier else bubbleModifier.animateContentSize(),
                                         // 含工具/思考链时禁止贴合内容：工具卡片内部是 SubcomposeLayout，
                                         // 与 width(IntrinsicSize.Max) 冲突会直接崩溃（见 hasToolOrThinkingBlock）
                                         wrapContent = msgStyle.assistantBubbleWrapContent &&
@@ -831,6 +833,7 @@ private fun MessagePartsBlock(
 
                                 is UIMessageAnnotation.CharacterCardData -> Unit
                                 is UIMessageAnnotation.ExampleMessage -> Unit
+                                is UIMessageAnnotation.PresetSlot -> Unit
                                 is UIMessageAnnotation.Hidden -> {
                                     Text(
                                         text = stringResource(R.string.st_message_hidden_marker),

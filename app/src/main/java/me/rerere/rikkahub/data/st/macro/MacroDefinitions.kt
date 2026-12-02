@@ -157,7 +157,10 @@ object MacroDefinitions {
 
         // {{banned::word}} -> ''（PORT NOTE：无 textgen 后端；对齐 chat-completion 模式下的空行为）
         reg("banned", minArgs = 1, maxArgs = 1, argDefs = listOf(MacroArgDef("word"))) { ctx ->
-            val word = ctx.unnamedArgs.getOrNull(0)?.trim().orEmpty()
+            val word = (ctx.unnamedArgs.getOrNull(0) ?: "")
+                .trim()
+                .removePrefix("\"")
+                .removeSuffix("\"")
             if (word.isNotEmpty()) ctx.env.system.bannedWords.add(word)
             ""
         }
@@ -196,9 +199,19 @@ object MacroDefinitions {
             val varMacro = if (prefix == ".") "getvar" else "getglobalvar"
             condition = ctx.resolve("{{$varMacro::$varName}}")
         } else {
-            val macroDef = MacroRegistry.getPrimaryMacro(condition)
-            if (macroDef != null && macroDef.minArgs == 0) {
+            val dynMacro = ctx.env.dynamicMacros[condition.lowercase()]
+            val canAutoResolveDyn = when (dynMacro) {
+                is DynamicMacro.Value, is DynamicMacro.Handler -> true
+                is DynamicMacro.Definition -> dynMacro.definition.minArgs == 0
+                null -> false
+            }
+            if (canAutoResolveDyn) {
                 condition = ctx.resolve("{{$condition}}")
+            } else {
+                val macroDef = MacroRegistry.getPrimaryMacro(condition)
+                if (macroDef != null && macroDef.minArgs == 0) {
+                    condition = ctx.resolve("{{$condition}}")
+                }
             }
         }
 
@@ -218,19 +231,17 @@ object MacroDefinitions {
     // ==================== time-macros.js ====================
 
     private fun registerTime() {
-        // {{time}} / {{time::UTC+2}}
+        // {{time}} / {{time::UTC+2}} -> moment LT（多 locale 对齐 + 消除 CLDR 42 \u202F）
         reg(
             "time", minArgs = 0, maxArgs = 1,
             argDefs = listOf(MacroArgDef("offset", optional = true, types = listOf("string"))),
         ) { ctx ->
-            formatLt(timeAtOffset(nowZdt(ctx.env), ctx.unnamedArgs.getOrNull(0)), ctx.env.locale)
+            formatMomentLike("LT", timeAtOffset(nowZdt(ctx.env), ctx.unnamedArgs.getOrNull(0)), ctx.env.locale)
         }
 
-        // {{date}} -> moment LL（本地化长日期）
+        // {{date}} -> moment LL（与 {{datetimeformat::LL}} 同源）
         reg("date") { ctx ->
-            DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG)
-                .withLocale(ctx.env.locale)
-                .format(nowZdt(ctx.env))
+            formatMomentLike("LL", nowZdt(ctx.env), ctx.env.locale)
         }
 
         // {{weekday}} -> 本地化星期全名
@@ -266,25 +277,16 @@ object MacroDefinitions {
     private fun nowZdt(env: MacroEnv): ZonedDateTime =
         ZonedDateTime.now(env.clock).withZoneSameInstant(env.zone)
 
-    /** {{time::UTC±n}} 的时区偏移计算（不受 ZoneOffset ±18h 限制） */
+    /** {{time::UTC±n}} 的时区偏移计算（对齐 moment().utc().utcOffset(offset)：|n| < 16 按小时，>= 16 按分钟） */
     private fun timeAtOffset(now: ZonedDateTime, offsetSpec: String?): ZonedDateTime {
         if (offsetSpec.isNullOrEmpty()) return now
         val match = Regex("^UTC([+-]\\d+)$").find(offsetSpec) ?: return now
-        val hours = match.groupValues[1].toIntOrNull() ?: return now
-        return now.withZoneSameInstant(ZoneOffset.UTC).plusHours(hours.toLong())
-    }
-
-    /** moment 的 LT（本地化时间）近似：en → h:mm A；ja → H:mm；其他 → HH:mm */
-    private fun formatLt(zdt: ZonedDateTime, locale: Locale): String {
-        val time = zdt.toLocalTime()
-        return when (locale.language) {
-            "en" -> {
-                val hour12 = if (time.hour % 12 == 0) 12 else time.hour % 12
-                val suffix = if (time.hour < 12) "AM" else "PM"
-                "%d:%02d %s".format(hour12, time.minute, suffix)
-            }
-            "ja" -> "${time.hour}:%02d".format(time.minute)
-            else -> "%02d:%02d".format(time.hour, time.minute)
+        val offset = match.groupValues[1].toIntOrNull() ?: return now
+        val utcNow = now.withZoneSameInstant(ZoneOffset.UTC)
+        return if (abs(offset) < 16) {
+            utcNow.plusHours(offset.toLong())
+        } else {
+            utcNow.plusMinutes(offset.toLong())
         }
     }
 
@@ -357,7 +359,6 @@ object MacroDefinitions {
         val number: Long
         when {
             seconds <= 44L -> { key = "s"; number = seconds }
-            seconds < 45L -> { key = "ss"; number = seconds }
             minutes <= 1L -> { key = "m"; number = 1L }
             minutes < 45L -> { key = "mm"; number = minutes }
             hours <= 1L -> { key = "h"; number = 1L }
@@ -677,8 +678,13 @@ object MacroDefinitions {
             if (!ctx.env.system.syspromptEnabled) ""
             else ctx.env.character.charPrompt.ifBlank { ctx.env.system.syspromptContent }
         }
-        reg("defaultSystemPrompt", minArgs = 0, maxArgs = 0, aliases = listOf("default_system_prompt")) { ctx ->
-            ctx.env.system.syspromptContent
+        reg(
+            "defaultSystemPrompt",
+            minArgs = 0,
+            maxArgs = 0,
+            aliases = listOf("instructSystem", "instructSystemPrompt", "default_system_prompt"),
+        ) { ctx ->
+            if (ctx.env.system.syspromptEnabled) ctx.env.system.syspromptContent else ""
         }
     }
 
@@ -755,7 +761,8 @@ object MacroDefinitions {
         "MMM" to "MMM",
         "MM" to "MM",
         "M" to "M",
-        "DDD" to "DDD",
+        "DDDD" to "DDD",
+        "DDD" to "D",
         "DD" to "dd",
         "D" to "d",
         "dddd" to "EEEE",
@@ -765,81 +772,170 @@ object MacroDefinitions {
         "H" to "H",
         "hh" to "hh",
         "h" to "h",
+        "kk" to "kk",
+        "k" to "k",
         "mm" to "mm",
         "m" to "m",
         "ss" to "ss",
         "s" to "s",
         "SSS" to "SSS",
-        "A" to "a",
-        "a" to "a",
         "ZZ" to "xx",
         "Z" to "XXX",
     )
 
-    /** 格式化 moment 风格格式串（近似映射；无法格式化时返回空串） */
+    /** 归一化 JDK 21 / CLDR 42+ 的窄不换行空格 \u202F 与不换行空格 \u00A0 为普通 ASCII 空格 */
+    private fun normalizeSpaces(text: String): String =
+        text.replace('\u202F', ' ').replace('\u00A0', ' ')
+
+    /** 格式化 moment 风格格式串（支持多 locale 预设与常用 token；输出归一化空格） */
     private fun formatMomentLike(format: String, zdt: ZonedDateTime, locale: Locale): String {
         val pattern = buildString {
-            var i = 0
-            while (i < format.length) {
-                val c = format[i]
-
-                // [字面量]
-                if (c == '[') {
-                    val end = format.indexOf(']', i + 1)
-                    if (end != -1) {
-                        appendJavaLiteral(format.substring(i + 1, end))
-                        i = end + 1
-                        continue
-                    }
-                }
-
-                // '字面量'（'' 表示单个 '）
-                if (c == '\'') {
-                    val sb = StringBuilder()
-                    i++
-                    while (i < format.length) {
-                        if (format[i] == '\'') {
-                            if (i + 1 < format.length && format[i + 1] == '\'') {
-                                sb.append('\'')
-                                i += 2
-                                continue
-                            }
-                            i++
-                            break
-                        }
-                        sb.append(format[i])
-                        i++
-                    }
-                    appendJavaLiteral(sb.toString())
-                    continue
-                }
-
-                val preset = matchMomentPreset(format, i, locale)
-                if (preset != null) {
-                    append(preset.second)
-                    i += preset.first
-                    continue
-                }
-
-                val token = matchMomentToken(format, i)
-                if (token != null) {
-                    append(token.second)
-                    i += token.first
-                    continue
-                }
-
-                if (c.isLetter()) {
-                    appendJavaLiteral(c.toString())
-                } else {
-                    append(c)
-                }
-                i++
-            }
+            appendMomentToJavaPattern(format, zdt, locale)
         }
         return try {
-            DateTimeFormatter.ofPattern(pattern, locale).format(zdt)
+            normalizeSpaces(DateTimeFormatter.ofPattern(pattern, locale).format(zdt))
         } catch (e: IllegalArgumentException) {
             ""
+        }
+    }
+
+    private fun StringBuilder.appendMomentToJavaPattern(format: String, zdt: ZonedDateTime, locale: Locale) {
+        var i = 0
+        while (i < format.length) {
+            val c = format[i]
+
+            // [字面量]
+            if (c == '[') {
+                val end = format.indexOf(']', i + 1)
+                if (end != -1) {
+                    appendJavaLiteral(format.substring(i + 1, end))
+                    i = end + 1
+                    continue
+                }
+            }
+
+            // '字面量'（'' 表示单个 '）
+            if (c == '\'') {
+                val sb = StringBuilder()
+                i++
+                while (i < format.length) {
+                    if (format[i] == '\'') {
+                        if (i + 1 < format.length && format[i + 1] == '\'') {
+                            sb.append('\'')
+                            i += 2
+                            continue
+                        }
+                        i++
+                        break
+                    }
+                    sb.append(format[i])
+                    i++
+                }
+                appendJavaLiteral(sb.toString())
+                continue
+            }
+
+            val preset = matchMomentPreset(format, i, locale)
+            if (preset != null) {
+                appendMomentToJavaPattern(preset.second, zdt, locale)
+                i += preset.first
+                continue
+            }
+
+            // 动态值 token（避免依赖 JVM/ICU 差异，直接渲染为字面量）
+            if (format.startsWith("Do", i)) {
+                appendJavaLiteral(formatOrdinalDay(zdt.dayOfMonth, locale))
+                i += 2
+                continue
+            }
+            if (format.startsWith("WW", i)) {
+                val w = zdt.get(java.time.temporal.IsoFields.WEEK_OF_WEEK_BASED_YEAR)
+                appendJavaLiteral("%02d".format(Locale.ROOT, w))
+                i += 2
+                continue
+            }
+            if (c == 'W') {
+                val w = zdt.get(java.time.temporal.IsoFields.WEEK_OF_WEEK_BASED_YEAR)
+                appendJavaLiteral(w.toString())
+                i++
+                continue
+            }
+            if (c == 'A' || c == 'a') {
+                appendJavaLiteral(formatMeridiem(zdt, locale, uppercase = (c == 'A')))
+                i++
+                continue
+            }
+            if (c == 'X') {
+                appendJavaLiteral(zdt.toEpochSecond().toString())
+                i++
+                continue
+            }
+            if (c == 'x') {
+                appendJavaLiteral(zdt.toInstant().toEpochMilli().toString())
+                i++
+                continue
+            }
+            if (c == 'Q') {
+                appendJavaLiteral(((zdt.monthValue - 1) / 3 + 1).toString())
+                i++
+                continue
+            }
+            if (c == 'E') {
+                appendJavaLiteral(zdt.dayOfWeek.value.toString())
+                i++
+                continue
+            }
+
+            val token = matchMomentToken(format, i)
+            if (token != null) {
+                append(token.second)
+                i += token.first
+                continue
+            }
+
+            // 单独 'd'（非 dd/ddd/dddd）：moment 0-6（周日=0）
+            if (c == 'd') {
+                appendJavaLiteral((zdt.dayOfWeek.value % 7).toString())
+                i++
+                continue
+            }
+
+            if (c.isLetter()) {
+                appendJavaLiteral(c.toString())
+            } else {
+                append(c)
+            }
+            i++
+        }
+    }
+
+    private fun formatMeridiem(zdt: ZonedDateTime, locale: Locale, uppercase: Boolean): String {
+        val isAm = zdt.hour < 12
+        return when (locale.language) {
+            "en", "" -> if (uppercase) (if (isAm) "AM" else "PM") else (if (isAm) "am" else "pm")
+            "ko" -> if (isAm) "오전" else "오후"
+            "ja" -> if (isAm) "午前" else "午後"
+            "zh" -> if (isAm) "上午" else "下午"
+            else -> {
+                val raw = normalizeSpaces(DateTimeFormatter.ofPattern("a", locale).format(zdt))
+                if (uppercase) raw.uppercase(locale) else raw.lowercase(locale)
+            }
+        }
+    }
+
+    private fun formatOrdinalDay(day: Int, locale: Locale): String = when (locale.language) {
+        "zh", "ja" -> "${day}日"
+        "ko" -> "${day}일"
+        "de" -> "$day."
+        else -> {
+            val suffix = when {
+                day in 11..13 -> "th"
+                day % 10 == 1 -> "st"
+                day % 10 == 2 -> "nd"
+                day % 10 == 3 -> "rd"
+                else -> "th"
+            }
+            "$day$suffix"
         }
     }
 
@@ -852,48 +948,69 @@ object MacroDefinitions {
 
     private fun matchMomentPreset(format: String, index: Int, locale: Locale): Pair<Int, String>? {
         for (tag in MOMENT_PRESETS) {
-            if (format.startsWith(tag, index)) return tag.length to localizedPattern(tag, locale)
+            if (format.startsWith(tag, index)) return tag.length to momentLocalizedPreset(tag, locale)
         }
         return null
     }
 
-    private fun localizedPattern(tag: String, locale: Locale): String {
-        val lang = locale.language
+    /** 对齐 moment.js 主流 locale 的 LT/LTS/L/LL/LLL/LLLL 预设（返回 moment 格式串） */
+    private fun momentLocalizedPreset(tag: String, locale: Locale): String {
+        val lang = locale.language.lowercase(Locale.ROOT)
+        val country = locale.country.uppercase(Locale.ROOT)
+        val isEnGbLike = lang == "en" && (country == "GB" || country == "IE")
+        val isEnAuLike = lang == "en" && (country == "AU" || country == "NZ")
         return when (tag) {
-            "LT" -> when (lang) {
-                "en" -> "h:mm a"
-                "ja" -> "H:mm"
+            "LT" -> when {
+                isEnGbLike -> "HH:mm"
+                lang == "en" -> "h:mm A"
+                lang == "ko" -> "A h:mm"
+                lang == "es" || lang == "ru" -> "H:mm"
                 else -> "HH:mm"
             }
-            "LTS" -> if (lang == "en") "h:mm:ss a" else "HH:mm:ss"
-            "L" -> when (lang) {
-                "en" -> "M/d/yyyy"
-                "zh" -> "yyyy/M/d"
-                else -> "yyyy-MM-dd"
+            "LTS" -> when {
+                isEnGbLike -> "HH:mm:ss"
+                lang == "en" -> "h:mm:ss A"
+                lang == "ko" -> "A h:mm:ss"
+                lang == "es" || lang == "ru" -> "H:mm:ss"
+                else -> "HH:mm:ss"
             }
-            "LL" -> when (lang) {
-                "en" -> "MMMM d, yyyy"
-                "zh", "ja" -> "yyyy年M月d日"
-                else -> "d MMMM yyyy"
+            "L" -> when {
+                isEnGbLike || isEnAuLike -> "DD/MM/YYYY"
+                lang == "en" -> "MM/DD/YYYY"
+                lang == "zh" || lang == "ja" -> "YYYY/MM/DD"
+                lang == "ko" -> "YYYY.MM.DD."
+                lang == "de" || lang == "ru" -> "DD.MM.YYYY"
+                lang == "fr" || lang == "es" || lang == "pt" || lang == "it" -> "DD/MM/YYYY"
+                else -> "YYYY-MM-DD"
             }
-            "LLL" -> localizedPattern("LL", locale) + " " + localizedPattern("LT", locale)
-            "LLLL" -> if (lang == "en") {
-                "EEEE, MMMM d, yyyy h:mm a"
-            } else {
-                localizedPattern("LL", locale) + " " + localizedPattern("LT", locale)
+            "LL" -> when {
+                isEnGbLike || isEnAuLike -> "D MMMM YYYY"
+                lang == "en" -> "MMMM D, YYYY"
+                lang == "zh" || lang == "ja" -> "YYYY年M月D日"
+                lang == "ko" -> "YYYY년 MMMM D일"
+                lang == "de" -> "D. MMMM YYYY"
+                lang == "es" || lang == "pt" -> "D [de] MMMM [de] YYYY"
+                lang == "ru" -> "D MMMM YYYY [г.]"
+                else -> "D MMMM YYYY"
             }
-            "l" -> localizedPattern("L", locale)
-            "ll" -> when (lang) {
-                "en" -> "MMM d, yyyy"
-                "zh", "ja" -> "yyyy年M月d日"
-                else -> "d MMM yyyy"
+            "LLL" -> when (lang) {
+                "ru" -> momentLocalizedPreset("LL", locale) + ", " + momentLocalizedPreset("LT", locale)
+                else -> momentLocalizedPreset("LL", locale) + " " + momentLocalizedPreset("LT", locale)
             }
-            "lll" -> localizedPattern("ll", locale) + " " + localizedPattern("LT", locale)
-            "llll" -> if (lang == "en") {
-                "EEE, MMM d, yyyy h:mm a"
-            } else {
-                localizedPattern("ll", locale) + " " + localizedPattern("LT", locale)
+            "LLLL" -> when {
+                isEnGbLike || isEnAuLike -> "dddd, D MMMM YYYY " + momentLocalizedPreset("LT", locale)
+                lang == "en" -> "dddd, MMMM D, YYYY h:mm A"
+                lang == "zh" || lang == "ja" -> "YYYY年M月D日 dddd " + momentLocalizedPreset("LT", locale)
+                lang == "ko" -> "YYYY년 MMMM D일 dddd A h:mm"
+                lang == "de" -> "dddd, D. MMMM YYYY HH:mm"
+                lang == "es" || lang == "pt" -> "dddd, D [de] MMMM [de] YYYY " + momentLocalizedPreset("LT", locale)
+                lang == "ru" -> "dddd, D MMMM YYYY [г.], H:mm"
+                else -> "dddd " + momentLocalizedPreset("LL", locale) + " " + momentLocalizedPreset("LT", locale)
             }
+            "l" -> momentLocalizedPreset("L", locale).replace("MM", "M").replace("DD", "D")
+            "ll" -> momentLocalizedPreset("LL", locale).replace("MMMM", "MMM")
+            "lll" -> momentLocalizedPreset("LLL", locale).replace("MMMM", "MMM")
+            "llll" -> momentLocalizedPreset("LLLL", locale).replace("dddd", "ddd").replace("MMMM", "MMM")
             else -> tag
         }
     }

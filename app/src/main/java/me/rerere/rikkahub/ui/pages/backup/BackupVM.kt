@@ -22,7 +22,12 @@ import me.rerere.rikkahub.data.st.import.StArchiveImporter
 import me.rerere.rikkahub.data.sync.webdav.WebDavBackupItem
 import me.rerere.rikkahub.data.sync.webdav.WebDavSync
 import me.rerere.rikkahub.data.sync.S3BackupItem
+import android.net.Uri
+import me.rerere.rikkahub.data.sync.BackupManager
 import me.rerere.rikkahub.data.sync.S3Sync
+import me.rerere.rikkahub.data.sync.UpstreamBackupCompat
+import me.rerere.rikkahub.data.sync.importer.DeepSeekImportResult
+import me.rerere.rikkahub.data.sync.importer.DeepSeekMigrator
 import me.rerere.rikkahub.utils.UiState
 import java.io.File
 
@@ -35,6 +40,8 @@ class BackupVM(
     private val conversationRepository: ConversationRepository,
     private val stArchiveImporter: StArchiveImporter,
     private val filesManager: FilesManager,
+    private val deepSeekMigrator: DeepSeekMigrator,
+    private val backupManager: BackupManager,
 ) : ViewModel() {
     val settings = settingsStore.settingsFlow.stateIn(
         scope = viewModelScope,
@@ -239,6 +246,14 @@ class BackupVM(
             )
         }
     }
+
+    suspend fun restoreFromDeepSeek(uri: Uri): DeepSeekImportResult = deepSeekMigrator.import(uri)
+
+    suspend fun buildUpstreamExportPreview(): UpstreamBackupCompat.UpstreamExportPreview =
+        backupManager.buildUpstreamExportPreview()
+
+    suspend fun exportUpstreamCompatibleBackup(): File =
+        backupManager.createUpstreamCompatibleBackup(includeDatabase = true, includeFiles = true)
 }
 
 data class ChatboxRestoreResult(

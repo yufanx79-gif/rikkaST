@@ -34,12 +34,13 @@ object MacroEngine {
         // 供 {{pick}} 等宏构建确定性种子）
         env.content = input
         env.contentHash = MacroHash.getStringHash(input)
-        return evaluateInternal(input, env, 0, 0)
+        return evaluateWithProcessors(input, env, 0, 0)
     }
 
     // ==================== 主流程 ====================
 
-    private fun evaluateInternal(input: String?, env: MacroEnv, contextOffset: Int, depth: Int): String {
+    /** 顶层及 ctx.resolve() 求值：运行前置/后置处理器（对齐 ST MacroEngine.evaluate） */
+    private fun evaluateWithProcessors(input: String?, env: MacroEnv, contextOffset: Int, depth: Int): String {
         if (input.isNullOrEmpty()) return ""
         if (depth > MAX_DEPTH) return input
 
@@ -51,6 +52,19 @@ object MacroEngine {
             evaluateDocument(preProcessed, macros, env, contextOffset, depth)
         }
         return runPostProcessors(evaluated)
+    }
+
+    /** 嵌套参数/scoped/变量值求值：不运行前后置处理器（对齐 ST MacroCstWalker.#evaluateRawContent） */
+    private fun evaluateRawContent(input: String?, env: MacroEnv, contextOffset: Int, depth: Int): String {
+        if (input.isNullOrEmpty()) return ""
+        if (depth > MAX_DEPTH) return input
+
+        val macros = scanMacros(input)
+        return if (macros.isEmpty()) {
+            input
+        } else {
+            evaluateDocument(input, macros, env, contextOffset, depth)
+        }
     }
 
     // ==================== 预处理 / 后处理 ====================
@@ -124,11 +138,16 @@ object MacroEngine {
         while (i < n - 1) {
             val c = text[i]
             // 转义 \{ \} 不视为宏起始
-            if (c == '\\' && (text[i + 1] == '{' || text[i + 1] == '}')) {
+            if (c == '\\' && (text[i + 1] == '\\' || text[i + 1] == '{' || text[i + 1] == '}')) {
                 i += 2
                 continue
             }
             if (c == '{' && text[i + 1] == '{') {
+                // 对齐 ST MacroLexer.js PlaintextOpenBrace: /\{(?=\{\{)/ — 首位 '{' 视作普通文本
+                if (i + 2 < n && text[i + 2] == '{') {
+                    i++
+                    continue
+                }
                 val end = findMacroEnd(text, i)
                 if (end == -1) {
                     i += 2
@@ -139,8 +158,11 @@ object MacroEngine {
                 val parsed = parseMacroInner(inner, i + 2, i, end + 1)
                 if (parsed != null) {
                     result += parsed
+                    i = end + 2
+                } else {
+                    // 非法宏开头：跳过 '{{' 继续扫描，使内部合法嵌套宏仍可求值（对齐 #flattenIncompleteMacro）
+                    i += 2
                 }
-                i = end + 2
             } else {
                 i++
             }
@@ -155,7 +177,7 @@ object MacroEngine {
         val n = text.length
         while (i < n - 1) {
             val c = text[i]
-            if (c == '\\' && (text[i + 1] == '{' || text[i + 1] == '}')) {
+            if (c == '\\' && (text[i + 1] == '\\' || text[i + 1] == '{' || text[i + 1] == '}')) {
                 i += 2
                 continue
             }
@@ -215,19 +237,21 @@ object MacroEngine {
             )
         }
 
-        // 变量简写 .name / $name
+        // 变量简写 .name / $name（对齐 ST MacroLexer var_identifier：允许前缀与变量名间有空白）
         if (inner[q] == '.' || inner[q] == '$') {
             val isGlobal = inner[q] == '$'
-            var nameEnd = q + 1
+            var identStart = q + 1
+            while (identStart < inner.length && inner[identStart].isWhitespace()) identStart++
+            var nameEnd = identStart
             if (nameEnd >= inner.length || !inner[nameEnd].isLetter()) return null
             nameEnd++
             while (nameEnd < inner.length && (inner[nameEnd].isLetterOrDigit() || inner[nameEnd] == '_' || inner[nameEnd] == '-')) {
                 nameEnd++
             }
             // 尾部连字符回退（避免吞掉 -- 操作符）
-            while (nameEnd > q + 2 && inner[nameEnd - 1] == '-') nameEnd--
+            while (nameEnd > identStart + 1 && inner[nameEnd - 1] == '-') nameEnd--
 
-            val varName = inner.substring(q + 1, nameEnd)
+            val varName = inner.substring(identStart, nameEnd)
 
             var opStart = nameEnd
             while (opStart < inner.length && inner[opStart].isWhitespace()) opStart++
@@ -254,6 +278,9 @@ object MacroEngine {
                     varName = varName,
                 )
             }
+
+            // ++ / -- 后不允许跟值表达式（对齐 ST MacroParser variableOperator）
+            if ((op == "++" || op == "--") && inner.substring(valueStart).isNotBlank()) return null
 
             // 值：操作符后余下文本（trim 后），记录其起始绝对位置
             var vs = valueStart
@@ -317,7 +344,7 @@ object MacroEngine {
         val n = inner.length
         while (i < n) {
             val c = inner[i]
-            if (c == '\\' && i + 1 < n && (inner[i + 1] == '{' || inner[i + 1] == '}')) {
+            if (c == '\\' && i + 1 < n && (inner[i + 1] == '\\' || inner[i + 1] == '{' || inner[i + 1] == '}')) {
                 i += 2
                 continue
             }
@@ -372,7 +399,7 @@ object MacroEngine {
      * 与旧「纯名称栈配对」的差异：旧算法会先把最内层同名 open 与 close 配对，
      * 导致相邻同名宏（如 `{{user}}A{{user}}B{{/user}}`）的配对结果与 ST 不一致。
      */
-    private fun matchScopes(macros: List<ScannedMacro>): Map<Int, Int> {
+    private fun matchScopes(macros: List<ScannedMacro>, env: MacroEnv): Map<Int, Int> {
         val matched = BooleanArray(macros.size)
         val insideScope = BooleanArray(macros.size)
         val pairs = mutableMapOf<Int, Int>()
@@ -382,10 +409,10 @@ object MacroEngine {
             if (m.isVariable || m.flags.closingBlock) continue
             if (matched[i] || insideScope[i]) continue
 
-            val closeIdx = findMatchingClosing(macros, matched, i)
+            val closeIdx = findMatchingClosing(macros, matched, i, env)
             if (closeIdx == -1) continue
 
-            if (!canAcceptScoped(m)) {
+            if (!canAcceptScoped(m, env)) {
                 // 无法接受 scoped 内容：两者保留原文（对应 ST keepRaw 分支）
                 m.keepRaw = true
                 macros[closeIdx].keepRaw = true
@@ -414,7 +441,7 @@ object MacroEngine {
     }
 
     /** 对齐 ST #findMatchingClosingMacro（变量表达式不参与匹配） */
-    private fun findMatchingClosing(macros: List<ScannedMacro>, matched: BooleanArray, openingIdx: Int): Int {
+    private fun findMatchingClosing(macros: List<ScannedMacro>, matched: BooleanArray, openingIdx: Int, env: MacroEnv): Int {
         val target = macros[openingIdx].name.lowercase()
         var depth = 1
         for (i in openingIdx + 1 until macros.size) {
@@ -427,19 +454,19 @@ object MacroEngine {
                 if (depth == 0) return i
             } else {
                 // 仅对可接受 scoped 内容的 open 递增深度（inline 宏不需要闭包）
-                if (canAcceptScoped(info)) depth++
+                if (canAcceptScoped(info, env)) depth++
             }
         }
         return -1
     }
 
-    /** 对齐 ST #canAcceptScopedContent */
-    private fun canAcceptScoped(m: ScannedMacro): Boolean {
+    /** 对齐 ST #canAcceptScopedContent（动态宏优先于静态注册表） */
+    private fun canAcceptScoped(m: ScannedMacro, env: MacroEnv): Boolean {
         if (m.isVariable) return false
         if (m.name == "//") {
             return m.args.isEmpty() || (m.args.size == 1 && m.args[0].text.isEmpty())
         }
-        val def = MacroRegistry.getPrimaryMacro(m.name) ?: return true // 未知宏允许
+        val def = resolveDynamicDefinition(m.name, env) ?: MacroRegistry.getPrimaryMacro(m.name) ?: return true // 未知宏允许
         if (def.list) return false
         val newCount = m.args.size + 1
         return newCount in def.minArgs..def.maxArgs
@@ -454,7 +481,7 @@ object MacroEngine {
         contextOffset: Int,
         depth: Int,
     ): String {
-        val pairs = matchScopes(macros)
+        val pairs = matchScopes(macros, env)
         val sb = StringBuilder()
         var cursor = 0
         var i = 0
@@ -535,7 +562,7 @@ object MacroEngine {
             evaluatedArgs += if (delay) {
                 raw
             } else {
-                evaluateInternal(text.substring(span.startAbs, span.endAbsExclusive), env, contextOffset + span.startAbs, depth + 1)
+                evaluateRawContent(text.substring(span.startAbs, span.endAbsExclusive), env, contextOffset + span.startAbs, depth + 1)
             }
         }
 
@@ -545,7 +572,7 @@ object MacroEngine {
             val value = if (delay) {
                 rawScoped
             } else {
-                val evaluated = evaluateInternal(rawScoped, env, contextOffset + scopedStart, depth + 1)
+                val evaluated = evaluateRawContent(rawScoped, env, contextOffset + scopedStart, depth + 1)
                 if (!m.flags.preserveWhitespace) trimScopedContent(evaluated) else evaluated
             }
             evaluatedArgs += value
@@ -576,7 +603,7 @@ object MacroEngine {
             globalOffset = contextOffset + m.startOffset,
             env = env,
             resolve = { t ->
-                evaluateInternal(t, env, contextOffset + m.startOffset, depth + 1)
+                evaluateRawContent(runPreProcessors(t), env, contextOffset + m.startOffset, depth + 1)
             },
             normalize = { normalizeMacroResult(it) },
             trimContent = { trimScopedContent(it) },
@@ -722,12 +749,18 @@ object MacroEngine {
         depth: Int,
     ): String {
         val vars = if (m.varIsGlobal) env.variables.global else env.variables.local
+        var lazyResolved = false
+        var lazyCached = ""
         val lazyValue: () -> String = {
-            if (m.varValueRaw.isEmpty()) {
-                ""
-            } else {
-                evaluateInternal(m.varValueRaw, env, contextOffset + m.varValueAbs, depth + 1)
+            if (!lazyResolved) {
+                lazyCached = if (m.varValueRaw.isEmpty()) {
+                    ""
+                } else {
+                    evaluateRawContent(m.varValueRaw, env, contextOffset + m.varValueAbs, depth + 1)
+                }
+                lazyResolved = true
             }
+            lazyCached
         }
 
         return when (m.varOperator) {
@@ -781,19 +814,28 @@ object MacroEngine {
             }
             "==" -> if ((vars.get(m.varName) ?: "") == lazyValue()) "true" else "false"
             "!=" -> if ((vars.get(m.varName) ?: "") != lazyValue()) "true" else "false"
-            ">" -> compareNumbers(vars.get(m.varName), lazyValue()) { a, b -> a > b }
-            ">=" -> compareNumbers(vars.get(m.varName), lazyValue()) { a, b -> a >= b }
-            "<" -> compareNumbers(vars.get(m.varName), lazyValue()) { a, b -> a < b }
-            "<=" -> compareNumbers(vars.get(m.varName), lazyValue()) { a, b -> a <= b }
+            ">" -> compareNumbers(vars.get(m.varName), lazyValue(), ">", env) { a, b -> a > b }
+            ">=" -> compareNumbers(vars.get(m.varName), lazyValue(), ">=", env) { a, b -> a >= b }
+            "<" -> compareNumbers(vars.get(m.varName), lazyValue(), "<", env) { a, b -> a < b }
+            "<=" -> compareNumbers(vars.get(m.varName), lazyValue(), "<=", env) { a, b -> a <= b }
             else -> ""
         }
     }
 
-    private fun compareNumbers(left: String?, right: String, op: (Double, Double) -> Boolean): String {
-        // 对齐 ST：Number() 语义（空串 → 0；不存在 → NaN → 'false'）
-        val a = left?.let { JsNumberNormalizer.parse(it) } ?: return "false"
-        val b = JsNumberNormalizer.parse(right) ?: return "false"
-        if (a.isNaN() || b.isNaN()) return "false"
+    private fun compareNumbers(
+        left: String?,
+        right: String,
+        opSymbol: String,
+        env: MacroEnv,
+        op: (Double, Double) -> Boolean,
+    ): String {
+        // 对齐 ST：Number() 语义（空串 → 0；不存在或非数值 → NaN → warn 并返回 'false'）
+        val a = left?.let { JsNumberNormalizer.parse(it) }
+        val b = JsNumberNormalizer.parse(right)
+        if (a == null || b == null || a.isNaN() || b.isNaN()) {
+            env.warn("Variable shorthand \"$opSymbol\" operator requires numeric values. Got: \"${left ?: ""}\" $opSymbol \"$right\"")
+            return "false"
+        }
         return if (op(a, b)) "true" else "false"
     }
 

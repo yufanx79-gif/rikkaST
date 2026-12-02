@@ -533,6 +533,38 @@ object TavernRuntimeManager {
 
     @Volatile private var webView: WebView? = null
 
+    private val pendingWebStorageCaptures = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.CompletableDeferred<String>>()
+
+    /**
+     * 主动触发主宿主 WebView 异步导出 localStorage + IndexedDB 全量逻辑快照，并原子落盘供 BackupManager 打包。
+     */
+    suspend fun captureWebViewStorageSnapshotPayload(timeoutMs: Long = 3_000L): String {
+        val wv = webView ?: return ""
+        val reqId = "wvsnap_" + System.nanoTime()
+        val deferred = kotlinx.coroutines.CompletableDeferred<String>()
+        pendingWebStorageCaptures[reqId] = deferred
+        try {
+            wv.post {
+                runCatching {
+                    wv.evaluateJavascript(
+                        "window.__rikkaTriggerWebViewStorageCapture && window.__rikkaTriggerWebViewStorageCapture('$reqId');",
+                        null,
+                    )
+                }.onFailure {
+                    pendingWebStorageCaptures.remove(reqId)?.complete("")
+                }
+            }
+            return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() }.orEmpty()
+        } finally {
+            pendingWebStorageCaptures.remove(reqId)
+        }
+    }
+
+    suspend fun captureWebViewStorageSnapshot(filesDir: java.io.File, timeoutMs: Long = 3_000L): Boolean {
+        val payload = captureWebViewStorageSnapshotPayload(timeoutMs)
+        return me.rerere.rikkahub.data.sync.TavernBackupSupport.writeSnapshotAtomically(filesDir, payload)
+    }
+
     // [batch17] 除主运行时页面外，还可能有若干「消息面板」WebView（每个面板一个）。
     // 脚本按钮可能注册在任意一个页面里，而 eval() 只打主页面 —— 这就是「按钮点了没反应」的原因。
     private val auxWebViews = java.util.Collections.synchronizedMap(java.util.WeakHashMap<WebView, String>())
@@ -707,7 +739,8 @@ object TavernRuntimeManager {
     /** 在主运行时 + 所有辅助 WebView 里执行同一段 JS（按钮派发用）。 */
     fun broadcast(script: String) {
         var n = 0
-        for (wv in auxWebViews.keys.toList()) {
+        val targets = synchronized(auxWebViews) { auxWebViews.keys.toList() }
+        for (wv in targets) {
             n++
             try { wv.post { runCatching { wv.evaluateJavascript(script, null) } } } catch (_: Throwable) { }
         }
@@ -945,6 +978,18 @@ object TavernRuntimeManager {
     @Volatile var conversationBrancher: ((Int, Int, String) -> String)? = null
 
     /**
+     * [Dim 3] 创建书签/检查点（ST `bookmarks.js:255 createNewBookmark` 落点）。
+     * 入参 (messageIndex, title)，返回 `{"ok":true,"id":"<新会话uuid>"}` 或 `{"ok":false,"error":"..."}`。
+     */
+    @Volatile var checkpointCreator: ((Int, String) -> String)? = null
+
+    /**
+     * [Dim 3] 直连切换指定楼层的 Swipe 变体（ST `swipe-picker.js:jumpToSwipe` 落点）。
+     * 入参 (messageIndex, swipeIndex)，返回是否持久化成功。
+     */
+    @Volatile var messageSwipeSelector: ((Int, Int) -> Boolean)? = null
+
+    /**
      * [v247] 切换到指定会话（ST `openCharacterChat(fileName)` 语义）。
      * 入参 = 会话 id 字符串；返回是否成功。
      */
@@ -1006,6 +1051,9 @@ object TavernRuntimeManager {
 
     /** JSR `setChatLorebook` / `rebindCharWorldbooks` / `rebindGlobalWorldbooks` 绑定回调（scope, namesJson）。 */
     @Volatile var lorebookRebinder: ((String, String) -> Boolean)? = null
+
+    /** [Dim 6] st-compat/group-chats.js 群聊写接口（list/createChat/edit/delete）回写 Kotlin 持久化处理器 */
+    @Volatile var groupChatHandler: ((String?, String?) -> String)? = null
 
     /** JS 自定义斜杠命令异步等待槽（seq → deferred）。 */
     val pendingSlash = ConcurrentHashMap<Long, CompletableDeferred<String>>()
@@ -1661,6 +1709,7 @@ object TavernRuntimeManager {
     fun ensureContext(context: Context) {
         val appCtx = context.applicationContext
         appContext = appCtx
+        me.rerere.rikkahub.data.ai.transformers.PromptInjectionTransformer.attachTimedEffectsStore(WorldInfoTimedEffectsStore(appCtx.filesDir))
         logLastProcessExitInfo(appCtx)
     }
 
@@ -2357,8 +2406,66 @@ object TavernRuntimeManager {
     /** Kotlin → JS 事件。 */
     fun fireEvent(name: String, payloadJson: String = "{}", onResult: ((String) -> Unit)? = null) {
         if (developerMode) appendLog("debug", "[event] $name $payloadJson")
-        val script = "window.__rikkaEmit && window.__rikkaEmit(${JSONObject.quote(name)}, $payloadJson);"
+        val safePayload = JSONObject.quote(payloadJson.ifBlank { "{}" })
+        val script = "window.__rikkaEmit && window.__rikkaEmit(${JSONObject.quote(name)}, (function(p){try{return JSON.parse(p);}catch(_e){return {};}})($safePayload));"
         if (onResult != null) eval(script, onResult) else eval(script)
+    }
+
+    private val vectorReqIdRegex = Regex("^[a-zA-Z0-9._-]{1,64}$")
+
+    internal fun isValidVectorReqId(reqId: String?): Boolean =
+        reqId != null && vectorReqIdRegex.matches(reqId)
+
+    internal fun escapeJsJsonLiteral(raw: String): String =
+        JSONObject.quote(raw)
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029")
+
+    internal fun buildVectorCallbackScript(reqId: String, resultJson: String): String {
+        val safeReqId = escapeJsJsonLiteral(reqId)
+        val safeResult = escapeJsJsonLiteral(resultJson)
+        return "window.__rikkaVectorCallback && window.__rikkaVectorCallback($safeReqId, $safeResult);"
+    }
+
+    private fun vectorErrorJson(message: String): String =
+        kotlinx.serialization.json.buildJsonObject {
+            put("ok", kotlinx.serialization.json.JsonPrimitive(false))
+            put("error", kotlinx.serialization.json.JsonPrimitive(message))
+        }.toString()
+
+    internal fun dispatchVectorOpAsync(
+        reqId: String?,
+        op: String?,
+        payloadJson: String?,
+        timeoutMs: Long = 60_000L,
+        executor: suspend (String, String) -> String = { o, p -> TavernVectorStore.execute(o, p) },
+        sink: (String) -> Unit = { script -> eval(script) },
+    ): Boolean {
+        if (reqId == null || !isValidVectorReqId(reqId)) {
+            appendLog("warn", "[vector] rejected invalid reqId")
+            return false
+        }
+        val safeOp = op ?: ""
+        val safePayload = payloadJson ?: "{}"
+        val opScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        opScope.launch {
+            try {
+                val out = withTimeoutOrNull(timeoutMs) {
+                    runCatching { executor(safeOp, safePayload) }.getOrElse { e ->
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        appendLog("warn", "[vector] $safeOp failed: ${e.message}")
+                        vectorErrorJson(e.message ?: "vector op failed")
+                    }
+                } ?: run {
+                    appendLog("warn", "[vector] $safeOp async timeout")
+                    vectorErrorJson("vector op timeout")
+                }
+                sink(buildVectorCallbackScript(reqId, out))
+            } finally {
+                opScope.cancel()
+            }
+        }
+        return true
     }
 
     /** 在运行时（WebView）中执行一段 JS 脚本（/js 命令）。结果经 emitEvent("js_result") 异步回传。 */
@@ -3324,6 +3431,34 @@ object TavernRuntimeManager {
     @Keep
     class TavernJsBridge {
         @JavascriptInterface
+        fun onWebViewStorageSnapshot(requestId: String, payload: String) {
+            pendingWebStorageCaptures.remove(requestId)?.complete(payload)
+        }
+
+        @JavascriptInterface
+        fun peekPendingWebViewStorageSnapshot(): String {
+            val filesDir = appContext?.filesDir ?: return ""
+            return me.rerere.rikkahub.data.sync.TavernBackupSupport
+                .peekPendingSnapshot(filesDir)
+                .orEmpty()
+        }
+
+        @JavascriptInterface
+        fun confirmWebViewStorageSnapshotRestored(): Boolean {
+            val filesDir = appContext?.filesDir ?: return false
+            return me.rerere.rikkahub.data.sync.TavernBackupSupport
+                .confirmPendingSnapshotRestored(filesDir)
+        }
+
+        @JavascriptInterface
+        fun consumePendingWebViewStorageSnapshot(): String {
+            val filesDir = appContext?.filesDir ?: return ""
+            return me.rerere.rikkahub.data.sync.TavernBackupSupport
+                .consumePendingSnapshotAtomically(filesDir)
+                .orEmpty()
+        }
+
+        @JavascriptInterface
         fun getVersion(): String = TAVERN_ST_COMPAT_VERSION
 
         @JavascriptInterface
@@ -3335,7 +3470,7 @@ object TavernRuntimeManager {
 
         /** 当前助手卡内 tavern_helper（scripts / variables），JSR 卡脚本语义。 */
         @JavascriptInterface
-        fun getTavernScriptsJson(): String = tavernScriptsSupplier?.invoke() ?: "{}"
+        fun getTavernScriptsJson(): String = runCatching { tavernScriptsSupplier?.invoke() ?: "{}" }.getOrDefault("{}")
 
         /**
          * [v246] JSR `getPreset()` / `getPreset('in_use')` 的数据源。
@@ -3343,10 +3478,10 @@ object TavernRuntimeManager {
          * 因为脚本用 `getPreset(...)?.prompts` 判空，`{}` 会让 `.prompts` 变 undefined 再 .find 抛错。
          */
         @JavascriptInterface
-        fun getTavernPresetJson(): String {
+        fun getTavernPresetJson(): String = runCatching {
             val raw = tavernPresetSupplier?.invoke().orEmpty()
-            return raw.ifBlank { "null" }
-        }
+            raw.ifBlank { "null" }
+        }.getOrDefault("null")
 
         /**
          * [v246] JSR 音频指令单一入口。
@@ -3500,6 +3635,18 @@ object TavernRuntimeManager {
         fun getActionLoaderStateJson(): String =
             """{"count":$actionLoaderCount,"blocking":$actionLoaderBlocking}"""
 
+        /**
+         * [Dim 7] 非阻塞异步向量桥：在 Dispatchers.IO 执行，结果经严格转义后异步回推 `window.__rikkaVectorCallback`，
+         * 彻底避免阻塞 WebView JavaBridge 线程。
+         */
+        @JavascriptInterface
+        fun vectorOpAsync(reqId: String?, op: String?, payloadJson: String?): Boolean {
+            return dispatchVectorOpAsync(reqId, op, payloadJson)
+        }
+
+        /**
+         * 兼容旧版同步调用；同步等待上限收紧至 5 秒，新调用请一律走 [vectorOpAsync]。
+         */
         @JavascriptInterface
         fun vectorOp(op: String, payloadJson: String): String {
             val result = java.util.concurrent.CompletableFuture<String>()
@@ -3509,14 +3656,14 @@ object TavernRuntimeManager {
                     .onSuccess { result.complete(it) }
                     .onFailure { e ->
                         appendLog("warn", "[vector] ${op} failed: ${e.message}")
-                        result.complete("""{"ok":false,"error":"${e.message ?: "vector op failed"}"}""")
+                        result.complete(vectorErrorJson(e.message ?: "vector op failed"))
                     }
             }
-            return runCatching { result.get(60, java.util.concurrent.TimeUnit.SECONDS) }
+            return runCatching { result.get(5, java.util.concurrent.TimeUnit.SECONDS) }
                 .getOrElse {
                     scope.cancel()
-                    appendLog("warn", "[vector] ${op} timeout")
-                    """{"ok":false,"error":"vector op timeout"}"""
+                    appendLog("warn", "[vector] ${op} timeout (5s sync cap)")
+                    vectorErrorJson("vector op timeout")
                 }
         }
 
@@ -3598,6 +3745,24 @@ object TavernRuntimeManager {
             }
         }
 
+        /**
+         * [Dim 6] 群聊单入口持久化桥（op ∈ {list, createChat, edit, delete}）。
+         * 白名单校验、成员 ID 校验与异常兜底均在 Kotlin 侧完成，绝不向 WebView 抛出未捕获异常。
+         */
+        @JavascriptInterface
+        fun groupChatOp(op: String?, payloadJson: String?): String {
+            val handler = TavernRuntimeManager.groupChatHandler
+                ?: return """{"ok":false,"error":"group chat handler not wired"}"""
+            return try {
+                handler(op, payloadJson)
+            } catch (e: Exception) {
+                kotlinx.serialization.json.buildJsonObject {
+                    put("ok", kotlinx.serialization.json.JsonPrimitive(false))
+                    put("error", kotlinx.serialization.json.JsonPrimitive(e.message ?: "group chat op failed"))
+                }.toString()
+            }
+        }
+
         /** [v246] JSR `replacePreset(name, preset)` 的落点。 */
         @JavascriptInterface
         fun saveTavernPreset(name: String, rawJson: String): Boolean {
@@ -3613,11 +3778,52 @@ object TavernRuntimeManager {
          */
         @JavascriptInterface
         fun branchConversation(messageIndex: Int, swipeId: Int, title: String): String {
+            if (messageIndex < 0) return buildJsonObject {
+                put("ok", false)
+                put("error", "invalid message index")
+            }.toString()
             val brancher = conversationBrancher ?: return """{"ok":false,"error":"brancher not wired"}"""
             return runCatching { brancher(messageIndex, swipeId, title) }
                 .getOrElse { e ->
                     appendLog("warn", "[branch] failed: ${e.message}")
-                    """{"ok":false,"error":"${e.message ?: "branch failed"}"}"""
+                    buildJsonObject {
+                        put("ok", false)
+                        put("error", e.message ?: "branch failed")
+                    }.toString()
+                }
+        }
+
+        /**
+         * [Dim 3] 创建书签/检查点（保留父子链接与状态克隆）。
+         */
+        @JavascriptInterface
+        fun createCheckpoint(messageIndex: Int, title: String): String {
+            if (messageIndex < 0) return buildJsonObject {
+                put("ok", false)
+                put("error", "invalid message index")
+            }.toString()
+            val creator = checkpointCreator ?: return """{"ok":false,"error":"checkpointCreator not wired"}"""
+            return runCatching { creator(messageIndex, title) }
+                .getOrElse { e ->
+                    appendLog("warn", "[checkpoint] failed: ${e.message}")
+                    buildJsonObject {
+                        put("ok", false)
+                        put("error", e.message ?: "checkpoint failed")
+                    }.toString()
+                }
+        }
+
+        /**
+         * [Dim 3] 切换指定楼层的 Swipe 变体并直达 Kotlin `MessageNode.selectIndex` 持久化。
+         */
+        @JavascriptInterface
+        fun selectMessageSwipe(messageIndex: Int, swipeIndex: Int): Boolean {
+            if (messageIndex < 0 || swipeIndex < 0) return false
+            val selector = messageSwipeSelector ?: return false
+            return runCatching { selector(messageIndex, swipeIndex) }
+                .getOrElse { e ->
+                    appendLog("warn", "[swipe] selectMessageSwipe failed: ${e.message}")
+                    false
                 }
         }
 
@@ -3680,15 +3886,15 @@ object TavernRuntimeManager {
 
         /** 卡内嵌世界书读取（JSR `loadWorldInfo` 语义）。 */
         @JavascriptInterface
-        fun getLorebookJson(name: String): String = tavernLorebookSupplier?.invoke(name) ?: "{}"
+        fun getLorebookJson(name: String): String = runCatching { tavernLorebookSupplier?.invoke(name) ?: "{}" }.getOrDefault("{}")
 
         /** 当前角色卡最小信息（JSR `characters[i].data.extensions.world` 语义）。 */
         @JavascriptInterface
-        fun getCharacterJson(): String = tavernCharacterSupplier?.invoke() ?: "{}"
+        fun getCharacterJson(): String = runCatching { tavernCharacterSupplier?.invoke() ?: "{}" }.getOrDefault("{}")
 
         /** [v208] 可用世界书名列表（ST world_names / selected_world_info / world_info）。 */
         @JavascriptInterface
-        fun getWorldNamesJson(): String = worldNamesSupplier?.invoke() ?: "{}"
+        fun getWorldNamesJson(): String = runCatching { worldNamesSupplier?.invoke() ?: "{}" }.getOrDefault("{}")
 
         /**
          * [v247 B 组] 全部角色卡（ST `characters[]` 形状）。
@@ -3784,8 +3990,9 @@ object TavernRuntimeManager {
          * 未接线时返回 `"{}"`（运行时保持 stub 默认值）。
          */
         @JavascriptInterface
-        fun getChatCompletionSettingsJson(): String =
+        fun getChatCompletionSettingsJson(): String = runCatching {
             chatCompletionSettingsSupplier?.invoke()?.takeIf { it.isNotBlank() } ?: "{}"
+        }.getOrDefault("{}")
 
         /**
          * [v251] 脚本库面板逐条启停（JS → 宿主）。
@@ -4198,7 +4405,7 @@ object TavernRuntimeManager {
 
         /** 第三方扩展设置（extension_settings 非 variables 部分）。 */
         @JavascriptInterface
-        fun getThirdPartySettingsJson(): String = thirdPartySettingsSupplier?.invoke() ?: "{}"
+        fun getThirdPartySettingsJson(): String = runCatching { thirdPartySettingsSupplier?.invoke() ?: "{}" }.getOrDefault("{}")
 
         /** 第三方扩展设置回写（JS 侧 saveSettingsDebounced 调用时携带全量 JSON）。 */
         @JavascriptInterface
@@ -4439,17 +4646,17 @@ object TavernRuntimeManager {
         }
 
         @JavascriptInterface
-        fun listUserImagesJson(folder: String): String {
-            val ctx = appContext ?: return "[]"
+        fun listUserImagesJson(folder: String): String = runCatching {
+            val ctx = appContext ?: return@runCatching "[]"
             val safeFolder = folder.trim().replace(Regex("[^a-zA-Z0-9._\u4e00-\u9fa5-]"), "_").ifBlank { "default" }
             val dir = File(ctx.filesDir, "tavern-user/images/$safeFolder")
-            if (!dir.isDirectory) return "[]"
+            if (!dir.isDirectory) return@runCatching "[]"
             val arr = org.json.JSONArray()
             dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }?.forEach { f ->
                 arr.put("/user/images/$safeFolder/${f.name}")
             }
-            return arr.toString()
-        }
+            arr.toString()
+        }.getOrDefault("[]")
 
         @JavascriptInterface
         fun deleteUserImage(relPath: String): Boolean {
@@ -4526,6 +4733,7 @@ object TavernRuntimeManager {
          * [ST 1.19 P0] JS `substituteParams` / `substituteParamsExtended` 同步宏桥：
          * 直接调用 Kotlin 原生 `MacroEngine.evaluate`，支持全部 82+ 具名宏与 `TavernVariableStore` 读写。
          */
+        @JvmOverloads
         @JavascriptInterface
         fun substituteParams(text: String, contextJson: String = "{}"): String {
             return evaluateMacrosFromJs(text, contextJson)
@@ -5155,7 +5363,7 @@ internal fun resolveStCompatShimPathPure(
 
 /** 兼容层路径形态校验：`xxx.js` 或 `a/b.js`（段字符白名单，防目录穿越）。 */
 internal fun isPlausibleStModulePathPure(rel: String): Boolean {
-    if (!rel.endsWith(".js")) return false
+    if (!(rel.endsWith(".js") || rel.endsWith(".mjs"))) return false
     val segs = rel.split('/')
     if (segs.isEmpty()) return false
     return segs.all { seg ->

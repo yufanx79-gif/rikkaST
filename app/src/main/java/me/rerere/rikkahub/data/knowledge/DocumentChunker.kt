@@ -1,7 +1,5 @@
 package me.rerere.rikkahub.data.knowledge
 
-import android.util.Log
-
 /**
  * 文档分块引擎（递归多级分块，对标 LlamaIndex SentenceSplitter）
  *
@@ -10,7 +8,7 @@ import android.util.Log
  * 2. 按句子边界（中英文句号/问号/感叹号）切
  * 3. 按短语（逗号/分号）切
  * 4. 按空格切
- * 5. 按字符切
+ * 5. 按固定字符长度安全切片（避免逐字符生成海量碎片对象）
  *
  * 超出 chunkSize 时递归使用下一级切分方式。
  * 用 token 数（而非句数）控制块大小。
@@ -22,6 +20,7 @@ class DocumentChunker {
         private const val DEFAULT_CHUNK_SIZE = 1024     // 默认每块 token 数（对标 LlamaIndex）
         private const val DEFAULT_CHUNK_OVERLAP = 200   // 默认重叠 token 数（对标 LlamaIndex）
         private const val PARAGRAPH_SEP = "\n\n\n"
+        private const val TOKENS_PER_CHAR = 0.75
     }
 
     data class ChunkResult(
@@ -44,13 +43,18 @@ class DocumentChunker {
         overlap: Int = DEFAULT_CHUNK_OVERLAP,
     ): ChunkResult {
         if (text.isBlank()) return ChunkResult(emptyList(), 0)
-        if (overlap >= chunkSize) return chunkDocument(text, chunkSize, chunkSize / 5)
+        val safeChunkSize = chunkSize.coerceAtLeast(1)
+        val safeOverlap = when {
+            overlap < 0 -> 0
+            overlap >= safeChunkSize -> safeChunkSize / 5
+            else -> overlap
+        }
 
         // 1. 递归切分到不超过 chunkSize 的片段
-        val splits = splitRecursive(text, chunkSize)
+        val splits = splitRecursive(text, safeChunkSize)
 
         // 2. 合并成块（含重叠）
-        val chunks = mergeWithOverlap(splits, chunkSize, overlap)
+        val chunks = mergeWithOverlap(splits, safeChunkSize, safeOverlap)
 
         return ChunkResult(chunks, chunks.size)
     }
@@ -75,10 +79,10 @@ class DocumentChunker {
     )
 
     /** 估算 token 数（中英文混合，每字~0.75 token） */
-    private fun estimateTokens(text: String): Int = maxOf(1, (text.length * 0.75).toInt())
+    private fun estimateTokens(text: String): Int = maxOf(1, (text.length * TOKENS_PER_CHAR).toInt())
 
     /**
-     * 递归拆分：先用段落分隔符，不行用句子，再不行用短语，最后字符
+     * 递归拆分：先用段落分隔符，不行用句子，再不行用短语，最后按定长安全切片
      */
     private fun splitRecursive(text: String, chunkSize: Int): List<Split> {
         val tokenSize = estimateTokens(text)
@@ -107,13 +111,30 @@ class DocumentChunker {
         // 第4级：按空格切
         val byWord = text.split(Regex("\\s+")).filter { it.isNotBlank() }
         if (byWord.size > 1) {
-            return byWord.map { Split(it, isComplete = false, estimateTokens(it)) }
+            return byWord.flatMap { word ->
+                if (estimateTokens(word) <= chunkSize) {
+                    listOf(Split(word, isComplete = false, estimateTokens(word)))
+                } else {
+                    sliceFixedLength(word, chunkSize)
+                }
+            }
         }
 
-        // 第5级：逐字符（极极端情况）
-        return text.map { c ->
-            Split(c.toString(), isComplete = false, 1)
+        // 第5级：按定长安全切片（防止超长无标点文本逐字符拆出数十万碎片导致 OOM）
+        return sliceFixedLength(text, chunkSize)
+    }
+
+    private fun sliceFixedLength(text: String, chunkSize: Int): List<Split> {
+        val maxChars = maxOf(1, (chunkSize / TOKENS_PER_CHAR).toInt())
+        val result = ArrayList<Split>((text.length + maxChars - 1) / maxChars)
+        var start = 0
+        while (start < text.length) {
+            val end = minOf(text.length, start + maxChars)
+            val part = text.substring(start, end)
+            result.add(Split(part, isComplete = false, estimateTokens(part)))
+            start = end
         }
+        return result
     }
 
     private fun splitByParagraph(text: String): List<String> {
@@ -150,6 +171,7 @@ class DocumentChunker {
         var i = 0
 
         while (i < splits.size) {
+            val chunkStartIndex = i
             val currentChunk = mutableListOf<Split>()
             var currentTokens = 0
 
@@ -179,16 +201,17 @@ class DocumentChunker {
                 ))
                 sentenceIndex += currentChunk.size
 
-                // 计算重叠：从 i 往回退
+                // 计算重叠：从当前块末尾 i 往回退，但严格保证下轮起点 > chunkStartIndex，
+                // 防止单条 Split 的 tokenSize >= overlap 时回退到原位形成无限死循环和 OOM。
                 if (overlap > 0 && i < splits.size) {
                     var overlapTokens = 0
                     var backtrack = i - 1
-                    while (backtrack >= 0 && overlapTokens < overlap) {
+                    while (backtrack > chunkStartIndex && overlapTokens + splits[backtrack].tokenSize <= overlap) {
                         overlapTokens += splits[backtrack].tokenSize
                         backtrack--
                     }
-                    i = maxOf(backtrack + 1, i - (overlap * 2)) // 至少回退一点
-                    i = maxOf(0, i)
+                    val nextStart = maxOf(chunkStartIndex + 1, backtrack + 1)
+                    i = minOf(i, nextStart)
                 }
             }
         }

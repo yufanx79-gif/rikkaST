@@ -458,11 +458,13 @@ export function regexFromString(input, extraFlags = '') {
         let body = raw;
         let flags = '';
         const slashMatch = raw.match(/^\/([\s\S]*)\/([a-zA-Z]*)$/);
-        if (slashMatch) {
+        const validSlashFlags = slashMatch && (!slashMatch[2] || /^(?!.*?(.).*?\1)[gmixXsuUAJ]+$/.test(slashMatch[2]));
+        if (validSlashFlags) {
             body = slashMatch[1];
             flags = slashMatch[2] || '';
         } else {
-            // Un-delimited regex strings default to global matching for parity with Kotlin RegexScriptEngine.isGlobalPattern
+            // Un-delimited regex strings (or slash-like literals with invalid/duplicate flags, e.g. /foo/bar, /abc/gg)
+            // default to global matching for parity with Kotlin RegexScriptEngine.parseSlashForm & ST utils.js:1393
             flags = 'g';
         }
         // Extract leading PCRE-style inline flags e.g. (?i), (?is), (?ims) for JS RegExp compatibility
@@ -642,7 +644,166 @@ export function stringToRange(..._args) { return null; }
 export const supportedImageMimeTypes = Object.freeze(['image/jpeg', 'image/png', 'image/bmp', 'image/tiff', 'image/gif', 'image/apng', 'image/webp', 'image/avif']);
 export function textValueMatcher(..._args) { return null; }
 export function throttle(fn) { return typeof fn === 'function' ? fn : (() => {}); }
-export function timestampToMoment(..._args) { return null; }
+const __rikkaMonthNames = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December',
+];
+const __rikkaMonthShort = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const __rikkaDayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const __rikkaDayShort = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const __rikkaDateCache = new Map();
+
+function __rikkaParseTimestampToDate(timestamp) {
+    if (timestamp === null || timestamp === undefined || timestamp === '') return null;
+    if (timestamp instanceof Date) {
+        return Number.isNaN(timestamp.getTime()) ? null : new Date(timestamp.getTime());
+    }
+    if (typeof timestamp === 'number' || (typeof timestamp === 'string' && /^\d+$/.test(timestamp.trim()))) {
+        const num = Number(timestamp);
+        if (!Number.isFinite(num) || num < 0) return null;
+        const d = new Date(num);
+        return Number.isNaN(d.getTime()) ? null : d;
+    }
+    if (typeof timestamp !== 'string') return null;
+    const str = timestamp.trim();
+    if (!str) return null;
+
+    // ST meridiem format: e.g. "November 28, 2026 3:45pm" or "Nov 28, 2026 3:45:10 AM"
+    const mSt = str.match(/^([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(am|pm)?)?$/i);
+    if (mSt) {
+        const monStr = mSt[1].toLowerCase();
+        let monIdx = __rikkaMonthNames.findIndex((m) => m.toLowerCase() === monStr);
+        if (monIdx === -1) monIdx = __rikkaMonthShort.findIndex((m) => m.toLowerCase() === monStr.slice(0, 3));
+        if (monIdx !== -1) {
+            const day = Number(mSt[2]);
+            const year = Number(mSt[3]);
+            let hour = mSt[4] !== undefined ? Number(mSt[4]) : 0;
+            const minute = mSt[5] !== undefined ? Number(mSt[5]) : 0;
+            const second = mSt[6] !== undefined ? Number(mSt[6]) : 0;
+            const meridiem = mSt[7] ? mSt[7].toLowerCase() : '';
+            if (meridiem === 'pm' && hour < 12) hour += 12;
+            if (meridiem === 'am' && hour === 12) hour = 0;
+            const d = new Date(year, monIdx, day, hour, minute, second, 0);
+            if (!Number.isNaN(d.getTime())) return d;
+        }
+    }
+
+    // Standard ISO-8601 / RFC2822 fallback
+    const parsedMs = Date.parse(str);
+    if (!Number.isNaN(parsedMs)) {
+        return new Date(parsedMs);
+    }
+    return null;
+}
+
+function __rikkaFormatDate(date, fmt) {
+    if (!date || Number.isNaN(date.getTime())) return 'Invalid date';
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const pad3 = (n) => String(n).padStart(3, '0');
+    const Y = date.getFullYear();
+    const M = date.getMonth();
+    const D = date.getDate();
+    const H = date.getHours();
+    const h12 = H % 12 === 0 ? 12 : H % 12;
+    const m = date.getMinutes();
+    const s = date.getSeconds();
+    const ms = date.getMilliseconds();
+    const dow = date.getDay();
+    const ampm = H >= 12 ? 'pm' : 'am';
+
+    const pattern = String(fmt || 'YYYY-MM-DDTHH:mm:ssZ');
+    const expanded = pattern
+        .replace(/\bLLLL\b/g, 'dddd, MMMM D, YYYY h:mm A')
+        .replace(/\bLLL\b/g, 'MMMM D, YYYY h:mm A')
+        .replace(/\bLL\b/g, 'MMMM D, YYYY')
+        .replace(/\bLTS\b/g, 'h:mm:ss A')
+        .replace(/\bLT\b/g, 'h:mm A')
+        .replace(/\bL\b/g, 'MM/DD/YYYY');
+
+    return expanded.replace(/YYYY|YY|MMMM|MMM|MM|M|DD|D|dddd|ddd|HH|H|hh|h|mm|m|ss|s|SSS|A|a|Z/g, (tok) => {
+        switch (tok) {
+            case 'YYYY': return String(Y);
+            case 'YY': return String(Y).slice(-2);
+            case 'MMMM': return __rikkaMonthNames[M];
+            case 'MMM': return __rikkaMonthShort[M];
+            case 'MM': return pad2(M + 1);
+            case 'M': return String(M + 1);
+            case 'DD': return pad2(D);
+            case 'D': return String(D);
+            case 'dddd': return __rikkaDayNames[dow];
+            case 'ddd': return __rikkaDayShort[dow];
+            case 'HH': return pad2(H);
+            case 'H': return String(H);
+            case 'hh': return pad2(h12);
+            case 'h': return String(h12);
+            case 'mm': return pad2(m);
+            case 'm': return String(m);
+            case 'ss': return pad2(s);
+            case 's': return String(s);
+            case 'SSS': return pad3(ms);
+            case 'A': return ampm.toUpperCase();
+            case 'a': return ampm;
+            case 'Z': {
+                const off = -date.getTimezoneOffset();
+                const sign = off >= 0 ? '+' : '-';
+                const abs = Math.abs(off);
+                return `${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)}`;
+            }
+            default: return tok;
+        }
+    });
+}
+
+function __rikkaCreateMomentWrapper(date) {
+    const valid = Boolean(date && !Number.isNaN(date.getTime()));
+    let loc = 'en';
+    const wrapper = {
+        _isAMomentObject: true,
+        isValid: () => valid,
+        format: (fmt) => (valid ? __rikkaFormatDate(date, fmt) : 'Invalid date'),
+        valueOf: () => (valid ? date.getTime() : NaN),
+        unix: () => (valid ? Math.floor(date.getTime() / 1000) : NaN),
+        toDate: () => (valid ? new Date(date.getTime()) : new Date(NaN)),
+        toISOString: () => (valid ? date.toISOString() : null),
+        toString: () => (valid ? date.toString() : 'Invalid date'),
+        locale: (newLoc) => {
+            if (typeof newLoc === 'string' && newLoc) {
+                loc = newLoc;
+                return wrapper;
+            }
+            return loc;
+        },
+        fromNow: () => {
+            if (!valid) return 'Invalid date';
+            const diffSec = Math.round((Date.now() - date.getTime()) / 1000);
+            const abs = Math.abs(diffSec);
+            const suffix = diffSec >= 0 ? 'ago' : 'from now';
+            if (abs < 45) return diffSec >= 0 ? 'a few seconds ago' : 'in a few seconds';
+            if (abs < 3600) return `${Math.max(1, Math.round(abs / 60))} minutes ${suffix}`;
+            if (abs < 86400) return `${Math.max(1, Math.round(abs / 3600))} hours ${suffix}`;
+            return `${Math.max(1, Math.round(abs / 86400))} days ${suffix}`;
+        },
+    };
+    return wrapper;
+}
+
+export function timestampToMoment(timestamp) {
+    const cacheKey = (timestamp instanceof Date) ? `Date:${timestamp.getTime()}` : timestamp;
+    let cachedMs;
+    if (__rikkaDateCache.has(cacheKey)) {
+        cachedMs = __rikkaDateCache.get(cacheKey);
+    } else {
+        const parsedDate = __rikkaParseTimestampToDate(timestamp);
+        cachedMs = parsedDate ? parsedDate.getTime() : null;
+        if (__rikkaDateCache.size > 500) __rikkaDateCache.clear();
+        __rikkaDateCache.set(cacheKey, cachedMs);
+    }
+    const realMoment = (typeof globalThis !== 'undefined' && globalThis.SillyTavern?.libs?.moment) || null;
+    if (typeof realMoment === 'function' && typeof realMoment.invalid === 'function') {
+        return cachedMs !== null ? realMoment(cachedMs) : realMoment.invalid();
+    }
+    return __rikkaCreateMomentWrapper(cachedMs !== null ? new Date(cachedMs) : null);
+}
 export function toggleDrawer(..._args) { return null; }
 export function trimSpaces(s) { return String(s ?? '').trim(); }
 export function trimToEndSentence(..._args) { return null; }

@@ -105,12 +105,16 @@ class WebDavSync(
     suspend fun prepareBackupFile(config: WebDavConfig): File = backupManager.createBackup(
         includeDatabase = WebDavConfig.BackupItem.DATABASE in config.items,
         includeFiles = WebDavConfig.BackupItem.FILES in config.items,
+        includeTavernData = WebDavConfig.BackupItem.TAVERN_DATA in config.items,
+        includeTavernExtensions = WebDavConfig.BackupItem.TAVERN_EXTENSIONS in config.items,
     )
 
     private suspend fun restoreFromBackupFile(backupFile: File, config: WebDavConfig) = backupManager.stageRestore(
         archive = backupFile,
         includeDatabase = WebDavConfig.BackupItem.DATABASE in config.items,
         includeFiles = WebDavConfig.BackupItem.FILES in config.items,
+        includeTavernData = WebDavConfig.BackupItem.TAVERN_DATA in config.items,
+        includeTavernExtensions = WebDavConfig.BackupItem.TAVERN_EXTENSIONS in config.items,
     )
 
 }

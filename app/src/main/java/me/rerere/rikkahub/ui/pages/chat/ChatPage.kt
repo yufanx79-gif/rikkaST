@@ -52,6 +52,7 @@ import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.draw.blur
 import me.rerere.rikkahub.ui.components.frosted.ChatTopFadeOverlay
@@ -98,7 +99,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.dokar.sonner.ToastType
+import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.hazeSource
+import me.rerere.rikkahub.ui.components.ai.ChatBlurPolicy
+import me.rerere.rikkahub.ui.components.ai.ChatTopBarCapsule
+import me.rerere.rikkahub.ui.components.ai.chatInputHaze
+import me.rerere.rikkahub.ui.components.ai.rememberIsMemoryCritical
 import dev.chrisbanes.haze.rememberHazeState
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -154,10 +160,13 @@ import me.rerere.ai.ui.isEmptyInputMessage
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import org.koin.androidx.compose.koinViewModel
+
 import org.koin.compose.koinInject
 import org.koin.core.parameter.parametersOf
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.Uuid
+
+private val TopBarHazeShape = RoundedCornerShape(0.dp)
 
 @Composable
 fun ChatPage(
@@ -196,10 +205,19 @@ fun ChatPage(
 
     // 酒馆运行时：注册当前会话上下文（变量 / MVU / 脚本宿主）
     val chatListState = rememberLazyListState()
+    val scrollToBottomRequestId = vm.scrollToBottomRequestId
+    LaunchedEffect(scrollToBottomRequestId) {
+        if (scrollToBottomRequestId > 0) {
+            val targetIdx = vm.conversation.value.messageNodes.lastIndex.coerceAtLeast(0)
+            chatListState.scrollToBottomAligned(targetIdx)
+        }
+    }
     val tavernLatestConversation = rememberUpdatedState(conversation)
     val tavernLatestSettings = rememberUpdatedState(setting)
-    // [v214 / P0-1] key 追加 assistantId 与 setting.init：会话/设置数据从 dummy 切换到真实值时必须重跑
-    LaunchedEffect(conversation.id, conversation.assistantId, setting.init) {
+    // [v214 / P0-1] key 追加 assistantId、setting.init 与 hasLoadedMessages：
+    // 会话从 Room DB 加载出开场白/历史消息后再通知运行时切会话，避免 MVU 误报「需要有开场白才能初始化变量」。
+    val hasLoadedMessages = conversation.messageNodes.isNotEmpty()
+    LaunchedEffect(conversation.id, conversation.assistantId, setting.init, vm.conversationInitialized, hasLoadedMessages) {
         TavernRuntimeManager.ensureStarted(context)
         TavernRuntimeManager.activeAssistantSupplier = {
             tavernLatestSettings.value.getAssistantById(tavernLatestConversation.value.assistantId)
@@ -316,31 +334,15 @@ fun ChatPage(
         }
         TavernRuntimeManager.tavernPresetUpdater = { name, rawJson ->
             runCatching {
-                val cur = tavernLatestSettings.value
-                val obj = (Json.parseToJsonElement(cur.tavernPresets) as? JsonObject) ?: JsonObject(emptyMap())
-                // buildTavernPresetJson 为了 getPreset(name) 匹配会临时补一个 name 字段，
-                // 那是只读视图用的，不该被写进存储（否则预设 JSON 里多出一个永久冗余键）。
-                val storedRaw = runCatching {
-                    val el = Json.parseToJsonElement(rawJson)
-                    val o = el as? JsonObject ?: return@runCatching rawJson
-                    val transientName = (o["name"] as? JsonPrimitive)?.content
-                    if (transientName != null && transientName == name) JsonObject(o - "name").toString() else rawJson
-                }.getOrDefault(rawJson)
-                val nextPresets = JsonObject(obj + (name to JsonPrimitive(storedRaw))).toString()
-                // [v252] 悬浮窗（JSR replacePreset）改的是预设原始 JSON 的 prompts[].enabled，
-                // 而真实发送链路读的是 Settings.modeInjections[].enabled —— 两份存储互不相干。
-                // 这里把刚写回的 JSON 立刻回灌到 modeInjections，否则「悬浮窗里关了条目，消息里照样发」。
-                // [v253] 同时同步助手绑定：发送链路的判据是
-                //   it.enabled && assistant.modeInjectionIds.contains(it.id)
-                // 只改前两份存储的话，面板显示「开着」但消息里照样不发。
-                vm.updateSettings(
-                    me.rerere.rikkahub.data.st.runtime.reconcileModeInjectionsFromPreset(
-                        current = cur.copy(tavernPresets = nextPresets),
-                        group = name,
-                        rawPresetJson = storedRaw,
-                        assistantId = tavernLatestConversation.value.assistantId,
-                    ),
-                )
+                val assistantId = tavernLatestConversation.value.assistantId
+                vm.patchSettings { cur ->
+                    me.rerere.rikkahub.data.st.runtime.normalizeAndReconcilePresetWrite(
+                        current = cur,
+                        incomingName = name,
+                        rawPresetJson = rawJson,
+                        assistantId = assistantId,
+                    )
+                }
                 true
             }.getOrDefault(false)
         }
@@ -405,16 +407,38 @@ fun ChatPage(
                 if (target == null) {
                     """{"ok":false,"error":"no message at index"}"""
                 } else {
+                    val altGreetings = if (messageIndex == 0 && swipeId > 0 && node.messages.size == 1) {
+                        val settings = tavernLatestSettings.value
+                        val assistant = settings.getAssistantById(conv.assistantId) ?: settings.getCurrentAssistant()
+                        assistant.tavernData?.alternateGreetings?.filter { it.isNotBlank() }.orEmpty()
+                    } else {
+                        emptyList()
+                    }
+                    val effectiveSwipeCount = if (
+                        messageIndex == 0 &&
+                        node.messages.size == 1 &&
+                        node.messages.firstOrNull()?.role == me.rerere.ai.core.MessageRole.ASSISTANT &&
+                        altGreetings.isNotEmpty()
+                    ) {
+                        1 + altGreetings.size
+                    } else {
+                        node.messages.size
+                    }
+                    val targetSwipeIdx = if (swipeId in 0 until effectiveSwipeCount) swipeId else null
                     val result = java.util.concurrent.CompletableFuture<String>()
                     scope.launch(kotlinx.coroutines.Dispatchers.IO) {
                         runCatching {
-                            val fork = vm.forkMessage(target)
+                            val fork = vm.forkMessage(target, targetSwipeIdx)
                             if (title.isNotBlank()) vm.renameConversation(fork, title)
                             """{"ok":true,"id":"${fork.id}"}"""
                         }.onSuccess { result.complete(it) }
                             .onFailure { e ->
                                 TavernRuntimeManager.appendLog("warn", "[branch] fork failed: ${e.message}")
-                                result.complete("""{"ok":false,"error":"${e.message ?: "fork failed"}"}""")
+                                val errJson = kotlinx.serialization.json.buildJsonObject {
+                                    put("ok", kotlinx.serialization.json.JsonPrimitive(false))
+                                    put("error", kotlinx.serialization.json.JsonPrimitive(e.message ?: "fork failed"))
+                                }.toString()
+                                result.complete(errJson)
                             }
                     }
                     // 最多等 8 秒；超时返回失败而不是无限阻塞 JS 线程
@@ -473,6 +497,51 @@ fun ChatPage(
                     ""
                 }
         }
+        // [Dim 3] 创建书签/检查点（ST bookmarks.js:createNewBookmark 落点）
+        TavernRuntimeManager.checkpointCreator = { messageIndex, title ->
+            val conv = tavernLatestConversation.value
+            if (messageIndex !in conv.messageNodes.indices) {
+                """{"ok":false,"error":"message index out of range"}"""
+            } else {
+                val result = java.util.concurrent.CompletableFuture<String>()
+                scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                    runCatching {
+                        val cp = vm.createCheckpoint(
+                            nodeIndex = messageIndex,
+                            name = title.ifBlank { null },
+                        )
+                        """{"ok":true,"id":"${cp.id}"}"""
+                    }.onSuccess { result.complete(it) }
+                        .onFailure { e ->
+                            TavernRuntimeManager.appendLog("warn", "[checkpoint] create failed: ${e.message}")
+                            val errJson = kotlinx.serialization.json.buildJsonObject {
+                                put("ok", kotlinx.serialization.json.JsonPrimitive(false))
+                                put("error", kotlinx.serialization.json.JsonPrimitive(e.message ?: "checkpoint failed"))
+                            }.toString()
+                            result.complete(errJson)
+                        }
+                }
+                runCatching { result.get(8, java.util.concurrent.TimeUnit.SECONDS) }
+                    .getOrElse {
+                        TavernRuntimeManager.appendLog("warn", "[checkpoint] timeout after 8s")
+                        """{"ok":false,"error":"checkpoint timeout"}"""
+                    }
+            }
+        }
+        // [Dim 3] 直连切换楼层 Swipe（ST swipe-picker.js:jumpToSwipe 落点）
+        TavernRuntimeManager.messageSwipeSelector = { messageIndex, swipeIndex ->
+            val result = java.util.concurrent.CompletableFuture<Boolean>()
+            scope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching {
+                    vm.selectMessageSwipeByIndex(messageIndex, swipeIndex)
+                }.onSuccess { result.complete(it) }
+                    .onFailure { e ->
+                        TavernRuntimeManager.appendLog("warn", "[swipe] select failed: ${e.message}")
+                        result.complete(false)
+                    }
+            }
+            runCatching { result.get(8, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
+        }
         // [v247] 切换会话（ST openCharacterChat 语义）
         TavernRuntimeManager.conversationOpener = { conversationId ->
             runCatching {
@@ -520,8 +589,9 @@ fun ChatPage(
                 conversationId = tavernLatestConversation.value.id.toString(),
                 detail = "source=panel_sendUserMessage textLen=${text.length}",
             )
-            // 面板内发送同样总是滚到底部（见 onSendClick 处的说明）
-            val shouldScroll = true
+            val shouldScroll = ChatAutoScrollPolicy.shouldAutoScrollOnSend(
+                vm.latestSettingsSnapshot().displaySetting.enableAutoScroll
+            )
             val sent = vm.handleMessageSend(
                 content = listOf(UIMessagePart.Text(text)),
                 answer = answer,
@@ -534,7 +604,7 @@ fun ChatPage(
                             conversationId = tavernLatestConversation.value.id.toString(),
                             detail = "source=panel_sendUserMessage targetIdx=$targetIdx firstVisible=${chatListState.firstVisibleItemIndex}",
                         )
-                        scope.launch { chatListState.scrollToBottomAligned(targetIdx) }
+                        vm.requestScrollToBottom()
                     }
                 },
             )
@@ -602,10 +672,10 @@ fun ChatPage(
                 }
             }
         }
-        if (setting.init && conversation.messageNodes.isEmpty()) {
+        if ((setting.init || !vm.conversationInitialized) && conversation.messageNodes.isEmpty()) {
             TavernRuntimeManager.appendLog(
                 "debug",
-                "[route] tavern bind deferred (dummy settings init=true): conv=${conversation.id} assistant=${conversation.assistantId}",
+                "[route] tavern bind deferred (awaiting messages/settings init=${setting.init} newConv=${conversation.newConversation}): conv=${conversation.id} assistant=${conversation.assistantId}",
             )
         } else {
             // [v214] supplier 全部就位后再切 active conversation，消除「先切后读旧 assistant」时序竞态
@@ -1169,10 +1239,14 @@ private fun ChatPageContent(
         //
         // 修复：只有真的需要磨砂时才挂 hazeSource。磨砂关闭时零开销（不建图层、不采样）。
         // 这同时修掉一个隐性浪费：绝大多数用户不开磨砂，却一直在付这份纹理代价。
-        val blurEffectOn = setting.displaySetting.enableBlurEffect
+        val isMemoryCritical = rememberIsMemoryCritical(enabled = setting.displaySetting.enableBlurEffect)
+        val blurEffectOn = ChatBlurPolicy.shouldAttachDualHazeSources(setting.displaySetting.enableBlurEffect, isMemoryCritical)
+        val listScrolledUnderTopBar by remember(chatListState) {
+            derivedStateOf { chatListState.canScrollBackward }
+        }
         AssistantBackground(
             setting = setting,
-            modifier = if (blurEffectOn) Modifier.hazeSource(hazeState) else Modifier,
+            modifier = if (blurEffectOn) Modifier.hazeSource(state = hazeState, zIndex = 0f) else Modifier,
         )
         Scaffold(
             containerColor = Color.Transparent,
@@ -1180,6 +1254,9 @@ private fun ChatPageContent(
                 TopBar(
                     settings = setting,
                     conversation = conversation,
+                    hazeState = hazeState,
+                    showCapsuleBackground = listScrolledUnderTopBar,
+                    isMemoryCritical = isMemoryCritical,
                     bigScreen = bigScreen,
                     drawerState = drawerState,
                     previewMode = previewMode,
@@ -1339,6 +1416,7 @@ private fun ChatPageContent(
                     loading = loadingJob != null,
                     settings = setting,
                     hazeState = hazeState,
+                    isMemoryCritical = isMemoryCritical,
                     completionProviders = completionProviders,
                     enableSearch = enableWebSearch,
                     onUpdateSearchMode = { mode ->
@@ -1405,12 +1483,11 @@ private fun ChatPageContent(
                                 return@ChatInput
                             }
                             val draftSnapshot = contents
-                            // [P0 修复] 发送后必须滚到底部 —— 用户明确要求：
-                            // 「一共 5 层楼，我在第 3 层楼看了消息，发送之后应当
-                            //   正常发送，然后就直接自动滑到最下面」。
-                            // 旧逻辑是 `!canScrollForward`（仅当已在底部才滚），
-                            // 结果在第 3 楼发消息时列表纹丝不动，反而看不到自己刚发的消息。
-                            val shouldAutoScroll = true
+                            // 严格遵循用户的「自动滚动到底部」开关：
+                            // 开启时无论当前在几楼发送都直达最底部；关闭时正常收发但完全不滚动。
+                            val shouldAutoScroll = ChatAutoScrollPolicy.shouldAutoScrollOnSend(
+                                vm.latestSettingsSnapshot().displaySetting.enableAutoScroll
+                            )
                             sendPending = true
                             val sent = vm.handleMessageSend(contents, onPersisted = { persisted ->
                                 sendPending = false
@@ -1427,7 +1504,7 @@ private fun ChatPageContent(
                                             conversationId = conversation.id.toString(),
                                             detail = "source=ChatPage_onSendClick targetIdx=$target firstVisible=${chatListState.firstVisibleItemIndex}",
                                         )
-                                        scope.launch { chatListState.scrollToBottomAligned(target) }
+                                        vm.requestScrollToBottom()
                                     }
                                 } else {
                                     // 失败时恢复草稿（仅当用户没有继续输入新内容）。
@@ -1678,17 +1755,14 @@ private fun ChatPageContent(
                             if (currentChatModel == null) {
                                 toaster.show(context.getString(R.string.slash_toast_no_model), type = ToastType.Error)
                             } else {
-                                // slash 命令发送同样总是滚到底部
-                                val shouldScroll = true
+                                val shouldScroll = ChatAutoScrollPolicy.shouldAutoScrollOnSend(
+                                    vm.latestSettingsSnapshot().displaySetting.enableAutoScroll
+                                )
                                 vm.handleMessageSend(
                                     listOf(UIMessagePart.Text(content)),
                                     onPersisted = { persisted ->
                                         if (persisted && shouldScroll) {
-                                            scope.launch {
-                                                chatListState.scrollToBottomAligned(
-                                                    vm.conversation.value.messageNodes.lastIndex.coerceAtLeast(0)
-                                                )
-                                            }
+                                            vm.requestScrollToBottom()
                                         } else if (!persisted) {
                                             toaster.show("发送失败，请重试", type = ToastType.Error)
                                         }
@@ -1771,6 +1845,8 @@ private fun ChatPageContent(
                 processingStatus = processingStatus,
                 previewMode = previewMode,
                 settings = setting,
+                hazeState = hazeState,
+                isMemoryCritical = isMemoryCritical,
                 errors = errors,
                 onDismissError = onDismissError,
                 onClearAllErrors = onClearAllErrors,
@@ -1997,6 +2073,9 @@ private fun ChatFilesPickerSheet(
 private fun TopBar(
     settings: Settings,
     conversation: Conversation,
+    hazeState: HazeState,
+    showCapsuleBackground: Boolean,
+    isMemoryCritical: Boolean = false,
     bigScreen: Boolean,
     drawerState: DrawerState,
     previewMode: Boolean,
@@ -2048,22 +2127,38 @@ private fun TopBar(
         },
         navigationIcon = {
             if (!bigScreen) {
-                IconButton(onClick = {
-                    scope.launch { if (drawerState.isClosed) drawerState.open() else drawerState.close() }
-                }) {
-                    Icon(HugeIcons.Menu03, contentDescription = null)
+                ChatTopBarCapsule(
+                    hazeState = hazeState,
+                    displaySetting = settings.displaySetting,
+                    showBackground = showCapsuleBackground,
+                    isMemoryCritical = isMemoryCritical,
+                    modifier = Modifier.padding(start = 8.dp, end = 4.dp),
+                ) {
+                    IconButton(onClick = {
+                        scope.launch { if (drawerState.isClosed) drawerState.open() else drawerState.close() }
+                    }) {
+                        Icon(HugeIcons.Menu03, contentDescription = null)
+                    }
                 }
             }
         },
         actions = {
-            IconButton(onClick = onClickMenu) {
-                Icon(
-                    if (previewMode) HugeIcons.Cancel01 else HugeIcons.LeftToRightListBullet,
-                    contentDescription = null,
-                )
-            }
-            IconButton(onClick = onNewChat) {
-                Icon(HugeIcons.MessageAdd01, contentDescription = null)
+            ChatTopBarCapsule(
+                hazeState = hazeState,
+                displaySetting = settings.displaySetting,
+                showBackground = showCapsuleBackground,
+                isMemoryCritical = isMemoryCritical,
+                modifier = Modifier.padding(start = 4.dp, end = 8.dp),
+            ) {
+                IconButton(onClick = onClickMenu) {
+                    Icon(
+                        if (previewMode) HugeIcons.Cancel01 else HugeIcons.LeftToRightListBullet,
+                        contentDescription = null,
+                    )
+                }
+                IconButton(onClick = onNewChat) {
+                    Icon(HugeIcons.MessageAdd01, contentDescription = null)
+                }
             }
         },
         colors = TopAppBarDefaults.topAppBarColors(

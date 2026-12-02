@@ -12,6 +12,7 @@ import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.isHidden
+import me.rerere.rikkahub.data.model.withCheckpointLink
 import me.rerere.rikkahub.data.model.withHidden
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -169,5 +170,66 @@ class TavernChatJsonTest {
         assertEquals("user", out.messageNodes[0].messages[0].name)
         assertEquals(1, out.messageNodes[1].selectIndex)
         assertEquals("A2!", out.messageNodes[1].messages[1].toText())
+    }
+
+    @Test
+    fun applySwipeIdSwitchUsingIndexFieldFromPushChatContent() {
+        val c = conv(node("a", "b", "c", select = 0))
+        // runtime.js pushChatContent() emits {"index": i, "swipe_id": ...}
+        val out = applyTavernChatUpdates(c, """[{"index":0,"swipe_id":2,"mes":"c"}]""")
+        assertEquals(2, out?.messageNodes?.get(0)?.selectIndex)
+    }
+
+    @Test
+    fun buildIncludesCheckpointBookmarkLinkAndInvalidatesCache() {
+        TavernChatJsonCache.clear()
+        val baseMsg = msg(MessageRole.ASSISTANT, "before boss")
+        val nodeWithoutCp = MessageNode(messages = listOf(baseMsg), selectIndex = 0)
+        val c1 = conv(nodeWithoutCp)
+        val arr1 = Json.parseToJsonElement(buildTavernChatJson(c1, null)).jsonArray
+        assertNull(arr1[0].jsonObject["extra"]!!.jsonObject["bookmark_link"])
+
+        val nodeWithCp1 = nodeWithoutCp.copy(
+            messages = listOf(baseMsg.withCheckpointLink("cp-uuid-1", "Checkpoint #1")),
+        )
+        val c2 = c1.copy(messageNodes = listOf(nodeWithCp1))
+        val arr2 = Json.parseToJsonElement(buildTavernChatJson(c2, null)).jsonArray
+        assertEquals(
+            "cp-uuid-1",
+            arr2[0].jsonObject["extra"]!!.jsonObject["bookmark_link"]?.jsonPrimitive?.content,
+        )
+
+        val nodeWithCp2 = nodeWithoutCp.copy(
+            messages = listOf(baseMsg.withCheckpointLink("cp-uuid-2", "Checkpoint #2")),
+        )
+        val c3 = c1.copy(messageNodes = listOf(nodeWithCp2))
+        val arr3 = Json.parseToJsonElement(buildTavernChatJson(c3, null)).jsonArray
+        assertEquals(
+            "cp-uuid-2",
+            arr3[0].jsonObject["extra"]!!.jsonObject["bookmark_link"]?.jsonPrimitive?.content,
+        )
+    }
+
+    @Test
+    fun expandFirstGreetingMessagesSupportsAlternateGreetingsForSwipeAndBranch() {
+        val greetingNode = MessageNode(messages = listOf(msg(MessageRole.ASSISTANT, "Hello #0")), selectIndex = 0)
+        val alts = listOf("Hello #1", "  ", "Hello #2")
+
+        val expanded = expandFirstGreetingMessagesIfNeeded(
+            node = greetingNode,
+            messageIndex = 0,
+            requestedSwipeIndex = 2,
+            alternateGreetings = alts,
+        )
+        assertEquals(3, expanded.size)
+        assertEquals("Hello #0", expanded[0].toText())
+        assertEquals("Hello #1", expanded[1].toText())
+        assertEquals("Hello #2", expanded[2].toText())
+
+        // Non-zero messageIndex or user role or swipeIndex 0 must not expand
+        assertEquals(1, expandFirstGreetingMessagesIfNeeded(greetingNode, 1, 2, alts).size)
+        assertEquals(1, expandFirstGreetingMessagesIfNeeded(greetingNode, 0, 0, alts).size)
+        val userNode = MessageNode(messages = listOf(msg(MessageRole.USER, "Hi")), selectIndex = 0)
+        assertEquals(1, expandFirstGreetingMessagesIfNeeded(userNode, 0, 1, alts).size)
     }
 }

@@ -106,7 +106,11 @@ import me.rerere.rikkahub.data.ai.tools.shouldUseExternalWebSearch
 import me.rerere.rikkahub.data.ai.transformers.Base64ImageToLocalFileTransformer
 import me.rerere.rikkahub.data.ai.transformers.DocumentAsPromptTransformer
 import me.rerere.rikkahub.data.ai.transformers.OcrTransformer
+import me.rerere.rikkahub.data.ai.transformers.DefaultPlaceholderProvider
+import me.rerere.rikkahub.data.ai.transformers.PlaceholderCtx
 import me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
+import me.rerere.rikkahub.data.ai.transformers.StMacroSupport
+import me.rerere.rikkahub.data.ai.transformers.normalizeLegacyAngleMacrosForSt
 import me.rerere.rikkahub.data.ai.transformers.UpdateVariableOutputTransformer
 import me.rerere.rikkahub.data.ai.transformers.PromptInjectionTransformer
 import me.rerere.rikkahub.data.ai.transformers.RegexOutputTransformer
@@ -129,6 +133,7 @@ import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.st.runtime.TavernChatCompletionsApi
 import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
+import me.rerere.rikkahub.data.st.runtime.expandFirstGreetingMessagesIfNeeded
 import me.rerere.rikkahub.data.datastore.getAssistantById
 import me.rerere.rikkahub.data.datastore.getCurrentAssistant
 import me.rerere.rikkahub.data.datastore.getCurrentChatModel
@@ -147,6 +152,7 @@ import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.localFileUrls
 import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.data.st.regex.RegexPlacement
+import me.rerere.rikkahub.data.st.regex.applyPersistedStRegexToParts
 import me.rerere.rikkahub.data.st.regex.getStRegexed
 import me.rerere.rikkahub.data.st.regex.mergeActiveRegexScripts
 import me.rerere.rikkahub.data.st.regex.mergeRegexScripts
@@ -201,14 +207,17 @@ internal fun createForkConversation(
     source: Conversation,
     messageNodes: List<MessageNode>,
     existingTitles: Set<String> = emptySet(),
+    speakerMap: Map<Uuid, Uuid> = emptyMap(),
 ): Conversation = Conversation(
     id = Uuid.random(),
     assistantId = source.assistantId,
     title = forkConversationTitle(source.title, existingTitles),
     messageNodes = messageNodes,
+    speakerMap = speakerMap,
     customSystemPrompt = source.customSystemPrompt,
     modeInjectionIds = source.modeInjectionIds,
     lorebookIds = source.lorebookIds,
+    config = source.config,
     workspaceCwd = source.workspaceCwd,
     folderId = source.folderId,
 )
@@ -412,6 +421,7 @@ class ChatService(
         // 添加生命周期观察者
         ProcessLifecycleOwner.get().lifecycle.addObserver(lifecycleObserver)
         wireTavernChatCompletions()
+        wireGroupChatBridge()
     }
 
     /**
@@ -521,6 +531,37 @@ class ChatService(
             }.getOrElse { "{}" }
         }
         Log.i(TAG, "wireTavernChatCompletions: A1 hook installed")
+    }
+
+    /**
+     * [Dim 6] 挂载 `RikkaBridge.groupChatOp` 持久化处理器，打通 st-compat/group-chats.js
+     * 的 list / createChat / edit / delete 写操作到 SettingsStore 与 ConversationRepository。
+     */
+    private fun wireGroupChatBridge() {
+        val handler = me.rerere.rikkahub.data.st.group.GroupChatBridgeHandler(
+            readSettings = { settingsStore.settingsFlow.value },
+            updateSettings = { transform ->
+                kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                    settingsStore.update(transform)
+                }
+            },
+            createConversation = { conv ->
+                kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                    conversationRepo.insertConversation(conv)
+                }
+            },
+            deleteConversationById = { convId ->
+                kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                    val existed = conversationRepo.getConversationById(convId) != null
+                    this@ChatService.deleteConversation(convId)
+                    existed
+                }
+            },
+        )
+        TavernRuntimeManager.groupChatHandler = { op, payloadJson ->
+            handler.handle(op, payloadJson)
+        }
+        Log.i(TAG, "wireGroupChatBridge: groupChatOp handler installed")
     }
 
     /**
@@ -1023,7 +1064,14 @@ class ChatService(
                 endStep("settings")
                 beginStep("preprocess")
                 val processedContent = withContext(Dispatchers.Default) {
-                    preprocessUserInputParts(content, assistant, settings, currentConversation.modeInjectionIds)
+                    preprocessUserInputParts(
+                        parts = content,
+                        assistant = assistant,
+                        settings = settings,
+                        conversationModeInjectionIds = currentConversation.modeInjectionIds,
+                        conversationId = conversationId,
+                        messages = currentConversation.currentMessages,
+                    )
                 }
                 endStep("preprocess")
 
@@ -1180,17 +1228,26 @@ class ChatService(
             val settings = settingsStore.settingsFlow.value
             val assistant = settings.getAssistantById(currentConversation.assistantId)
                 ?: settings.getCurrentAssistant()
+            var insertMacroScope: PersistedRegexMacroScope? = null
             val processedContent = if (scope != null) {
                 val activeScripts = mergeActiveRegexScripts(settings, assistant, currentConversation.modeInjectionIds)
+                val macroScope = buildPersistedRegexMacroScope(
+                    settings = settings,
+                    assistant = assistant,
+                    conversationId = conversationId,
+                    messages = currentConversation.currentMessages,
+                )
+                insertMacroScope = macroScope
                 content.map { part ->
                     if (part is UIMessagePart.Text) {
                         part.copy(
                             text = part.text
                                 .replaceRegexes(assistant, scope, visual = false)
                                 .getStRegexed(
-                                    activeScripts,
-                                    if (role == MessageRole.USER) RegexPlacement.USER_INPUT else RegexPlacement.SLASH_COMMAND,
+                                    scripts = activeScripts,
+                                    placement = if (role == MessageRole.USER) RegexPlacement.USER_INPUT else RegexPlacement.SLASH_COMMAND,
                                     isPrompt = false,
+                                    substitute = macroScope.substitute,
                                 )
                         )
                     } else {
@@ -1227,6 +1284,7 @@ class ChatService(
             )
             appScope.launch(Dispatchers.IO) {
                 try {
+                    insertMacroScope?.flush()
                     saveConversation(conversationId, newConversation)
                     if (role == MessageRole.USER && TavernRuntimeManager.activeConversationId == conversationId.toString()) {
                         TavernRuntimeManager.fireEvent(
@@ -1341,9 +1399,22 @@ class ChatService(
                 // 官方 /sysgen trim=true：先按最后一个句子边界裁剪（trimToEndSentence），再走 getRegexedString(message, SLASH_COMMAND)
                 val rawNarration = result.message.toText()
                 val trimmed = if (trim) trimToEndSentence(rawNarration) else rawNarration.trim()
+                val sysgenConv = getConversationFlow(conversationId).value
+                val sysgenMacroScope = buildPersistedRegexMacroScope(
+                    settings = settings,
+                    assistant = assistant,
+                    conversationId = conversationId,
+                    messages = sysgenConv.currentMessages,
+                )
                 val narration = trimmed
                     .replaceRegexes(assistant, AssistantAffectScope.ASSISTANT, visual = false)
-                    .getStRegexed(mergeActiveRegexScripts(settings, assistant), RegexPlacement.SLASH_COMMAND, isPrompt = true)
+                    .getStRegexed(
+                        scripts = mergeActiveRegexScripts(settings, assistant, sysgenConv.modeInjectionIds),
+                        placement = RegexPlacement.SLASH_COMMAND,
+                        isPrompt = false,
+                        substitute = sysgenMacroScope.substitute,
+                    )
+                sysgenMacroScope.flush()
                 if (narration.isBlank()) {
                     addError(
                         IllegalStateException(context.getString(R.string.slash_error_sysgen_empty)),
@@ -1415,11 +1486,72 @@ class ChatService(
             cp in 0x1FA70..0x1FAFF || cp in 0x2600..0x27BF || cp in 0x2B00..0x2BFF
     }
 
-    private fun preprocessUserInputParts(
+    private class PersistedRegexMacroScope(
+        val substitute: (String) -> String,
+        private val vars: PlaceholderTransformer.SettingsMacroVars?,
+    ) {
+        suspend fun flush() {
+            vars?.flush()
+        }
+    }
+
+    private fun buildPersistedRegexMacroScope(
+        settings: Settings?,
+        assistant: Assistant,
+        conversationId: Uuid? = null,
+        messages: List<UIMessage> = emptyList(),
+    ): PersistedRegexMacroScope {
+        val charName = assistant.tavernData?.nickname?.takeIf { it.isNotBlank() } ?: assistant.name
+        val userName = settings?.personas?.firstOrNull { it.id == settings.activePersonaId }?.name
+            ?.takeIf { it.isNotBlank() }
+            ?: settings?.displaySetting?.userNickname?.takeIf { it.isNotBlank() }
+            ?: "User"
+        if (settings == null) {
+            return PersistedRegexMacroScope(
+                substitute = { text ->
+                    val normalized = normalizeLegacyAngleMacrosForSt(text)
+                    if (!normalized.contains("{{")) {
+                        text
+                    } else {
+                        normalized
+                            .replace("{{char}}", charName, ignoreCase = true)
+                            .replace("{{user}}", userName, ignoreCase = true)
+                    }
+                },
+                vars = null,
+            )
+        }
+        val vars = PlaceholderTransformer.createVars(settingsStore, settings)
+        val model = settings.findModelById(assistant.chatModelId ?: settings.chatModelId) ?: Model()
+        val placeholderCtx = PlaceholderCtx(
+            context = context,
+            settingsStore = settingsStore,
+            settings = settings,
+            model = model,
+            assistant = assistant,
+            messages = messages,
+            conversationId = conversationId,
+        )
+        return PersistedRegexMacroScope(
+            substitute = { text ->
+                val normalized = normalizeLegacyAngleMacrosForSt(text)
+                if (normalized.contains("{{")) {
+                    StMacroSupport.substitute(normalized, placeholderCtx, vars, DefaultPlaceholderProvider)
+                } else {
+                    text
+                }
+            },
+            vars = vars,
+        )
+    }
+
+    private suspend fun preprocessUserInputParts(
         parts: List<UIMessagePart>,
         assistant: Assistant,
         settings: Settings? = null,
         conversationModeInjectionIds: Set<Uuid> = emptySet(),
+        conversationId: Uuid? = null,
+        messages: List<UIMessage> = emptyList(),
     ): List<UIMessagePart> {
         val activeStRegex = if (settings != null) {
             mergeActiveRegexScripts(settings, assistant, conversationModeInjectionIds)
@@ -1427,7 +1559,17 @@ class ChatService(
         } else {
             emptyList()
         }
-        return parts.map { part ->
+        val macroScope = if (activeStRegex.isNotEmpty()) {
+            buildPersistedRegexMacroScope(
+                settings = settings,
+                assistant = assistant,
+                conversationId = conversationId,
+                messages = messages,
+            )
+        } else {
+            null
+        }
+        val processed = parts.map { part ->
             when (part) {
                 is UIMessagePart.Text -> {
                     val afterLegacy = part.text.replaceRegexes(
@@ -1435,11 +1577,12 @@ class ChatService(
                         scope = AssistantAffectScope.USER,
                         visual = false
                     )
-                    val afterSt = if (activeStRegex.isNotEmpty()) {
+                    val afterSt = if (activeStRegex.isNotEmpty() && macroScope != null) {
                         afterLegacy.getStRegexed(
                             scripts = activeStRegex,
                             placement = RegexPlacement.USER_INPUT,
                             isPrompt = false,
+                            substitute = macroScope.substitute,
                         )
                     } else {
                         afterLegacy
@@ -1450,6 +1593,8 @@ class ChatService(
                 else -> part
             }
         }
+        macroScope?.flush()
+        return processed
     }
 
     // ---- 重新生成消息 ----
@@ -1939,13 +2084,22 @@ class ChatService(
                 )
             }
             val trimmed = if (trim) trimToEndSentence(rawOutput.trim()) else rawOutput.trim()
-            trimmed
+            val quietMacroScope = buildPersistedRegexMacroScope(
+                settings = settings,
+                assistant = assistant,
+                conversationId = convUuid,
+                messages = conversation?.currentMessages.orEmpty(),
+            )
+            val regexed = trimmed
                 .replaceRegexes(assistant, AssistantAffectScope.ASSISTANT, visual = false)
                 .getStRegexed(
-                    mergeActiveRegexScripts(settings, assistant, conversation?.modeInjectionIds.orEmpty()),
-                    RegexPlacement.SLASH_COMMAND,
+                    scripts = mergeActiveRegexScripts(settings, assistant, conversation?.modeInjectionIds.orEmpty()),
+                    placement = RegexPlacement.SLASH_COMMAND,
                     isPrompt = false,
+                    substitute = quietMacroScope.substitute,
                 )
+            quietMacroScope.flush()
+            regexed
         }.onFailure { if (it is CancellationException) throw it }
     }
 
@@ -2260,10 +2414,12 @@ class ChatService(
                         val tavernLast = updatedConversation.currentMessages.lastOrNull()
                         if (tavernLast != null) {
                             val evt = if (tavernLast.role == MessageRole.USER) "message_sent" else "message_received"
-                            TavernRuntimeManager.fireEvent(
-                                evt,
-                                "{\"args\":[${updatedConversation.currentMessages.lastIndex}]}",
-                            )
+                            val evtPayload = if (evt == "message_received") {
+                                "{\"args\":[${updatedConversation.currentMessages.lastIndex},\"normal\"]}"
+                            } else {
+                                "{\"args\":[${updatedConversation.currentMessages.lastIndex}]}"
+                            }
+                            TavernRuntimeManager.fireEvent(evt, evtPayload)
                         }
 
                         // [R7] ST 顺序 CHARACTER_MESSAGE_RENDERED → GENERATION_ENDED；排在 message_received 之后
@@ -3212,7 +3368,13 @@ class ChatService(
         val settings = settingsStore.settingsFlow.first()
         val assistant = settings.getAssistantById(currentConversation.assistantId)
             ?: settings.getCurrentAssistant()
-        val processedParts = preprocessUserInputParts(parts, assistant)
+        val activeStRegex = mergeActiveRegexScripts(settings, assistant, currentConversation.modeInjectionIds)
+        val editMacroScope = buildPersistedRegexMacroScope(
+            settings = settings,
+            assistant = assistant,
+            conversationId = conversationId,
+            messages = currentConversation.currentMessages,
+        )
         var edited = false
 
         val updatedNodes = currentConversation.messageNodes.map { node ->
@@ -3220,6 +3382,35 @@ class ChatService(
                 return@map node
             }
             edited = true
+            val legacyScope = when (node.role) {
+                MessageRole.USER -> AssistantAffectScope.USER
+                MessageRole.ASSISTANT -> AssistantAffectScope.ASSISTANT
+                else -> null
+            }
+            val afterLegacyParts = if (legacyScope != null) {
+                parts.map { part ->
+                    when (part) {
+                        is UIMessagePart.Text -> part.copy(
+                            text = part.text.replaceRegexes(assistant, legacyScope, visual = false),
+                        )
+                        is UIMessagePart.Reasoning -> part.copy(
+                            reasoning = part.reasoning.replaceRegexes(assistant, legacyScope, visual = false),
+                        )
+                        else -> part
+                    }
+                }
+            } else {
+                parts
+            }
+            // 对齐 ST script.js:8159-8166：编辑通道传 isEdit=true 且不传 depth（depth=null）
+            val processedParts = applyPersistedStRegexToParts(
+                parts = afterLegacyParts,
+                role = node.role,
+                scripts = activeStRegex,
+                isEdit = true,
+                depth = null,
+                substitute = editMacroScope.substitute,
+            )
 
             node.copy(
                 messages = node.messages + UIMessage(
@@ -3232,6 +3423,7 @@ class ChatService(
 
         if (!edited) return
 
+        editMacroScope.flush()
         saveConversation(conversationId, currentConversation.copy(messageNodes = updatedNodes))
 
         // [R4] ST MESSAGE_EDITED / MESSAGE_UPDATED：index 必须是 number（node 与 currentMessages 一一对应）
@@ -3248,7 +3440,8 @@ class ChatService(
 
     suspend fun forkConversationAtMessage(
         conversationId: Uuid,
-        messageId: Uuid
+        messageId: Uuid,
+        targetSwipeIndex: Int? = null,
     ): Conversation {
         val currentConversation = getConversationFlow(conversationId).value
         val targetNodeIndex = currentConversation.messageNodes.indexOfFirst { node ->
@@ -3258,15 +3451,46 @@ class ChatService(
             throw NotFoundException("Message not found")
         }
 
-        val copiedNodes = copyNodesUntil(currentConversation, targetNodeIndex)
+        val altGreetings = if (targetNodeIndex == 0 && targetSwipeIndex != null && targetSwipeIndex > 0) {
+            val settings = settingsStore.settingsFlow.value
+            val assistant = settings.getAssistantById(currentConversation.assistantId)
+                ?: settings.getCurrentAssistant()
+            assistant.tavernData?.alternateGreetings.orEmpty()
+        } else {
+            emptyList()
+        }
+        val (copiedNodes, remappedSpeakerMap) = copyNodesAndSpeakerMapUntil(
+            conversation = currentConversation,
+            targetNodeIndex = targetNodeIndex,
+            targetSwipeIndex = targetSwipeIndex,
+            alternateGreetings = altGreetings,
+        )
 
         val existingTitles = conversationRepo
             .getConversationsOfAssistant(currentConversation.assistantId)
             .first()
             .mapTo(mutableSetOf()) { it.title }
-        val forkConversation = createForkConversation(currentConversation, copiedNodes, existingTitles)
+        val forkConversation = createForkConversation(
+            source = currentConversation,
+            messageNodes = copiedNodes,
+            existingTitles = existingTitles,
+            speakerMap = remappedSpeakerMap,
+        )
 
         saveConversation(forkConversation.id, forkConversation)
+        // 对齐 SillyTavern：分叉/书签会话时克隆聊天级变量（含截断后消息变量）与世界书定时状态，避免 MVU/变量卡丢失状态
+        runCatching {
+            me.rerere.rikkahub.data.st.runtime.TavernVariableStore.cloneChat(
+                sourceChatKey = conversationId.toString(),
+                targetChatKey = forkConversation.id.toString(),
+                maxMessageCount = targetNodeIndex + 1,
+            )
+            me.rerere.rikkahub.data.st.runtime.WorldInfoTimedEffectsStore(context.filesDir).cloneScope(
+                "${currentConversation.assistantId}:$conversationId",
+                "${forkConversation.assistantId}:${forkConversation.id}",
+                maxChatLength = targetNodeIndex + 1,
+            )
+        }.onFailure { Log.w(TAG, "forkConversationAtMessage: clone tavern state failed", it) }
         // 分叉出来的对话里，复制过来的轮次由原对话负责整理，这里把它们标记为已整理，
         // 否则同一批对话会在两个对话里各整理一次、写出重复记忆。
         runCatching { memoryConsolidationScheduler?.onConversationForked(forkConversation) }
@@ -3274,25 +3498,53 @@ class ChatService(
         return forkConversation
     }
 
-    /** 复制会话到 [targetNodeIndex]（含）的快照节点：重生成节点 id、复制文件引用（分支 / 检查点共用）。 */
-    private fun copyNodesUntil(
+    /** 复制会话到 [targetNodeIndex]（含）的快照节点：重生成节点 id、重映射群聊 speakerMap、复制文件引用（分支 / 检查点共用）。 */
+    private fun copyNodesAndSpeakerMapUntil(
         conversation: Conversation,
-        targetNodeIndex: Int
-    ): List<MessageNode> {
-        return conversation.messageNodes
+        targetNodeIndex: Int,
+        targetSwipeIndex: Int? = null,
+        alternateGreetings: List<String> = emptyList(),
+    ): Pair<List<MessageNode>, Map<Uuid, Uuid>> {
+        val remappedSpeakerMap = linkedMapOf<Uuid, Uuid>()
+        val copiedNodes = conversation.messageNodes
             .subList(0, targetNodeIndex + 1)
-            .map { node ->
+            .mapIndexed { idx, node ->
+                val newNodeId = Uuid.random()
+                conversation.speakerMap[node.id]?.let { speakerId ->
+                    remappedSpeakerMap[newNodeId] = speakerId
+                }
+                val expanded = if (idx == targetNodeIndex && targetSwipeIndex != null) {
+                    expandFirstGreetingMessagesIfNeeded(
+                        node = node,
+                        messageIndex = idx,
+                        requestedSwipeIndex = targetSwipeIndex,
+                        alternateGreetings = alternateGreetings,
+                    )
+                } else {
+                    node.messages
+                }
+                val canApplyTargetSwipe = idx == targetNodeIndex &&
+                    targetSwipeIndex != null &&
+                    targetSwipeIndex in expanded.indices
+                val baseMessages = if (canApplyTargetSwipe) expanded else node.messages
+                val effectiveSelectIndex = if (canApplyTargetSwipe) {
+                    targetSwipeIndex!!
+                } else {
+                    node.selectIndex
+                }
                 node.copy(
-                    id = Uuid.random(),
-                    messages = node.messages.map { message ->
+                    id = newNodeId,
+                    messages = baseMessages.map { message ->
                         message.copy(
                             parts = message.parts.map { part ->
                                 part.copyWithForkedFileUrl()
                             }
                         )
-                    }
+                    },
+                    selectIndex = effectiveSelectIndex,
                 )
             }
+        return copiedNodes to remappedSpeakerMap
     }
 
     // ---- ST Checkpoints（书签）----
@@ -3332,7 +3584,8 @@ class ChatService(
             defaultBase = defaultBase,
         )
 
-        val copiedNodes = copyNodesUntil(conversation, targetIndex).toMutableList()
+        val (copiedNodesList, remappedSpeakerMap) = copyNodesAndSpeakerMapUntil(conversation, targetIndex)
+        val copiedNodes = copiedNodesList.toMutableList()
         // 新会话最后一条消息挂父链接（= checkpoint-parent / checkpoint-exit 的数据源）
         val lastNode = copiedNodes.last()
         copiedNodes[copiedNodes.lastIndex] = lastNode.copy(
@@ -3346,12 +3599,32 @@ class ChatService(
             assistantId = conversation.assistantId,
             title = checkpointName,
             messageNodes = copiedNodes,
+            speakerMap = remappedSpeakerMap,
             customSystemPrompt = conversation.customSystemPrompt,
             modeInjectionIds = conversation.modeInjectionIds,
             lorebookIds = conversation.lorebookIds,
+            config = conversation.config,
+            workspaceCwd = conversation.workspaceCwd,
+            folderId = conversation.folderId,
             stParentConversationId = conversation.id,
         )
         saveConversation(checkpoint.id, checkpoint)
+        // 对齐 SillyTavern：书签/检查点会话必须克隆聊天级变量（含截断后消息变量）与世界书定时状态
+        runCatching {
+            me.rerere.rikkahub.data.st.runtime.TavernVariableStore.cloneChat(
+                sourceChatKey = conversationId.toString(),
+                targetChatKey = checkpoint.id.toString(),
+                maxMessageCount = targetIndex + 1,
+            )
+            me.rerere.rikkahub.data.st.runtime.WorldInfoTimedEffectsStore(context.filesDir).cloneScope(
+                "${conversation.assistantId}:$conversationId",
+                "${checkpoint.assistantId}:${checkpoint.id}",
+                maxChatLength = targetIndex + 1,
+            )
+        }.onFailure { Log.w(TAG, "createCheckpoint: clone tavern state failed", it) }
+        // 检查点复制过来的历史轮次由原对话负责记忆整理，标记为已整理以防父/子双会话重复写入记忆
+        runCatching { memoryConsolidationScheduler?.onConversationForked(checkpoint) }
+            .onFailure { Log.w(TAG, "createCheckpoint: mark checkpoint consolidated failed", it) }
 
         // 源消息挂检查点链接（对齐 ST extra.bookmark_link；已有链接则覆盖 = 重新创建）
         val updatedSourceNodes = conversation.messageNodes.mapIndexed { index, node ->
@@ -3427,6 +3700,51 @@ class ChatService(
     }
 
     /**
+     * 按 0 基楼层下标与 0 基 swipe 下标切换消息变体并落盘（供 JS `swipe-picker.js:jumpToSwipe` 直连宿主持久化）。
+     * 越界返回 false，不抛异常；成功落盘后按需触发一次 ST `MESSAGE_SWIPED` / `MESSAGE_UPDATED`。
+     */
+    suspend fun selectMessageSwipeByIndex(
+        conversationId: Uuid,
+        messageIndex: Int,
+        swipeIndex: Int,
+        emitEvent: Boolean = true,
+    ): Boolean {
+        val session = sessionManager.getOrCreate(conversationId)
+        val currentConversation = getConversationFlow(conversationId).value
+        val targetNode = currentConversation.messageNodes.getOrNull(messageIndex) ?: return false
+        if (messageIndex == currentConversation.messageNodes.lastIndex && session.isGenerating) {
+            return false
+        }
+        val altGreetings = if (messageIndex == 0 && swipeIndex > 0 && targetNode.messages.size == 1) {
+            val settings = settingsStore.settingsFlow.value
+            val assistant = settings.getAssistantById(currentConversation.assistantId)
+                ?: settings.getCurrentAssistant()
+            assistant.tavernData?.alternateGreetings.orEmpty()
+        } else {
+            emptyList()
+        }
+        val expandedMessages = expandFirstGreetingMessagesIfNeeded(
+            node = targetNode,
+            messageIndex = messageIndex,
+            requestedSwipeIndex = swipeIndex,
+            alternateGreetings = altGreetings,
+        )
+        if (swipeIndex !in expandedMessages.indices) return false
+        if (targetNode.selectIndex == swipeIndex && expandedMessages === targetNode.messages) return true
+
+        val updatedNodes = currentConversation.messageNodes.mapIndexed { idx, node ->
+            if (idx == messageIndex) node.copy(messages = expandedMessages, selectIndex = swipeIndex) else node
+        }
+        saveConversation(conversationId, currentConversation.copy(messageNodes = updatedNodes))
+        if (emitEvent) {
+            val payload = "{\"args\":[$messageIndex]}"
+            fireTavernEvent(conversationId, TavernRuntimeManager.EVENT_MESSAGE_SWIPED, payload)
+            fireTavernEvent(conversationId, TavernRuntimeManager.EVENT_MESSAGE_UPDATED, payload)
+        }
+        return true
+    }
+
+    /**
      * [v239] 手机端 swipe 分支切换：补发 ST MESSAGE_SWIPED / MESSAGE_UPDATED。
      *
      * 手机 UI 的 `‹ 1/3 ›` 走 `ChatPage.onUpdateMessage -> ChatVM.updateConversation`，
@@ -3478,12 +3796,26 @@ class ChatService(
         if (targetIndex == snapshot.messageNodes.lastIndex && session.isGenerating) {
             return DeleteMessageResult.Generating
         }
+        var deletedNodeIndex = -1
         val removed = session.tryUpdate { current ->
+            val actualIdx = current.messageNodes.indexOfFirst { node ->
+                node.messages.any { it.id == messageId }
+            }
+            if (actualIdx == -1) return@tryUpdate null
+            deletedNodeIndex = actualIdx
             buildConversationAfterMessageDelete(current, messageId)
         } ?: return DeleteMessageResult.NotFound
         val deletedNodeCount = session.state.value.messageNodes.size
         return try {
             session.flush()
+            if (deletedNodeIndex >= 0) {
+                runCatching {
+                    me.rerere.rikkahub.data.st.runtime.TavernVariableStore.trimMessageVarAt(
+                        conversationId.toString(),
+                        deletedNodeIndex,
+                    )
+                }
+            }
             // 删除可能解除工具审批阻塞；沿用旧 saveConversation 的队列推进语义。
             dispatchNextQueuedMessage(conversationId)
             // [R4] ST MESSAGE_DELETED：ST 载荷为删除后的 chat.length
@@ -3551,6 +3883,13 @@ class ChatService(
             )
         }
         saveConversation(conversationId, currentConversation.copy(messageNodes = updatedNodes))
+        runCatching {
+            me.rerere.rikkahub.data.st.runtime.TavernVariableStore.removeMessageSwipeVarAt(
+                conversationId.toString(),
+                nodeIndex,
+                target,
+            )
+        }
         fireTavernEvent(
             conversationId,
             TavernRuntimeManager.EVENT_MESSAGE_SWIPE_DELETED,
@@ -3697,10 +4036,22 @@ class ChatService(
     suspend fun deleteConversation(conversationId: Uuid) {
         val session = sessionManager.getOrCreate(conversationId)
         discardQueuedMessages(session)
+        var deletedAssistantId: Uuid? = null
         session.replace(newConversation(conversationId), existsInDatabase = false) { previous ->
-            conversationRepo.getConversationById(conversationId)?.let { conversationRepo.deleteConversation(it) }
+            val existing = conversationRepo.getConversationById(conversationId)
+            deletedAssistantId = existing?.assistantId ?: previous?.assistantId
+            existing?.let { conversationRepo.deleteConversation(it) }
             previous?.let { filesManager.deleteChatFiles(it.files) }
         }
+        runCatching {
+            me.rerere.rikkahub.data.st.runtime.TavernVariableStore.removeChat(conversationId.toString())
+            deletedAssistantId?.let { assistantId ->
+                val scopeKey = "$assistantId:$conversationId"
+                PromptInjectionTransformer.clearScope(scopeKey)
+                me.rerere.rikkahub.data.st.runtime.WorldInfoTimedEffectsStore(context.filesDir)
+                    .clear(scopeKey)
+            }
+        }.onFailure { Log.w(TAG, "deleteConversation: cleanup tavern state failed", it) }
         sessionManager.removeIfIdle(session)
     }
 

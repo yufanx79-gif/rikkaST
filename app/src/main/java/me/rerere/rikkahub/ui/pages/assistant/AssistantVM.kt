@@ -72,24 +72,35 @@ class AssistantVM(
         activateAsCurrent: Boolean = true,
     ): List<Assistant> {
         if (results.isEmpty()) return emptyList()
-        val bound = results.map { result ->
-            val lorebookIds = result.newLorebooks.map { it.id }.toSet()
-            if (lorebookIds.isEmpty()) {
-                result.assistant
-            } else {
-                result.assistant.copy(lorebookIds = result.assistant.lorebookIds + lorebookIds)
-            }
-        }
         val allLorebooks = results.flatMap { it.newLorebooks }
-        val activeId = bound.last().id
+        var finalBound: List<Assistant> = emptyList()
         settingsStore.update { current ->
+            val mergedQuickMessages = current.quickMessages.toMutableList()
+            val qrIdByKey = mergedQuickMessages.associate { (it.title to it.content) to it.id }.toMutableMap()
+            val bound = results.map { result ->
+                val lorebookIds = result.newLorebooks.map { it.id }.toSet()
+                val qrIds = result.newQuickMessages.map { qm ->
+                    val key = qm.title to qm.content
+                    qrIdByKey.getOrPut(key) {
+                        mergedQuickMessages += qm
+                        qm.id
+                    }
+                }.toSet()
+                result.assistant.copy(
+                    lorebookIds = result.assistant.lorebookIds + lorebookIds,
+                    quickMessageIds = result.assistant.quickMessageIds + qrIds,
+                )
+            }
+            finalBound = bound
+            val activeId = bound.last().id
             current.copy(
                 lorebooks = if (allLorebooks.isEmpty()) current.lorebooks else current.lorebooks + allLorebooks,
+                quickMessages = mergedQuickMessages,
                 assistants = current.assistants.filterNot { existing -> bound.any { it.id == existing.id } } + bound,
                 assistantId = if (activateAsCurrent) activeId else current.assistantId,
             )
         }
-        return bound
+        return finalBound
     }
 
     fun importAndActivateAssistant(
@@ -97,17 +108,31 @@ class AssistantVM(
         activateAsCurrent: Boolean = true,
     ): Assistant {
         val lorebookIds = result.newLorebooks.map { it.id }.toSet()
-        val boundAssistant = if (lorebookIds.isNotEmpty()) {
-            result.assistant.copy(lorebookIds = result.assistant.lorebookIds + lorebookIds)
-        } else {
-            result.assistant
-        }
+        val qrIds = result.newQuickMessages.map { it.id }.toSet()
+        val boundAssistant = result.assistant.copy(
+            lorebookIds = result.assistant.lorebookIds + lorebookIds,
+            quickMessageIds = result.assistant.quickMessageIds + qrIds,
+        )
         viewModelScope.launch {
             settingsStore.update { current ->
+                val mergedQuickMessages = current.quickMessages.toMutableList()
+                val qrIdByKey = mergedQuickMessages.associate { (it.title to it.content) to it.id }.toMutableMap()
+                val resolvedQrIds = result.newQuickMessages.map { qm ->
+                    val key = qm.title to qm.content
+                    qrIdByKey.getOrPut(key) {
+                        mergedQuickMessages += qm
+                        qm.id
+                    }
+                }.toSet()
+                val persistedAssistant = result.assistant.copy(
+                    lorebookIds = result.assistant.lorebookIds + lorebookIds,
+                    quickMessageIds = result.assistant.quickMessageIds + resolvedQrIds,
+                )
                 current.copy(
                     lorebooks = if (result.newLorebooks.isNotEmpty()) current.lorebooks + result.newLorebooks else current.lorebooks,
-                    assistants = current.assistants.filterNot { it.id == boundAssistant.id } + boundAssistant,
-                    assistantId = if (activateAsCurrent) boundAssistant.id else current.assistantId,
+                    quickMessages = mergedQuickMessages,
+                    assistants = current.assistants.filterNot { it.id == persistedAssistant.id } + persistedAssistant,
+                    assistantId = if (activateAsCurrent) persistedAssistant.id else current.assistantId,
                 )
             }
         }

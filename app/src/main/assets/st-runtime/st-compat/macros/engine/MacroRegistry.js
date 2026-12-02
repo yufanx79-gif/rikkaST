@@ -2,10 +2,10 @@
  * rikkaST st-compat: macros/engine/MacroRegistry.js
  * ============================================================
  * 对齐 SillyTavern 1.15.0 ~ 1.19.0 `public/scripts/macros/engine/MacroRegistry.js`。
- * 预注册全部 82+ ST 1.19 内置具名宏及别名，并通过 `RikkaBridge.substituteParams` 委托 Kotlin `MacroEngine` 执行。
+ * 预注册全部 97 个 ST 1.19 内置具名宏及全部别名（大小写不敏感查找），并通过 `RikkaBridge.substituteParams` 委托 Kotlin `MacroEngine` 执行。
  */
 
-import { MacrosParser } from '../../macros.js';
+import { MacrosParser, serializeBridgeEnv } from '../../macros.js';
 import { getLocalVariable, setLocalVariable, getGlobalVariable, setGlobalVariable } from '../../variables.js';
 
 export const MacroCategory = {
@@ -33,12 +33,20 @@ export const MacroValueType = {
     ANY: 'any',
 };
 
+/** 键均归一化为小写，对齐上游 ST MacroRegistry 大小写不敏感查找 */
 const registryMap = new Map();
+if (typeof globalThis !== 'undefined') {
+    globalThis.__rikkaResolveRegisteredMacro = (name) => registryMap.get(String(name ?? '').toLowerCase()) || null;
+}
 
-function evalViaBridge(expr) {
+function normKey(name) {
+    return String(name ?? '').toLowerCase();
+}
+
+function evalViaBridge(expr, env) {
     try {
         if (typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.substituteParams === 'function') {
-            return String(window.RikkaBridge.substituteParams(expr, '{}') ?? '');
+            return String(window.RikkaBridge.substituteParams(expr, serializeBridgeEnv(env)) ?? '');
         }
     } catch (_e) { /* noop */ }
     return '';
@@ -130,11 +138,26 @@ function seedBuiltinMacros() {
         { name: 'getvarkey', aliases: [{ alias: 'getvarindex' }], category: MacroCategory.VARIABLE, description: 'Gets a key/index from a local object or array.' },
         { name: 'setglobalvarkey', aliases: [{ alias: 'setglobalvarindex' }], category: MacroCategory.VARIABLE, description: 'Sets a key/index in a global object or array.' },
         { name: 'getglobalvarkey', aliases: [{ alias: 'getglobalvarindex' }], category: MacroCategory.VARIABLE, description: 'Gets a key/index from a global object or array.' },
-        // Instruct & Formatting (4)
+        // Instruct & Formatting (19: 15 instruct* + 4 system/context)
+        { name: 'instructStoryStringPrefix', category: MacroCategory.INSTRUCT, description: 'Instruct story string prefix.' },
+        { name: 'instructStoryStringSuffix', category: MacroCategory.INSTRUCT, description: 'Instruct story string suffix.' },
+        { name: 'instructUserPrefix', aliases: [{ alias: 'instructInput' }], category: MacroCategory.INSTRUCT, description: 'Instruct input / user prefix sequence.' },
+        { name: 'instructUserSuffix', category: MacroCategory.INSTRUCT, description: 'Instruct input / user suffix sequence.' },
+        { name: 'instructAssistantPrefix', aliases: [{ alias: 'instructOutput' }], category: MacroCategory.INSTRUCT, description: 'Instruct output / assistant prefix sequence.' },
+        { name: 'instructAssistantSuffix', aliases: [{ alias: 'instructSeparator' }], category: MacroCategory.INSTRUCT, description: 'Instruct output / assistant suffix sequence.' },
+        { name: 'instructSystemPrefix', category: MacroCategory.INSTRUCT, description: 'Instruct system prefix sequence.' },
+        { name: 'instructSystemSuffix', category: MacroCategory.INSTRUCT, description: 'Instruct system suffix sequence.' },
+        { name: 'instructFirstAssistantPrefix', aliases: [{ alias: 'instructFirstOutputPrefix' }], category: MacroCategory.INSTRUCT, description: 'Instruct first assistant / output prefix sequence.' },
+        { name: 'instructLastAssistantPrefix', aliases: [{ alias: 'instructLastOutputPrefix' }], category: MacroCategory.INSTRUCT, description: 'Instruct last assistant / output prefix sequence.' },
+        { name: 'instructStop', category: MacroCategory.INSTRUCT, description: 'Instruct stop sequence.' },
+        { name: 'instructUserFiller', category: MacroCategory.INSTRUCT, description: 'Instruct user alignment filler.' },
+        { name: 'instructSystemInstructionPrefix', category: MacroCategory.INSTRUCT, description: 'Instruct system instruction prefix sequence.' },
+        { name: 'instructFirstUserPrefix', aliases: [{ alias: 'instructFirstInput' }], category: MacroCategory.INSTRUCT, description: 'Instruct first user / input prefix sequence.' },
+        { name: 'instructLastUserPrefix', aliases: [{ alias: 'instructLastInput' }], category: MacroCategory.INSTRUCT, description: 'Instruct last user / input prefix sequence.' },
         { name: 'exampleSeparator', aliases: [{ alias: 'chatSeparator' }], category: MacroCategory.INSTRUCT, description: 'Example dialogue separator.' },
         { name: 'chatStart', category: MacroCategory.INSTRUCT, description: 'Chat start marker.' },
         { name: 'systemPrompt', category: MacroCategory.INSTRUCT, description: 'Active system prompt.' },
-        { name: 'defaultSystemPrompt', aliases: [{ alias: 'default_system_prompt' }], category: MacroCategory.INSTRUCT, description: 'Default system prompt.' },
+        { name: 'defaultSystemPrompt', aliases: [{ alias: 'instructSystem' }, { alias: 'instructSystemPrompt' }, { alias: 'default_system_prompt' }], category: MacroCategory.INSTRUCT, description: 'Default system prompt.' },
     ];
     for (const def of builtins) {
         const entry = {
@@ -150,13 +173,13 @@ function seedBuiltinMacros() {
                 const args = Array.isArray(ctx.unnamedArgs) && ctx.unnamedArgs.length > 0
                     ? '::' + ctx.unnamedArgs.join('::')
                     : '';
-                return evalViaBridge(`{{${def.name}${args}}}`);
+                return evalViaBridge(`{{${def.name}${args}}}`, ctx.env);
             }),
         };
-        registryMap.set(def.name, entry);
+        registryMap.set(normKey(def.name), entry);
         for (const al of entry.aliases) {
             if (al && al.alias) {
-                registryMap.set(String(al.alias), entry);
+                registryMap.set(normKey(al.alias), entry);
             }
         }
     }
@@ -167,56 +190,111 @@ export function initRegisterMacros() {
     if (registryMap.size === 0) seedBuiltinMacros();
 }
 
+function getCustomSet() {
+    if (typeof globalThis === 'undefined') return null;
+    if (!globalThis.__rikkaCustomRegisteredMacros) {
+        globalThis.__rikkaCustomRegisteredMacros = new Set();
+    }
+    return globalThis.__rikkaCustomRegisteredMacros;
+}
+
+function trackCustomName(name) {
+    const set = getCustomSet();
+    if (!set || !name) return;
+    set.add(String(name));
+    set.add(normKey(name));
+}
+
+function untrackCustomName(name) {
+    const set = getCustomSet();
+    if (!set || !name) return;
+    set.delete(String(name));
+    set.delete(normKey(name));
+}
+
 export const MacroRegistry = {
     registerMacro(name, def = {}) {
         const entry = {
             name: String(name),
-            aliases: Array.isArray(def.aliases) ? def.aliases : [],
+            aliases: Array.isArray(def.aliases) ? def.aliases.map((al) => (typeof al === 'string' ? { alias: al, visible: true } : al)) : [],
             category: def.category || MacroCategory.CUSTOM,
             unnamedArgs: Array.isArray(def.unnamedArgs) ? def.unnamedArgs : [],
             list: Boolean(def.list),
             description: String(def.description || ''),
             returns: String(def.returns || ''),
             exampleUsage: Array.isArray(def.exampleUsage) ? def.exampleUsage : [],
-            handler: typeof def.handler === 'function' ? def.handler : (() => String(def.value ?? '')),
+            handler: (() => {
+                const rawHandler = typeof def.handler === 'function' ? def.handler : (() => String(def.value ?? ''));
+                return Object.assign((ctx) => rawHandler(ctx), { __rikkaMacroCtxHandler: true });
+            })(),
+            __isCustom: true,
         };
-        registryMap.set(entry.name, entry);
+        registryMap.set(normKey(entry.name), entry);
+        trackCustomName(entry.name);
+        for (const al of entry.aliases) {
+            if (al && al.alias) {
+                registryMap.set(normKey(al.alias), entry);
+                trackCustomName(al.alias);
+            }
+        }
         try { MacrosParser.registerMacro(entry.name, entry.handler); } catch (_e) { /* noop */ }
         return entry;
     },
     registerMacroAlias(alias, target, { visible = true } = {}) {
-        const targetEntry = registryMap.get(String(target));
+        const targetEntry = registryMap.get(normKey(target));
         if (targetEntry) {
             targetEntry.aliases = targetEntry.aliases || [];
             targetEntry.aliases.push({ alias: String(alias), visible: Boolean(visible) });
-            registryMap.set(String(alias), targetEntry);
+            registryMap.set(normKey(alias), targetEntry);
+            // 无论目标是内置宏还是自定义宏，JS 运行时新注册的别名在 Kotlin 侧不存在，必须经 JS 自定义宏层转调
+            trackCustomName(alias);
         }
         return targetEntry || null;
     },
     getPrimaryMacro(name) {
-        return registryMap.get(String(name)) || null;
+        return registryMap.get(normKey(name)) || null;
     },
     unregisterMacro(name) {
-        registryMap.delete(String(name));
-        try { MacrosParser.unregisterMacro(String(name)); } catch (_e) { /* noop */ }
+        const rawName = String(name);
+        const key = normKey(rawName);
+        const existing = registryMap.get(key);
+        if (existing && normKey(existing.name) === key) {
+            for (const [k, v] of Array.from(registryMap.entries())) {
+                if (v === existing) {
+                    registryMap.delete(k);
+                    untrackCustomName(k);
+                }
+            }
+            untrackCustomName(existing.name);
+            for (const al of existing.aliases || []) {
+                if (al && al.alias) untrackCustomName(al.alias);
+            }
+            try { MacrosParser.unregisterMacro(existing.name); } catch (_e) { /* noop */ }
+        } else {
+            registryMap.delete(key);
+            untrackCustomName(rawName);
+        }
+        untrackCustomName(rawName);
+        try { MacrosParser.unregisterMacro(rawName); } catch (_e) { /* noop */ }
     },
     getMacro(name) {
-        return registryMap.get(String(name)) || null;
+        return registryMap.get(normKey(name)) || null;
     },
     hasMacro(name) {
-        return registryMap.has(String(name));
+        return registryMap.has(normKey(name));
     },
     getAllMacros({ excludeAliases = false } = {}) {
         const seen = new Set();
         const out = [];
         for (const [k, entry] of registryMap.entries()) {
-            if (excludeAliases && k !== entry.name) continue;
-            if (seen.has(entry.name) && excludeAliases) continue;
-            seen.add(entry.name);
+            const primaryKey = normKey(entry.name);
+            if (excludeAliases && k !== primaryKey) continue;
+            if (seen.has(primaryKey) && excludeAliases) continue;
+            seen.add(primaryKey);
             out.push(entry);
         }
         for (const [k, v] of MacrosParser.macros.entries()) {
-            if (!registryMap.has(k)) {
+            if (!registryMap.has(normKey(k))) {
                 out.push({
                     name: k,
                     aliases: [],

@@ -73,11 +73,11 @@ class ChatScrollBehaviorGuardTest {
 
         assertTrue(
             "onSendClick 应显式声明发送后总是滚到底部",
-            src.contains("val shouldAutoScroll = true"),
+            src.contains("ChatAutoScrollPolicy.shouldAutoScrollOnSend("),
         )
         assertTrue(
             "面板发送路径也应总是滚到底部",
-            src.contains("val shouldScroll = true"),
+            src.contains("ChatAutoScrollPolicy.shouldAutoScrollOnSend("),
         )
     }
 
@@ -214,7 +214,7 @@ class ChatScrollBehaviorGuardTest {
         )
         assertTrue(
             "自动跟随必须改为「消息条数变化」驱动",
-            src.contains("LaunchedEffect(conversationUpdated.messageNodes.size)"),
+            src.contains("LaunchedEffect(conversationUpdated.messageNodes.size"),
         )
         assertTrue(
             "用户手动上滑过（不在底部附近）时不应打扰",

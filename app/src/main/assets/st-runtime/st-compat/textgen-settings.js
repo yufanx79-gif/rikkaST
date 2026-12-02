@@ -15,7 +15,33 @@ export const textgen_types = {
     FEATHERLESS: 'featherless',
     GENERIC: 'generic',
 };
-export const textgenerationwebui_settings = { type: 'ooba', temp: 1.0, max_new_tokens: 512 };
+export const textgenerationwebui_settings = {
+    type: 'ooba',
+    temp: 1.0,
+    max_new_tokens: 512,
+    top_p: 1.0,
+    top_k: 0,
+    min_p: 0.0,
+    typical_p: 1.0,
+    rep_pen: 1.0,
+    rep_pen_range: 0,
+    dynatemp: false,
+    min_temp: 0.0,
+    max_temp: 2.0,
+    dynatemp_exponent: 1.0,
+    smoothing_factor: 0.0,
+    smoothing_curve: 1.0,
+    dry_multiplier: 0.0,
+    dry_base: 1.75,
+    dry_allowed_length: 2,
+    dry_penalty_last_n: 0,
+    dry_sequence_breakers: '["\\n", ":", "\\"", "*"]',
+    xtc_threshold: 0.1,
+    xtc_probability: 0.0,
+    mirostat_mode: 0,
+    mirostat_tau: 5.0,
+    mirostat_eta: 0.1,
+};
 export let textgenerationwebui_presets = [];
 export let textgenerationwebui_preset_names = {};
 export let textgenerationwebui_banned_in_macros = [];

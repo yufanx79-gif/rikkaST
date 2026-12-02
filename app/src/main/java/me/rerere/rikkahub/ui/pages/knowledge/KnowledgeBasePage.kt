@@ -296,6 +296,14 @@ fun KnowledgeBasePage() {
 
                                     Divider(Modifier.padding(vertical = 2.dp))
 
+                                    LocalEmbeddingModelSection(
+                                        settings = settings,
+                                        settingsStore = settingsStore,
+                                        kbService = kbService,
+                                    )
+
+                                    Divider(Modifier.padding(vertical = 2.dp))
+
                                     // 混合搜索
                                     Row(verticalAlignment = Alignment.CenterVertically) {
                                         Column(modifier = Modifier.weight(1f)) {
@@ -872,7 +880,7 @@ private fun KnowledgeImportDialog(
                     Column(modifier = Modifier.weight(1f)) {
                         Text("导入后自动向量化", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            "调API计算语义向量，可离线搜索但首次需要联网",
+                            "优先使用本地离线 ONNX 模型计算语义向量，未安装时回退云端 API",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

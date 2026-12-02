@@ -72,6 +72,7 @@ import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
 import me.rerere.rikkahub.data.st.runtime.TavernScriptBrief
 import me.rerere.rikkahub.data.st.runtime.appendGlobalScripts
 import me.rerere.rikkahub.data.st.runtime.applyModeInjectionEnabledDiffToPresets
+import me.rerere.rikkahub.data.st.runtime.applyEntryEnabledToPresetJson
 import me.rerere.rikkahub.data.st.runtime.enabledPresetGroups
 import me.rerere.rikkahub.data.st.runtime.extractScriptsFromJson
 import me.rerere.rikkahub.data.st.runtime.listCardScripts
@@ -753,13 +754,6 @@ internal fun togglePresetEntryForAssistant(
     enable: Boolean,
 ): Settings {
     val target = current.modeInjections.firstOrNull { it.id == entryId } ?: return current
-    val updatedModeInjections = if (enable && !target.enabled) {
-        current.modeInjections.map { e ->
-            if (e.id == entryId) e.copy(enabled = true) else e
-        }
-    } else {
-        current.modeInjections
-    }
     val updatedAssistants = current.assistants.map { a ->
         if (a.id == assistantId) {
             val newIds = if (enable) a.modeInjectionIds + entryId else a.modeInjectionIds - entryId
@@ -768,8 +762,23 @@ internal fun togglePresetEntryForAssistant(
             a
         }
     }
-    // [v252] 预设管理页的开关必须同时落到预设原始 JSON，否则悬浮窗 getPreset() 读到的还是旧状态。
-    val updatedPresets = applyModeInjectionEnabledDiffToPresets(
+    val stillBoundElsewhere = !enable && updatedAssistants.any { it.id != assistantId && entryId in it.modeInjectionIds }
+    val updatedModeInjections = when {
+        enable && !target.enabled -> current.modeInjections.map { e ->
+            if (e.id == entryId) e.copy(enabled = true) else e
+        }
+        !enable && target.enabled && !stillBoundElsewhere -> current.modeInjections.map { e ->
+            if (e.id == entryId) e.copy(enabled = false) else e
+        }
+        else -> current.modeInjections
+    }
+    // [v252] 预设管理页的开关（无论开或关）都必须同时落到预设原始 JSON，否则悬浮窗 getPreset() 读到的还是旧状态。
+    val updatedPresets = applyEntryEnabledToPresetJson(
+        tavernPresetsJson = current.tavernPresets,
+        group = target.presetGroup,
+        entryId = entryId,
+        enabled = enable,
+    ) ?: applyModeInjectionEnabledDiffToPresets(
         tavernPresetsJson = current.tavernPresets,
         previous = current.modeInjections,
         next = updatedModeInjections,

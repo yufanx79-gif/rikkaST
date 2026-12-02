@@ -81,28 +81,22 @@ export let world_info_use_group_scoring = false;
 
 export function getWorldInfoSettings() {
     try { __refreshWorldInfoData(); } catch (_e) { /* noop */ }
-    // [v208] 对齐 ST getWorldInfoSettings（world-info.js:795-812，14 键）：
-    //  ① 补 world_info（对象本体，含 globalSelect/charLore）与 world_info_budget_cap —— 缺它们
-    //     JSR lorebook.ts:88 `(settings.world_info as {globalSelect}).globalSelect` 直接 TypeError（P0-2）；
-    //  ② world_info_depth 用 ST 全局默认 2（ST 69），不是 entry 的 DEFAULT_DEPTH(4)
-    //     （JSR lorebook.ts:90 拿它当 scan_depth，此前一直是 4，P1-5）。
+    // [v208 + Dim4] 对齐 ST getWorldInfoSettings（world-info.js:795-812，14 键），返回实时模块变量
     return {
         world_info,
-        world_info_budget_cap: 0,
-        world_info_depth: 2,
-        world_info_budget: 25,
-        world_info_recursive: false,
-        world_info_min_activations: 0,
-        world_info_min_activations_depth_max: 0,
-        world_info_overflow_alert: false,
-        // 其余键名与 ST 一致：budget/recursive/include_names/case_sensitive/match_whole_words/
-        //   character_strategy/use_group_scoring/max_recursion_steps（见下）
-        world_info_case_sensitive: false,
-        world_info_match_whole_words: false,
-        world_info_include_names: true,
-        world_info_use_group_scoring: false,
-        world_info_character_strategy: 1,
-        world_info_max_recursion_steps: 0,
+        world_info_budget_cap,
+        world_info_depth,
+        world_info_budget,
+        world_info_recursive,
+        world_info_min_activations,
+        world_info_min_activations_depth_max,
+        world_info_overflow_alert,
+        world_info_case_sensitive,
+        world_info_match_whole_words,
+        world_info_include_names,
+        world_info_use_group_scoring,
+        world_info_character_strategy,
+        world_info_max_recursion_steps,
     };
 }
 
@@ -178,7 +172,13 @@ export async function deleteWorldInfoEntry(data, uid) {
     }
     return false;
 }
-export function setWIOriginalDataValue() {}
+export function setWIOriginalDataValue(data, uid, field, value) {
+    if (!data || !data.entries || typeof data.entries !== 'object') return false;
+    const entry = data.entries[uid] ?? data.entries[String(uid)];
+    if (!entry || typeof entry !== 'object') return false;
+    entry[field] = value;
+    return true;
+}
 export function reloadEditor() {}
 export function setWorldInfoButtonClass() {}
 
@@ -256,14 +256,16 @@ function roleToStNumber(role) {
 }
 
 export function parseRegexFromString(str) {
-    // [v208] P2-2：对齐 ST parseRegexFromString（world-info.js:2901-2926）—— 只认 /pattern/flags 字面量。
-    // 此前对任意字符串 new RegExp → 含 . + ? 等元字符的普通关键词被误当正则
-    // （ST-PT worldinfo.ts:505-508 的语义是「先试正则，不是正则格式就走普通字符串匹配」）。
+    // [v208 + Dim4] 对齐 ST parseRegexFromString（world-info.js:2901-2926）：
+    // 只认 /pattern/flags 字面量，拒绝模式内未转义斜杠（如 "/usr/bin/g" → null），并还原 \/ 转义。
     if (typeof str !== 'string') return null;
-    const m = str.match(/^\/(.+)\/([gimsuy]*)$/s);
+    const m = str.match(/^\/([\w\W]+?)\/([gimsuy]*)$/);
     if (!m) return null;
+    let [, pattern, flags] = m;
+    if (/(^|[^\\])\//.test(pattern)) return null;
+    pattern = pattern.replace(/\\\//g, '/');
     try {
-        return new RegExp(m[1], m[2]);
+        return new RegExp(pattern, flags);
     } catch (_e) {
         return null;
     }
@@ -274,7 +276,7 @@ export async function getWorldInfoPrompt(chat = [], maxContext = 0, isDryRun = t
     const fallback = {
         worldInfoString: '', worldInfoBefore: '', worldInfoAfter: '',
         worldInfoExamples: [], worldInfoDepth: [],
-        anBefore: '', anAfter: '', outletEntries: [],
+        anBefore: [], anAfter: [], outletEntries: {},
     };
     try {
         if (typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.getWorldInfoPrompt === 'function') {
@@ -286,7 +288,33 @@ export async function getWorldInfoPrompt(chat = [], maxContext = 0, isDryRun = t
             );
             if (raw) {
                 const parsed = JSON.parse(raw);
-                if (parsed && typeof parsed === 'object') return Object.assign({}, fallback, parsed);
+                if (parsed && typeof parsed === 'object') {
+                    const merged = Object.assign({}, fallback, parsed);
+                    // 宿主桥（TavernRuntimeManager.evaluateWorldInfoFromJs）历史返回 anBefore/anAfter 为 string、
+                    // outletEntries 为 [{outletName, content}] 数组，此处归一化为上游 ST world-info.js:908-913 契约形状。
+                    if (!Array.isArray(merged.anBefore)) {
+                        merged.anBefore = (typeof merged.anBefore === 'string' && merged.anBefore.length > 0)
+                            ? [merged.anBefore] : [];
+                    }
+                    if (!Array.isArray(merged.anAfter)) {
+                        merged.anAfter = (typeof merged.anAfter === 'string' && merged.anAfter.length > 0)
+                            ? [merged.anAfter] : [];
+                    }
+                    if (Array.isArray(merged.outletEntries)) {
+                        const map = {};
+                        for (const item of merged.outletEntries) {
+                            if (!item || typeof item !== 'object') continue;
+                            const name = String(item.outletName ?? item.name ?? '').trim();
+                            const content = String(item.content ?? '');
+                            if (!name || !content) continue;
+                            map[name] = map[name] ? `${map[name]}\n${content}` : content;
+                        }
+                        merged.outletEntries = map;
+                    } else if (!merged.outletEntries || typeof merged.outletEntries !== 'object') {
+                        merged.outletEntries = {};
+                    }
+                    return merged;
+                }
             }
         }
     } catch (_e) { /* noop */ }
@@ -298,7 +326,23 @@ export async function checkWorldInfo(chat = [], maxContext = 0, isDryRun = true,
     return Object.assign({ found: Boolean(res.worldInfoString) }, res);
 }
 
-export async function charUpdatePrimaryWorld() {}
+export async function charUpdatePrimaryWorld(worldName) {
+    const root = typeof globalThis !== 'undefined' ? globalThis : {};
+    const ctx = (root.SillyTavern && typeof root.SillyTavern.getContext === 'function') ? root.SillyTavern.getContext() : {};
+    const chid = ctx.characterId ?? ctx.this_chid;
+    const char = Array.isArray(ctx.characters) && chid !== undefined ? ctx.characters[chid] : null;
+    if (char) {
+        if (!char.data) char.data = {};
+        if (!char.data.extensions) char.data.extensions = {};
+        char.data.extensions.world = String(worldName ?? '');
+    }
+    if (typeof globalThis !== 'undefined' && globalThis.RikkaBridge && typeof globalThis.RikkaBridge.rebindLorebooks === 'function') {
+        const names = worldName ? [String(worldName)] : [];
+        try { globalThis.RikkaBridge.rebindLorebooks('character', JSON.stringify(names)); } catch (_e) {}
+    }
+    if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
+    return String(worldName ?? '');
+}
 
 // ── [batch16] newWorldInfoEntryTemplate ──────────────────────────
 // 依据：JS-Slash-Runner 的 dist bundle 具名 import；缺失时真机日志为
@@ -383,16 +427,50 @@ export const originalWIDataKeyMap = {
     characterFilter: 'extensions.character_filter',
 };
 
-export function updateWorldInfoSettings(settings, selected) {
-    try {
-        if (Array.isArray(selected)) {
-            selected_world_info = selected.slice();
-            if (world_info && typeof world_info === 'object') {
-                world_info.globalSelect = selected.slice();
+function __replaceSelectedInPlace(nextList) {
+    if (!Array.isArray(selected_world_info)) {
+        selected_world_info = [];
+    }
+    selected_world_info.splice(0, selected_world_info.length, ...nextList);
+    if (world_info && typeof world_info === 'object') {
+        if (world_info.globalSelect !== selected_world_info) {
+            if (Array.isArray(world_info.globalSelect)) {
+                world_info.globalSelect.splice(0, world_info.globalSelect.length, ...selected_world_info);
+            } else {
+                world_info.globalSelect = selected_world_info.slice();
             }
         }
-        if (settings && typeof settings === 'object' && settings.world_info && typeof settings.world_info === 'object') {
-            world_info = settings.world_info;
+    }
+}
+
+function __finiteOrFallback(val, fallback) {
+    if (val === undefined || val === null || val === '') return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+}
+
+export function updateWorldInfoSettings(settings, selected) {
+    try {
+        if (settings && typeof settings === 'object') {
+            if (settings.world_info_depth !== undefined) world_info_depth = __finiteOrFallback(settings.world_info_depth, world_info_depth);
+            if (settings.world_info_min_activations !== undefined) world_info_min_activations = __finiteOrFallback(settings.world_info_min_activations, world_info_min_activations);
+            if (settings.world_info_min_activations_depth_max !== undefined) world_info_min_activations_depth_max = __finiteOrFallback(settings.world_info_min_activations_depth_max, world_info_min_activations_depth_max);
+            if (settings.world_info_budget !== undefined) world_info_budget = __finiteOrFallback(settings.world_info_budget, world_info_budget);
+            if (settings.world_info_budget_cap !== undefined) world_info_budget_cap = __finiteOrFallback(settings.world_info_budget_cap, world_info_budget_cap);
+            if (settings.world_info_include_names !== undefined) world_info_include_names = Boolean(settings.world_info_include_names);
+            if (settings.world_info_recursive !== undefined) world_info_recursive = Boolean(settings.world_info_recursive);
+            if (settings.world_info_overflow_alert !== undefined) world_info_overflow_alert = Boolean(settings.world_info_overflow_alert);
+            if (settings.world_info_case_sensitive !== undefined) world_info_case_sensitive = Boolean(settings.world_info_case_sensitive);
+            if (settings.world_info_match_whole_words !== undefined) world_info_match_whole_words = Boolean(settings.world_info_match_whole_words);
+            if (settings.world_info_character_strategy !== undefined) world_info_character_strategy = __finiteOrFallback(settings.world_info_character_strategy, world_info_character_strategy);
+            if (settings.world_info_use_group_scoring !== undefined) world_info_use_group_scoring = Boolean(settings.world_info_use_group_scoring);
+            if (settings.world_info_max_recursion_steps !== undefined) world_info_max_recursion_steps = __finiteOrFallback(settings.world_info_max_recursion_steps, world_info_max_recursion_steps);
+            if (settings.world_info && typeof settings.world_info === 'object' && !Array.isArray(settings.world_info)) {
+                world_info = settings.world_info;
+            }
+        }
+        if (Array.isArray(selected)) {
+            __replaceSelectedInPlace(selected);
         }
     } catch (_e) { /* noop */ }
 }
@@ -407,10 +485,7 @@ export async function onWorldInfoChange(eventOrOptions, worldName) {
             else if (state === false) set.delete(name);
             else if (set.has(name)) set.delete(name);
             else set.add(name);
-            selected_world_info = Array.from(set);
-            if (world_info && typeof world_info === 'object') {
-                world_info.globalSelect = selected_world_info.slice();
-            }
+            __replaceSelectedInPlace(Array.from(set));
         }
         await updateWorldInfoList();
     } catch (_e) { /* noop */ }
@@ -478,8 +553,32 @@ export let world_info_min_activations = 0;
 export let world_info_min_activations_depth_max = 0;
 export let world_info_overflow_alert = false;
 export let world_info_recursive = false;
-export async function assignLorebookToChat(..._args) { return null; }
-export function charSetAuxWorlds(..._args) { return null; }
+export async function assignLorebookToChat(worldName) {
+    const root = typeof globalThis !== 'undefined' ? globalThis : {};
+    const ctx = (root.SillyTavern && typeof root.SillyTavern.getContext === 'function') ? root.SillyTavern.getContext() : {};
+    const meta = ctx.chatMetadata || ctx.chat_metadata || {};
+    meta.world_info = String(worldName ?? '');
+    if (typeof ctx.saveMetadata === 'function') await ctx.saveMetadata();
+    return meta.world_info;
+}
+export function charSetAuxWorlds(charAvatar, worldNames = []) {
+    const list = Array.isArray(worldNames) ? worldNames.map(String) : [];
+    const root = typeof globalThis !== 'undefined' ? globalThis : {};
+    const ctx = (root.SillyTavern && typeof root.SillyTavern.getContext === 'function') ? root.SillyTavern.getContext() : {};
+    const wiSettings = (ctx.world_info && typeof ctx.world_info === 'object') ? ctx.world_info : {};
+    if (!Array.isArray(wiSettings.charLore)) wiSettings.charLore = [];
+    const existing = wiSettings.charLore.find((x) => x && x.name === charAvatar);
+    if (existing) {
+        existing.extraBooks = list;
+    } else {
+        wiSettings.charLore.push({ name: String(charAvatar ?? ''), extraBooks: list });
+    }
+    if (typeof globalThis !== 'undefined' && globalThis.RikkaBridge && typeof globalThis.RikkaBridge.rebindLorebooks === 'function') {
+        try { globalThis.RikkaBridge.rebindLorebooks('character_aux', JSON.stringify(list)); } catch (_e) {}
+    }
+    if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
+    return list;
+}
 export async function charUpdateAddAuxWorld(..._args) { return null; }
 export function checkEmbeddedWorld(..._args) { return false; }
 export function deleteWIOriginalDataValue(data, uid, key) { if (data?.originalData?.entries?.[uid]) delete data.originalData.entries[uid][key]; }

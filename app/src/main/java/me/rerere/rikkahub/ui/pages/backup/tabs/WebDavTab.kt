@@ -60,6 +60,7 @@ import me.rerere.rikkahub.data.sync.webdav.WebDavBackupItem
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.pages.backup.BackupVM
+import me.rerere.rikkahub.ui.pages.backup.components.BackupItemsGrid
 import me.rerere.rikkahub.utils.UiState
 import me.rerere.rikkahub.utils.fileSizeToString
 import me.rerere.rikkahub.utils.onError
@@ -190,34 +191,26 @@ fun WebDavTab(
                 item(
                     headlineContent = { Text(stringResource(R.string.backup_page_backup_items)) },
                     supportingContent = {
-                    MultiChoiceSegmentedButtonRow(
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        WebDavConfig.BackupItem.entries.forEachIndexed { index, item ->
-                            SegmentedButton(
-                                shape = SegmentedButtonDefaults.itemShape(
-                                    index = index,
-                                    count = WebDavConfig.BackupItem.entries.size
-                                ),
-                                onCheckedChange = { checked ->
-                                    val newItems = if (checked) {
-                                        webDavConfig.items + item
-                                    } else {
-                                        webDavConfig.items - item
-                                    }
-                                    updateWebDavConfig(webDavConfig.copy(items = newItems))
-                                },
-                                checked = item in webDavConfig.items
-                            ) {
-                                Text(
-                                    when (item) {
-                                        WebDavConfig.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
-                                        WebDavConfig.BackupItem.FILES -> stringResource(R.string.backup_page_files)
-                                    }
-                                )
-                            }
-                        }
-                    }
+                        BackupItemsGrid(
+                            items = WebDavConfig.BackupItem.entries,
+                            selectedItems = webDavConfig.items,
+                            labelOf = { item ->
+                                when (item) {
+                                    WebDavConfig.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
+                                    WebDavConfig.BackupItem.FILES -> stringResource(R.string.backup_page_files)
+                                    WebDavConfig.BackupItem.TAVERN_DATA -> "酒馆数据"
+                                    WebDavConfig.BackupItem.TAVERN_EXTENSIONS -> "插件脚本"
+                                }
+                            },
+                            onToggle = { item, checked ->
+                                val newItems = if (checked) {
+                                    webDavConfig.items + item
+                                } else {
+                                    webDavConfig.items - item
+                                }
+                                updateWebDavConfig(webDavConfig.copy(items = newItems))
+                            },
+                        )
                     },
                 )
             }

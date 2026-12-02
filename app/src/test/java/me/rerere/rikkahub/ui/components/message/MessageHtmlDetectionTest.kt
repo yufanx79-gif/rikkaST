@@ -149,7 +149,7 @@ class MessageHtmlDetectionTest {
         assertEquals(PanelUpdateAction.NO_OP, state.decideUpdateAction(html1, 1))
 
         // 纯 HTML/CSS 更新（无 <script>）→ 原地重挂载，不触发整页 reload
-        assertEquals(PanelUpdateAction.REMOUINT_IN_PLACE, state.decideUpdateAction(html2, 1))
+        assertEquals(PanelUpdateAction.REMOUNT_IN_PLACE, state.decideUpdateAction(html2, 1))
         assertEquals(1, state.reloadCount)
         assertEquals(1, state.inPlaceRemountCount)
 

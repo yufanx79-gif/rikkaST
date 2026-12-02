@@ -6,6 +6,8 @@
  * getStreamingReply / tryParseStreamingError / getPresetApplicationPromise 契约。
  */
 
+import { PromptManager } from './PromptManager.js';
+
 const st = () => (typeof window !== 'undefined' && window.SillyTavern && window.SillyTavern.getContext ? window.SillyTavern.getContext() : {});
 
 export const POLLINATIONS_ENDPOINT = 'https://gen.pollinations.ai/v1';
@@ -42,7 +44,7 @@ export const chat_completion_sources = {
     FIREWORKS: 'fireworks',
 };
 
-export const oai_settings = {
+const _oaiSettingsFallback = {
     prompts: [],
     prompt_order: [],
     stream_openai: false,
@@ -64,6 +66,42 @@ export const oai_settings = {
     show_thoughts: true,
     n: 1,
 };
+
+function _liveOaiTarget() {
+    try {
+        const ctx = st();
+        if (ctx && ctx.chatCompletionSettings && typeof ctx.chatCompletionSettings === 'object') {
+            return ctx.chatCompletionSettings;
+        }
+    } catch (_e) { /* noop */ }
+    return _oaiSettingsFallback;
+}
+
+export const oai_settings = new Proxy(_oaiSettingsFallback, {
+    get(_t, prop, receiver) {
+        const live = _liveOaiTarget();
+        if (prop in live) return Reflect.get(live, prop, live);
+        return Reflect.get(_oaiSettingsFallback, prop, receiver);
+    },
+    set(_t, prop, value) {
+        const live = _liveOaiTarget();
+        Reflect.set(live, prop, value);
+        Reflect.set(_oaiSettingsFallback, prop, value);
+        return true;
+    },
+    has(_t, prop) {
+        const live = _liveOaiTarget();
+        return (prop in live) || (prop in _oaiSettingsFallback);
+    },
+    ownKeys() {
+        const live = _liveOaiTarget();
+        return Array.from(new Set([...Reflect.ownKeys(_oaiSettingsFallback), ...Reflect.ownKeys(live)]));
+    },
+    getOwnPropertyDescriptor(_t, prop) {
+        const live = _liveOaiTarget();
+        return Object.getOwnPropertyDescriptor(live, prop) || Object.getOwnPropertyDescriptor(_oaiSettingsFallback, prop);
+    },
+});
 export let openai_settings = [];
 export let openai_setting_names = [];
 
@@ -89,23 +127,15 @@ export function getChatCompletionModel(settingsOrSource = null) {
     return 'unknown';
 }
 
-function createPromptManagerStub() {
-    const prompts = [];
-    return {
-        prompts,
-        addPrompt(prompt) { try { prompts.push(prompt); } catch (_e) { /* noop */ } return prompt; },
-        removePrompt(prompt) { const i = prompts.indexOf(prompt); if (i >= 0) prompts.splice(i, 1); },
-        overridePrompt() {},
-        getPromptCollection() { return { collection: prompts.slice(), get: () => null, has: () => false }; },
-        getPromptById(id) { return prompts.find((p) => p && p.id === id) || null; },
-        render() {},
-        setChatCompletion() {},
-        tokenHandler: { counts: {} },
-        serviceSettings: {},
-    };
-}
-
-export let promptManager = createPromptManagerStub();
+export let promptManager = new PromptManager(
+    {
+        prefix: 'completion_',
+        containerIdentifier: 'completion_prompt_manager',
+        listIdentifier: 'completion_prompt_manager_list',
+        promptOrder: { strategy: 'global', dummyId: 100001 },
+    },
+    oai_settings,
+);
 export const openai_max_stop_strings = 4;
 
 /**
@@ -410,10 +440,47 @@ if (typeof window !== 'undefined' && window.addEventListener) {
     window.addEventListener('rikka-st-refresh', __rikkaSyncProxies);
 }
 export { __rikkaSyncProxies as __rikkaSyncProxiesForTest };
-export function parseExampleIntoIndividual(text) { return [String(text == null ? '' : text)]; }
-export function setOpenAIMessages() {}
-export function setOpenAIMessageExamples() {}
-export function setupChatCompletionPromptManager() {}
+let _openAiMessagesState = [];
+let _openAiMessageExamplesState = [];
+let _chatCompletionPromptManager = null;
+
+export function parseExampleIntoIndividual(text) {
+    if (text == null) return [];
+    const raw = String(text);
+    if (!raw.trim()) return [];
+    return raw
+        .split(/<START>/i)
+        .map((block) => block.trim())
+        .filter((block) => block.length > 0);
+}
+
+export function setOpenAIMessages(messages) {
+    _openAiMessagesState = Array.isArray(messages) ? [...messages] : [];
+    return _openAiMessagesState;
+}
+
+export function setOpenAIMessageExamples(examples) {
+    _openAiMessageExamplesState = Array.isArray(examples) ? [...examples] : [];
+    return _openAiMessageExamplesState;
+}
+
+export function setupChatCompletionPromptManager(serviceSettings = oai_settings) {
+    const cfg = (serviceSettings && typeof serviceSettings === 'object') ? serviceSettings : oai_settings;
+    const pm = new PromptManager(
+        {
+            prefix: 'completion_',
+            containerIdentifier: 'completion_prompt_manager',
+            listIdentifier: 'completion_prompt_manager_list',
+            promptOrder: { strategy: 'global', dummyId: 100001 },
+        },
+        cfg,
+    );
+    pm.getMessages = () => _openAiMessagesState;
+    pm.getMessageExamples = () => _openAiMessageExamplesState;
+    _chatCompletionPromptManager = pm;
+    promptManager = pm;
+    return _chatCompletionPromptManager;
+}
 
 export class ChatCompletion {
     constructor(...rest) {
@@ -538,9 +605,60 @@ export class TokenHandler { constructor(countTokenAsyncFn) { this.countTokenAsyn
 export const ZAI_ENDPOINT = { COMMON: 'common', CODING: 'coding' };
 export const custom_prompt_post_processing_types = { NONE: '', CLAUDE: 'claude', MERGE: 'merge', MERGE_TOOLS: 'merge_tools', SEMI: 'semi', SEMI_TOOLS: 'semi_tools', STRICT: 'strict', STRICT_TOOLS: 'strict_tools', SINGLE: 'single' };
 export function formatWorldInfo(..._args) { return null; }
-export function getChatCompletionPreset(..._args) { return null; }
-export function getPromptPosition(..._args) { return null; }
-export function getPromptRole(..._args) { return null; }
+/**
+ * 对齐 ST `public/scripts/openai.js:4582-4588`：按 settingsToUpdate 构建深拷贝 preset 对象。
+ * 若当前 settings 缺少 prompts/prompt_order，则从 `RikkaBridge.getTavernPresetJson()` 兜底补齐。
+ */
+export function getChatCompletionPreset(settings = oai_settings) {
+    const source = (settings && typeof settings === 'object') ? settings : oai_settings;
+    const presetBody = {};
+    for (const [presetKey, [defaultVal, settingsKey]] of Object.entries(settingsToUpdate)) {
+        const val = source[settingsKey] !== undefined ? source[settingsKey] : source[presetKey];
+        presetBody[presetKey] = val !== undefined ? val : defaultVal;
+    }
+    try {
+        if ((!Array.isArray(presetBody.prompts) || presetBody.prompts.length === 0) &&
+            typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.getTavernPresetJson === 'function') {
+            const presetJsonText = window.RikkaBridge.getTavernPresetJson();
+            if (typeof presetJsonText === 'string' && presetJsonText && presetJsonText !== 'null') {
+                const full = JSON.parse(presetJsonText);
+                if (full && typeof full === 'object') {
+                    if (Array.isArray(full.prompts) && full.prompts.length > 0) presetBody.prompts = full.prompts;
+                    if ((!Array.isArray(presetBody.prompt_order) || presetBody.prompt_order.length === 0) && Array.isArray(full.prompt_order)) {
+                        presetBody.prompt_order = full.prompt_order;
+                    }
+                }
+            }
+        }
+    } catch (_e) { /* noop */ }
+    try {
+        return typeof structuredClone === 'function' ? structuredClone(presetBody) : JSON.parse(JSON.stringify(presetBody));
+    } catch (_e) {
+        return Object.assign({}, presetBody);
+    }
+}
+
+/**
+ * 对齐 ST `public/scripts/openai.js:1140-1150`：extension_prompt_types -> PromptCollection 位置。
+ * BEFORE_PROMPT (2) -> 'start', IN_PROMPT (0) -> 'end', 其余返回 false。
+ */
+export function getPromptPosition(position) {
+    if (position == 2) return 'start';
+    if (position == 0) return 'end';
+    return false;
+}
+
+/**
+ * 对齐 ST `public/scripts/openai.js:1157-1168`：extension_prompt_roles -> Chat Completion role 字符串。
+ */
+export function getPromptRole(role) {
+    switch (role) {
+        case 0: return 'system';
+        case 1: return 'user';
+        case 2: return 'assistant';
+        default: return 'system';
+    }
+}
 export function initOpenAI(..._args) { return null; }
 export function isAudioInliningSupported(..._args) { return null; }
 export function isReasoningSignatureSupported(..._args) { return null; }

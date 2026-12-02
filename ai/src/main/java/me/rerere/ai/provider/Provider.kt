@@ -96,7 +96,67 @@ data class TextGenerationParams(
      * 之前宿主请求从不带这个参数，JS 层永远拿不到数据（假完成）。
      */
     val logprobs: Int = 0,
+    /**
+     * SillyTavern 高级采样器参数（DRY / XTC / Mirostat / Dynatemp / Smoothing）。
+     * 默认 null = 不下发任何扩展字段，保证商用严格校验 API 零回归。
+     */
+    val advancedSamplers: AdvancedSamplers? = null,
 )
+
+@Serializable
+data class AdvancedSamplers(
+    val dryMultiplier: Float = 0f,
+    val dryBase: Float = 1.75f,
+    val dryAllowedLength: Int = 2,
+    val dryPenaltyLastN: Int = 0,
+    val drySequenceBreakers: List<String> = emptyList(),
+    val xtcThreshold: Float = 0.1f,
+    val xtcProbability: Float = 0f,
+    val mirostatMode: Int = 0,
+    val mirostatTau: Float = 5.0f,
+    val mirostatEta: Float = 0.1f,
+    val dynatemp: Boolean = false,
+    val minTemp: Float = 0f,
+    val maxTemp: Float = 2.0f,
+    val dynatempExponent: Float = 1.0f,
+    val smoothingFactor: Float = 0f,
+    val smoothingCurve: Float = 1.0f,
+) {
+    /**
+     * 纯函数：清洗非有限浮点（NaN/Infinity）、钳位越界采样器参数并归一倒挂的 minTemp/maxTemp 区间。
+     */
+    fun sanitized(): AdvancedSamplers {
+        fun cleanNonNeg(v: Float, fallback: Float): Float =
+            if (!v.isFinite()) fallback else v.coerceAtLeast(0f)
+        fun cleanPos(v: Float, fallback: Float): Float =
+            if (!v.isFinite() || v <= 0f) fallback else v
+        val rawMin = cleanNonNeg(minTemp, 0f)
+        val rawMax = cleanNonNeg(maxTemp, 2.0f)
+        return copy(
+            dryMultiplier = if (!dryMultiplier.isFinite() || dryMultiplier <= 0f) 0f else dryMultiplier,
+            dryBase = cleanPos(dryBase, 1.75f),
+            dryAllowedLength = dryAllowedLength.coerceAtLeast(0),
+            dryPenaltyLastN = if (dryPenaltyLastN < -1) -1 else dryPenaltyLastN,
+            xtcThreshold = if (!xtcThreshold.isFinite()) 0.1f else xtcThreshold.coerceIn(0f, 1f),
+            xtcProbability = if (!xtcProbability.isFinite() || xtcProbability <= 0f) 0f else xtcProbability.coerceIn(0f, 1f),
+            mirostatMode = if (mirostatMode in 1..2) mirostatMode else 0,
+            mirostatTau = cleanNonNeg(mirostatTau, 5.0f),
+            mirostatEta = cleanNonNeg(mirostatEta, 0.1f),
+            minTemp = minOf(rawMin, rawMax),
+            maxTemp = maxOf(rawMin, rawMax),
+            dynatempExponent = cleanPos(dynatempExponent, 1.0f),
+            smoothingFactor = if (!smoothingFactor.isFinite() || smoothingFactor <= 0f) 0f else smoothingFactor,
+            smoothingCurve = cleanPos(smoothingCurve, 1.0f),
+        )
+    }
+
+    fun hasAnyActive(): Boolean =
+        (dryMultiplier.isFinite() && dryMultiplier > 0f) ||
+            (xtcProbability.isFinite() && xtcProbability > 0f) ||
+            mirostatMode in 1..2 ||
+            dynatemp ||
+            (smoothingFactor.isFinite() && smoothingFactor > 0f)
+}
 
 @Serializable
 data class ImageGenerationParams(

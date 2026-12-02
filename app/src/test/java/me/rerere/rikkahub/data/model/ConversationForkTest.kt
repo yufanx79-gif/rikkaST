@@ -99,4 +99,46 @@ class ConversationForkTest {
 
         assertNull(source.fork(Uuid.random(), emptySet()) { error("Must not copy files") })
     }
+
+    @Test
+    fun `fork remaps group speakerMap to new node ids and drops truncated nodes`() {
+        val m1 = UIMessage.assistant("one")
+        val m2 = UIMessage.assistant("two")
+        val m3 = UIMessage.assistant("three")
+        val n1 = m1.toMessageNode()
+        val n2 = m2.toMessageNode()
+        val n3 = m3.toMessageNode()
+        val speakerA = Uuid.random()
+        val speakerB = Uuid.random()
+        val speakerC = Uuid.random()
+        val source = Conversation(
+            assistantId = Uuid.random(),
+            title = "Group",
+            messageNodes = listOf(n1, n2, n3),
+            speakerMap = mapOf(n1.id to speakerA, n2.id to speakerB, n3.id to speakerC),
+        )
+
+        val fork = source.fork(m2.id, emptySet()) { it }!!
+        assertEquals(2, fork.messageNodes.size)
+        assertEquals(2, fork.speakerMap.size)
+        assertEquals(speakerA, fork.speakerMap[fork.messageNodes[0].id])
+        assertEquals(speakerB, fork.speakerMap[fork.messageNodes[1].id])
+        assertNull(fork.speakerMap[n1.id])
+    }
+
+    @Test
+    fun `fork switches last copied node selectIndex when targetSwipeIndex is provided`() {
+        val question = UIMessage.user("q")
+        val sw0 = UIMessage.assistant("sw0")
+        val sw1 = UIMessage.assistant("sw1")
+        val sw2 = UIMessage.assistant("sw2")
+        val answerNode = MessageNode(messages = listOf(sw0, sw1, sw2), selectIndex = 0)
+        val source = Conversation.ofId(
+            Uuid.random(),
+            messages = listOf(question.toMessageNode(), answerNode),
+        )
+
+        val fork = source.fork(sw0.id, emptySet(), targetSwipeIndex = 2) { it }!!
+        assertEquals(2, fork.messageNodes[1].selectIndex)
+    }
 }

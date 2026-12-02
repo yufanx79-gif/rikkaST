@@ -82,7 +82,7 @@ function _eventNameOf(scriptId, entry, name) {
 }
 
 function _normalize(buttons) {
-    return (buttons || [])
+    return (Array.isArray(buttons) ? buttons : [])
         .filter(b => b && typeof b.name === 'string')
         .map(b => ({ name: b.name, visible: b.visible !== false }));
 }
@@ -106,8 +106,11 @@ function _mergedButtons(entry) {
     return out;
 }
 
-export function appendButtons(scriptId, scriptName, buttons) {
-    const entry = _ensure(scriptId, scriptName);
+export function appendButtons(scriptId, scriptName, param1, param2) {
+    const hasExplicitId = typeof param1 === 'string' && Array.isArray(param2);
+    const targetId = hasExplicitId ? (param1 || scriptId) : scriptId;
+    const buttons = hasExplicitId ? param2 : param1;
+    const entry = _ensure(targetId, hasExplicitId && targetId !== scriptId ? targetId : scriptName);
     for (const btn of _normalize(buttons)) {
         if (!entry.runtime.some(b => b.name === btn.name)) {
             entry.runtime.push(btn);
@@ -117,8 +120,11 @@ export function appendButtons(scriptId, scriptName, buttons) {
     return deepClone(_mergedButtons(entry));
 }
 
-export function replaceButtons(scriptId, scriptName, buttons) {
-    const entry = _ensure(scriptId, scriptName);
+export function replaceButtons(scriptId, scriptName, param1, param2) {
+    const hasExplicitId = typeof param1 === 'string' && Array.isArray(param2);
+    const targetId = hasExplicitId ? (param1 || scriptId) : scriptId;
+    const buttons = hasExplicitId ? param2 : param1;
+    const entry = _ensure(targetId, hasExplicitId && targetId !== scriptId ? targetId : scriptName);
     entry.runtime = _normalize(buttons);
     _notify();
     return deepClone(_mergedButtons(entry));
@@ -203,24 +209,42 @@ export function fireButton(scriptId, name) {
     }
 }
 
-/** 汇总全部脚本的可见按钮（供宿主渲染）：声明式在前、运行时在后，按脚本+名字去重。 */
+/** 汇总全部脚本的可见按钮（供宿主渲染）：真实脚本优先；__global__ 兜底桶里与真实脚本同名的按钮去重不重复展示。 */
 export function allEnabledButtons() {
     const out = [];
+    const realScriptButtonNames = new Set();
     _store.forEach((entry, scriptId) => {
+        const sid = String(scriptId);
+        if (sid === '__global__') return;
         for (const btn of _mergedButtons(entry)) {
             if (btn.visible === false) continue;
+            realScriptButtonNames.add(btn.name);
             out.push({
-                scriptId: String(scriptId),
+                scriptId: sid,
                 scriptName: entry.scriptName,
                 name: btn.name,
                 event: _eventNameOf(scriptId, entry, btn.name),
             });
         }
     });
+    const globalEntry = _store.get('__global__');
+    if (globalEntry) {
+        for (const btn of _mergedButtons(globalEntry)) {
+            if (btn.visible === false) continue;
+            if (realScriptButtonNames.has(btn.name)) continue;
+            out.push({
+                scriptId: '__global__',
+                scriptName: globalEntry.scriptName,
+                name: btn.name,
+                event: _eventNameOf('__global__', globalEntry, btn.name),
+            });
+        }
+    }
     return out;
 }
 
 function _notify() {
+    if (typeof window !== 'undefined' && window.__RIKKA_PANEL_MODE__) return;
     try {
         const payload = JSON.stringify(allEnabledButtons());
         if (window.RikkaBridge && typeof window.RikkaBridge.onScriptButtons === 'function') {

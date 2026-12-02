@@ -91,8 +91,8 @@ class WorldInfoOutletTest {
             outletSink = { publishes.add(it) },
         )
 
-        // outlet 汇聚：同名 "\n" 连接，priority 升序
-        assertEquals(mapOf("states" to "OUT-A\nOUT-B"), publishes.last())
+        // outlet 汇聚：对齐上游 world-info.js:88,5203,5254（order 降序遍历中 push，高 priority 在前），同名 "\n" 连接
+        assertEquals(mapOf("states" to "OUT-B\nOUT-A"), publishes.last())
 
         // outlet 内容不注入任何位置；普通条目照常注入
         val joined = textOf(result)

@@ -105,4 +105,31 @@ class ChatServiceTest {
 
         assertTrue(shouldUseExternalWebSearch(assistant, model))
     }
+
+    @Test
+    fun `createForkConversation inherits config and remapped speakerMap`() {
+        val modelId = Uuid.random()
+        val nodeId = Uuid.random()
+        val speakerId = Uuid.random()
+        val cfg = me.rerere.rikkahub.data.model.ConversationConfig(
+            chatModelId = modelId,
+            reasoningLevel = ReasoningLevel.HIGH,
+        )
+        val source = Conversation(
+            assistantId = Uuid.random(),
+            title = "ConfigChat",
+            messageNodes = emptyList(),
+            config = cfg,
+            workspaceCwd = "/tmp/ws",
+            folderId = Uuid.random(),
+        )
+
+        val fork = createForkConversation(
+            source = source,
+            messageNodes = emptyList(),
+            speakerMap = mapOf(nodeId to speakerId),
+        )
+        assertEquals(cfg, fork.config)
+        assertEquals(mapOf(nodeId to speakerId), fork.speakerMap)
+    }
 }

@@ -61,6 +61,11 @@ export class AccountStorage {
 
     clear() {
         memoryStore.clear();
+        try {
+            if (typeof window !== 'undefined' && window.localStorage) {
+                window.localStorage.clear();
+            }
+        } catch (_e) { /* noop */ }
     }
 }
 

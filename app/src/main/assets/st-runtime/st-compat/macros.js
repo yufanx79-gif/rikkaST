@@ -14,7 +14,53 @@
  *   #registerMacroInNewEngine 的 handler 包装修改：nonce = 宿主生成的 uuid）。
  */
 
-const st = () => (window.SillyTavern && window.SillyTavern.getContext ? window.SillyTavern.getContext() : {});
+const st = () => (typeof window !== 'undefined' && window.SillyTavern && window.SillyTavern.getContext ? window.SillyTavern.getContext() : {});
+
+function pickNonEmptyString(...candidates) {
+    for (const c of candidates) {
+        if (typeof c === 'string' && c.length > 0) return c;
+    }
+    return undefined;
+}
+
+/**
+ * 安全序列化传给 `RikkaBridge.substituteParams` 的扁平上下文 JSON。
+ * - 显式传入的 `env.name1`/`env.user`/`env.names.user` 等优先于 `SillyTavern.getContext()`；
+ * - 只提取标量字符串字段，彻底避免循环引用对象导致 `JSON.stringify` 抛错静默跳过宏替换。
+ */
+export function serializeBridgeEnv(env = {}) {
+    const e = env && typeof env === 'object' ? env : {};
+    const names = e.names && typeof e.names === 'object' ? e.names : {};
+    const ctx = st() || {};
+    const out = {};
+    const name1 = pickNonEmptyString(e.name1, e.user, names.user, ctx.name1);
+    const name2 = pickNonEmptyString(e.name2, e.char, names.char, ctx.name2);
+    const group = pickNonEmptyString(e.group, names.group, typeof ctx.group === 'string' ? ctx.group : undefined);
+    const original = pickNonEmptyString(e.original);
+    if (name1 !== undefined) out.name1 = name1;
+    if (name2 !== undefined) out.name2 = name2;
+    if (group !== undefined) out.group = group;
+    if (original !== undefined) out.original = original;
+    return JSON.stringify(out);
+}
+
+/**
+ * 预处理 SillyTavern legacy 宏语法（对齐 MacroEngine.js #registerCorePreProcessors）。
+ */
+export function normalizeLegacyMacros(text) {
+    let out = String(text ?? '');
+    if (!out) return '';
+    if (out.includes('{{') || out.includes('<')) {
+        out = out
+            .replace(/\{\{time_(UTC[+-]\d+)\}\}/gi, (_m, offset) => `{{time::${offset}}}`)
+            .replace(/<USER>/gi, '{{user}}')
+            .replace(/<BOT>/gi, '{{char}}')
+            .replace(/<CHAR>/gi, '{{char}}')
+            .replace(/<GROUP>/gi, '{{group}}')
+            .replace(/<CHARIFNOTGROUP>/gi, '{{charIfNotGroup}}');
+    }
+    return out;
+}
 
 /** 快照推送去抖（多宏连续注册时合并为一次推送） */
 let pushTimer = null;
@@ -40,7 +86,7 @@ function emitToHostSafely(snapshot) {
 function callHostBridge(name) {
     const args = Array.prototype.slice.call(arguments, 1);
     try {
-        const bridge = window.RikkaBridge;
+        const bridge = typeof window !== 'undefined' ? window.RikkaBridge : null;
         if (bridge && typeof bridge[name] === 'function') {
             return bridge[name].apply(bridge, args);
         }
@@ -61,7 +107,14 @@ export class MacrosParser {
 
     static unregisterMacro(name) {
         try {
-            MacrosParser.macros.delete(String(name));
+            const raw = String(name);
+            const lower = raw.toLowerCase();
+            MacrosParser.macros.delete(raw);
+            for (const k of Array.from(MacrosParser.macros.keys())) {
+                if (k.toLowerCase() === lower) {
+                    MacrosParser.macros.delete(k);
+                }
+            }
             if (typeof window !== 'undefined' && window.RikkaBridge) pushMacrosSnapshot();
         } catch (_e) { /* noop */ }
     }
@@ -93,8 +146,7 @@ export class MacrosParser {
  *
  * [v246] 补齐 `filter` 参数：ST 1.19 的 `getLastMessageId({filter})` 会从末尾往前找
  * 第一个满足 filter 的消息（Tavern Helper 的 `formatAsDisplayedMessage` 用它定位
- * `last_user` / `last_char` 楼层）。旧实现忽略参数直接返回末位索引，
- * 导致「按角色/按用户定位楼层」永远命中同一条 —— 显示格式化结果错位。
+ * `last_user` / `last_char` 楼层）。
  *
  * 同时补齐 `exclude_swipe_in_propress`（ST 原拼写，保留以对齐）：
  * swipe 进行中的消息不算「最后一条」，否则格式化会读到半成品 swipe。
@@ -122,16 +174,272 @@ export function initMacros() {}
 /**
  * 宏替换（ST macros.js:610 `evaluateMacros(content, env, postProcessFn)`）。
  *
- * ⚠️ [v247] 补上第三个参数 `postProcessFn`：
- * ST 在替换完所有宏后会把它当后处理钩子跑一遍（`:615` `postProcessFn = typeof ... : (x => x)`）。
- * 少了它，调用方传进来的「替换后清洗」（如 ST-PT 的 HTML 修复）会被静默丢弃，
- * 表现是「宏替换对了，但输出格式不对」。
- *
  * @param {string} text
  * @param {object} [env]
  * @param {(s: string) => string} [postProcessFn]
  * @returns {string}
  */
+const RESERVED_EVAL_ENV_KEYS = new Set([
+    'name1', 'name2', 'user', 'char', 'group', 'original',
+    'names', 'variables', 'globalVariables', 'dynamicMacros',
+    'character', 'system', 'state', 'chat', 'functions', 'extra',
+    'content', 'contentHash',
+]);
+
+function generateMacroNonce() {
+    try {
+        if (typeof globalThis !== 'undefined' && globalThis.crypto && typeof globalThis.crypto.randomUUID === 'function') {
+            return globalThis.crypto.randomUUID();
+        }
+    } catch (_e) { /* fallback */ }
+    return `nonce-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function isCommentOpenInner(rawInner) {
+    const t = rawInner.trim();
+    return t === '//' || /^comment$/i.test(t);
+}
+
+function isCommentCloseInner(rawInner) {
+    const t = rawInner.trim();
+    return /^\/{3,}$/.test(t) || /^\/\s*comment$/i.test(t);
+}
+
+function isAnyCommentInner(rawInner) {
+    const t = rawInner.trim();
+    return t.startsWith('//') || /^comment(?:\s|:|$)/i.test(t);
+}
+
+function findMatchingCloseBrace(text, openIdx) {
+    let depth = 1;
+    let j = openIdx + 2;
+    const n = text.length;
+    while (j < n - 1) {
+        if (text[j] === '\\' && (text[j + 1] === '\\' || text[j + 1] === '{' || text[j + 1] === '}')) {
+            j += 2;
+            continue;
+        }
+        if (text[j] === '{' && text[j + 1] === '{') {
+            depth++;
+            j += 2;
+            continue;
+        }
+        if (text[j] === '}' && text[j + 1] === '}') {
+            depth--;
+            if (depth === 0) return j;
+            j += 2;
+            continue;
+        }
+        j++;
+    }
+    return -1;
+}
+
+function findMatchingScopedCommentEnd(text, afterOpenIdx) {
+    let depth = 1;
+    let i = afterOpenIdx;
+    const n = text.length;
+    while (i < n - 1) {
+        if (text[i] === '\\' && (text[i + 1] === '\\' || text[i + 1] === '{' || text[i + 1] === '}')) {
+            i += 2;
+            continue;
+        }
+        if (text[i] === '{' && text[i + 1] === '{') {
+            if (text[i + 2] === '{') {
+                i++;
+                continue;
+            }
+            const closeIdx = findMatchingCloseBrace(text, i);
+            if (closeIdx === -1) {
+                i += 2;
+                continue;
+            }
+            const inner = text.slice(i + 2, closeIdx);
+            if (isCommentCloseInner(inner)) {
+                depth--;
+                if (depth === 0) return closeIdx + 2;
+            } else if (isCommentOpenInner(inner)) {
+                depth++;
+            }
+            i = closeIdx + 2;
+            continue;
+        }
+        i++;
+    }
+    return -1;
+}
+
+/**
+ * 收集本次求值可见的全部 JS 自定义宏（含 MacrosParser.macros、MacroRegistry 自定义宏与运行期别名、env.dynamicMacros 与非保留 env 键）。
+ * 每项规范化为 `{ kind: 'ctx' | 'legacy' | 'value', fn?, value? }`，明确区分新引擎上下文 handler 与旧式 `(nonce: string) => string`。
+ */
+if (typeof globalThis !== 'undefined') {
+    globalThis.__rikkaLegacyMacrosMap = MacrosParser.macros;
+}
+
+function collectCustomMacros(env) {
+    const map = new Map();
+
+    // 1. MacroRegistry 维护的自定义宏及其全部别名 + 运行期动态注册的内置宏别名
+    const customSet = (typeof globalThis !== 'undefined' && globalThis.__rikkaCustomRegisteredMacros) || null;
+    const resolver = (typeof globalThis !== 'undefined' && typeof globalThis.__rikkaResolveRegisteredMacro === 'function')
+        ? globalThis.__rikkaResolveRegisteredMacro
+        : null;
+    if (customSet && resolver) {
+        for (const name of customSet) {
+            const lower = String(name).toLowerCase();
+            const entry = resolver(name);
+            if (!entry) continue;
+            if (!entry.__isCustom && entry.name) {
+                // 运行期注册的内置宏别名：规范化重写为目标内置宏，由下游单次 RikkaBridge 或纯 JS 兜底统一求值
+                map.set(lower, { kind: 'builtinAlias', targetName: entry.name });
+            } else if (typeof entry.handler === 'function') {
+                map.set(lower, { kind: 'ctx', fn: entry.handler });
+            }
+        }
+    }
+
+    // 2. MacrosParser.macros（含通过 MacroRegistry 同步写入的 __rikkaMacroCtxHandler，以及插件直接覆盖注册的旧式 (nonce)=>string）
+    for (const [k, v] of MacrosParser.macros.entries()) {
+        if (v === undefined || v === null) continue;
+        const lower = String(k).toLowerCase();
+        if (typeof v === 'function') {
+            map.set(lower, v.__rikkaMacroCtxHandler ? { kind: 'ctx', fn: v } : { kind: 'legacy', fn: v });
+        } else {
+            map.set(lower, { kind: 'value', value: String(v) });
+        }
+    }
+
+    // 3. env.dynamicMacros 与非保留自定义 env 键（显式 env 优先于全局注册表）
+    if (env && typeof env === 'object') {
+        const dyn = env.dynamicMacros;
+        if (dyn && typeof dyn === 'object') {
+            for (const key of Object.keys(dyn)) {
+                const v = dyn[key];
+                const lower = key.toLowerCase();
+                if (typeof v === 'function') {
+                    map.set(lower, v.__rikkaMacroCtxHandler ? { kind: 'ctx', fn: v } : { kind: 'legacy', fn: v });
+                } else if (v && typeof v === 'object' && typeof v.handler === 'function') {
+                    map.set(lower, { kind: 'ctx', fn: v.handler });
+                } else if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+                    map.set(lower, { kind: 'value', value: String(v) });
+                }
+            }
+        }
+        for (const key of Object.keys(env)) {
+            if (RESERVED_EVAL_ENV_KEYS.has(key)) continue;
+            const v = env[key];
+            const lower = key.toLowerCase();
+            if (typeof v === 'function') {
+                map.set(lower, v.__rikkaMacroCtxHandler ? { kind: 'ctx', fn: v } : { kind: 'legacy', fn: v });
+            } else if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+                map.set(lower, { kind: 'value', value: String(v) });
+            }
+        }
+    }
+    return map;
+}
+
+function expandCustomPass(text, customMap, env, nonce) {
+    if (customMap.size === 0 || !text.includes('{{')) return text;
+    let out = '';
+    let i = 0;
+    const n = text.length;
+    while (i < n) {
+        if (text[i] === '\\' && i + 1 < n && (text[i + 1] === '\\' || text[i + 1] === '{' || text[i + 1] === '}')) {
+            out += text.slice(i, i + 2);
+            i += 2;
+            continue;
+        }
+        if (text[i] === '{' && text[i + 1] === '{') {
+            if (text[i + 2] === '{') {
+                out += '{';
+                i++;
+                continue;
+            }
+            const closeIdx = findMatchingCloseBrace(text, i);
+            if (closeIdx === -1) {
+                out += '{{';
+                i += 2;
+                continue;
+            }
+            const rawInner = text.slice(i + 2, closeIdx);
+            // 1. 作用域注释块 {{//}}...{{///}} 或 {{comment}}...{{/comment}}：整段原样保留，绝不触发内部自定义宏副作用
+            if (isCommentOpenInner(rawInner)) {
+                const scopedEnd = findMatchingScopedCommentEnd(text, closeIdx + 2);
+                if (scopedEnd !== -1) {
+                    out += text.slice(i, scopedEnd);
+                    i = scopedEnd;
+                    continue;
+                }
+            }
+            // 2. 行内注释宏 {{// ...}} 或 {{comment::...}}：原样保留
+            if (isAnyCommentInner(rawInner)) {
+                out += `{{${rawInner}}}`;
+                i = closeIdx + 2;
+                continue;
+            }
+            const inner = expandCustomPass(rawInner, customMap, env, nonce);
+            const trimmed = inner.trim();
+            let name = trimmed;
+            let args = [];
+            if (trimmed.includes('::')) {
+                const parts = trimmed.split('::');
+                name = parts[0].trim();
+                args = parts.slice(1);
+            } else if (/^[a-zA-Z][\w-]*\s*:/.test(trimmed)) {
+                const colonIdx = trimmed.indexOf(':');
+                name = trimmed.slice(0, colonIdx).trim();
+                args = [trimmed.slice(colonIdx + 1)];
+            }
+            const lower = name.toLowerCase();
+            if (name && customMap.has(lower)) {
+                const entry = customMap.get(lower);
+                if (entry.kind === 'builtinAlias') {
+                    out += `{{${entry.targetName}${args.length ? '::' + args.join('::') : ''}}}`;
+                    i = closeIdx + 2;
+                    continue;
+                }
+                if (entry.kind === 'ctx') {
+                    try {
+                        const res = entry.fn({ name, unnamedArgs: args, list: args, env, raw: inner });
+                        out += res == null ? '' : String(res);
+                        i = closeIdx + 2;
+                        continue;
+                    } catch (_e) { /* keep raw on handler error */ }
+                } else if (entry.kind === 'legacy') {
+                    try {
+                        const res = entry.fn(nonce);
+                        out += res == null ? '' : String(res);
+                        i = closeIdx + 2;
+                        continue;
+                    } catch (_e) { /* keep raw on handler error */ }
+                } else if (entry.kind === 'value' && args.length === 0) {
+                    out += entry.value;
+                    i = closeIdx + 2;
+                    continue;
+                }
+            }
+            out += `{{${inner}}}`;
+            i = closeIdx + 2;
+            continue;
+        }
+        out += text[i];
+        i++;
+    }
+    return out;
+}
+
+/**
+ * 统一自定义宏展开入口（供 `evaluateMacros` 与 `MacroEngine.evaluate` 共同复用，消除双份扫描器漂移）。
+ */
+export function expandRegisteredCustomMacros(text, env = {}) {
+    const customMap = collectCustomMacros(env);
+    if (customMap.size === 0 || !text.includes('{{')) return text;
+    const nonce = generateMacroNonce();
+    return expandCustomPass(text, customMap, env, nonce);
+}
+
 export function evaluateMacros(text, env = {}, postProcessFn) {
     const s = String(text ?? '');
     // ST :611-613 —— 空内容直接返回空串（不跑后处理）
@@ -139,14 +447,32 @@ export function evaluateMacros(text, env = {}, postProcessFn) {
     // ST :615 —— 后处理钩子，非法值退化为恒等
     const post = typeof postProcessFn === 'function' ? postProcessFn : ((x) => x);
 
-    let out = s;
+    let out = normalizeLegacyMacros(s);
+    try {
+        out = expandRegisteredCustomMacros(out, env);
+    } catch (_e) { /* out 保持原值 */ }
+
     try {
         if (typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.substituteParams === 'function') {
-            out = String(window.RikkaBridge.substituteParams(s, JSON.stringify(env || {})) ?? s);
+            if (out.includes('{{') || out.includes('\\{') || out.includes('\\}')) {
+                out = String(window.RikkaBridge.substituteParams(out, serializeBridgeEnv(env)) ?? out);
+            }
         } else {
             const c = st();
             if (c && typeof c.substituteParams === 'function') {
-                out = String(c.substituteParams(s) ?? s);
+                out = String(c.substituteParams(out) ?? out);
+            } else if (typeof globalThis !== 'undefined' && typeof globalThis.__rikkaPureJsMacroEval === 'function') {
+                if (out.includes('{{') || out.includes('\\{') || out.includes('\\}')) {
+                    out = String(globalThis.__rikkaPureJsMacroEval(out, env) ?? out);
+                }
+            } else if (out.includes('{{')) {
+                const userVal = env?.user ?? env?.name1 ?? env?.names?.user ?? c?.name1;
+                const charVal = env?.char ?? env?.name2 ?? env?.names?.char ?? c?.name2;
+                const groupVal = env?.group ?? env?.names?.group;
+                if (userVal !== undefined) out = out.replace(/\{\{user\}\}/gi, String(userVal));
+                if (charVal !== undefined) out = out.replace(/\{\{char\}\}/gi, String(charVal));
+                if (groupVal !== undefined) out = out.replace(/\{\{group\}\}/gi, String(groupVal));
+                out = out.replace(/\\([{}])/g, '$1');
             }
         }
     } catch (_e) { /* out 保持原值 */ }

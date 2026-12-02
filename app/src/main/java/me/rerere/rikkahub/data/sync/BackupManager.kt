@@ -18,15 +18,16 @@ import kotlinx.serialization.json.jsonPrimitive
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.migration.SettingsJsonMigrator
+import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.AppDatabaseFactory
 import me.rerere.rikkahub.data.db.BackupSchemaGuard
-import me.rerere.rikkahub.data.db.AppDatabase
 import me.rerere.rikkahub.data.db.SQLiteConfiguration
 import me.rerere.rikkahub.data.files.FileFolders
 import me.rerere.rikkahub.data.files.MediaCreationFiles
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.file.Files
+import java.time.Instant
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.zip.ZipEntry
@@ -42,22 +43,43 @@ class BackupManager(
 ) {
     private val restoreMutex = Mutex()
 
-    suspend fun createBackup(includeDatabase: Boolean, includeFiles: Boolean): File = withContext(Dispatchers.IO) {
+    /**
+     * rikkaST 原生全量备份（方案 C3）：
+     * 支持聊天记录/数据库、附件文件、酒馆扩展数据（变量/素材/WebView逻辑快照）、第三方插件与用户脚本（含外部 skills 归并）。
+     */
+    suspend fun createBackup(
+        includeDatabase: Boolean,
+        includeFiles: Boolean,
+        includeTavernData: Boolean = true,
+        includeTavernExtensions: Boolean = true,
+    ): File = withContext(Dispatchers.IO) {
         val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
         val archive = File.createTempFile("backup_${timestamp}_", ".zip", context.cacheDir)
         val staging = Files.createTempDirectory(context.cacheDir.toPath(), "backup-").toFile()
         try {
             val settings = settingsStore.awaitLoaded()
+            val seenEntries = mutableSetOf<String>()
+            var totalFiles = 0
+            var storedFiles = 0
+            var excludedFiles = 0
+            val pluginDirs = linkedSetOf<String>()
+            var hasWebViewSnapshot = false
+
             ZipOutputStream(FileOutputStream(archive)).use { zip ->
                 zip.putNextEntry(ZipEntry("settings.json"))
                 val settingsJson = json.encodeSettings(settings, settingsStore.launchCountFlow.first())
                 zip.write(settingsJson.toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
+                seenEntries += "settings.json"
+
                 if (includeDatabase) {
                     val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
                     DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
                     addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE)
+                    seenEntries += DatabaseBackup.ARCHIVE_DATABASE
+                    totalFiles++
                 }
+
                 if (includeFiles) {
                     for (folder in ATTACHMENT_FOLDERS) {
                         val directory = File(context.filesDir, folder)
@@ -65,13 +87,206 @@ class BackupManager(
                         else directory.listFiles().orEmpty().asSequence()
                         for (file in files.filter { it.isFile }) {
                             currentCoroutineContext().ensureActive()
-                            // A media result still being downloaded is incomplete and gets renamed when it finishes.
                             if (folder == FileFolders.MEDIA_CREATION &&
                                 file.name.endsWith(MediaCreationFiles.PARTIAL_SUFFIX)
                             ) continue
                             val relative = file.relativeTo(directory).invariantSeparatorsPath
+                            val entryName = "$folder/$relative"
+                            if (TavernBackupSupport.shouldExcludeFromBackup(entryName)) {
+                                excludedFiles++
+                                continue
+                            }
+                            if (!seenEntries.add(entryName)) continue
                             PendingRestore.resolveInside(directory, relative)
-                            addFile(zip, file, "$folder/$relative")
+                            if (TavernBackupSupport.addFileSmart(zip, file, entryName)) storedFiles++
+                            totalFiles++
+                        }
+                    }
+                    // 修复 SkillManager 外部 skills 漏备份：同步合并 getExternalFilesDir(null)/skills
+                    context.getExternalFilesDir(null)?.let { extRoot ->
+                        val extSkills = File(extRoot, FileFolders.SKILLS)
+                        if (extSkills.isDirectory) {
+                            val stats = TavernBackupSupport.packDirectory(zip, extSkills, FileFolders.SKILLS, seenEntries)
+                            totalFiles += stats.addedFiles
+                            storedFiles += stats.storedFiles
+                            excludedFiles += stats.excludedFiles
+                        }
+                    }
+                }
+
+                if (includeTavernData) {
+                    for (folder in TavernBackupSupport.TAVERN_DATA_FOLDERS) {
+                        currentCoroutineContext().ensureActive()
+                        val dir = File(context.filesDir, folder)
+                        val stats = TavernBackupSupport.packDirectory(zip, dir, folder, seenEntries)
+                        totalFiles += stats.addedFiles
+                        storedFiles += stats.storedFiles
+                        excludedFiles += stats.excludedFiles
+                    }
+                    val snapshotPayload = runCatching {
+                        me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager.captureWebViewStorageSnapshotPayload()
+                    }.getOrDefault("")
+                    if (snapshotPayload.length > 2 && seenEntries.add(TavernBackupSupport.WEBVIEW_STORAGE_SNAPSHOT_ENTRY)) {
+                        zip.putNextEntry(ZipEntry(TavernBackupSupport.WEBVIEW_STORAGE_SNAPSHOT_ENTRY))
+                        zip.write(snapshotPayload.toByteArray(Charsets.UTF_8))
+                        zip.closeEntry()
+                        hasWebViewSnapshot = true
+                        totalFiles++
+                    }
+                }
+
+                if (includeTavernExtensions) {
+                    for (folder in TavernBackupSupport.TAVERN_EXTENSION_FOLDERS) {
+                        currentCoroutineContext().ensureActive()
+                        val dir = File(context.filesDir, folder)
+                        val stats = TavernBackupSupport.packDirectory(zip, dir, folder, seenEntries)
+                        totalFiles += stats.addedFiles
+                        storedFiles += stats.storedFiles
+                        excludedFiles += stats.excludedFiles
+                        pluginDirs.addAll(stats.pluginDirectories)
+                    }
+                }
+
+                val includedItems = buildList {
+                    if (includeDatabase) add("DATABASE")
+                    if (includeFiles) add("FILES")
+                    if (includeTavernData) add("TAVERN_DATA")
+                    if (includeTavernExtensions) add("TAVERN_EXTENSIONS")
+                }
+                val manifest = TavernBackupSupport.RikkaBackupManifest(
+                    formatVersion = 2,
+                    appVariant = "rikkaST",
+                    exportedAtIso = Instant.now().toString(),
+                    includedItems = includedItems,
+                    pluginDirectories = pluginDirs.toList().sorted(),
+                    totalFiles = totalFiles,
+                    storedFiles = storedFiles,
+                    excludedFiles = excludedFiles,
+                    hasWebViewStorageSnapshot = hasWebViewSnapshot,
+                )
+                zip.putNextEntry(ZipEntry(TavernBackupSupport.MANIFEST_ENTRY))
+                zip.write(
+                    TavernBackupSupport.manifestJson
+                        .encodeToString(TavernBackupSupport.RikkaBackupManifest.serializer(), manifest)
+                        .toByteArray(Charsets.UTF_8)
+                )
+                zip.closeEntry()
+            }
+            archive
+        } catch (e: Throwable) {
+            archive.delete()
+            throw e
+        } finally {
+            staging.deleteRecursively()
+        }
+    }
+
+    /**
+     * 方案 B3：构建导出「可直接导入上游 RikkaHub v3.3.1」备份包前的详细预览快照。
+     */
+    suspend fun buildUpstreamExportPreview(): UpstreamBackupCompat.UpstreamExportPreview =
+        withContext(Dispatchers.IO) {
+            val settings = settingsStore.awaitLoaded()
+            val rawSettings = json.encodeSettings(settings, settingsStore.launchCountFlow.first())
+            val settingsProj = UpstreamBackupCompat.projectSettingsForUpstream(rawSettings, context.packageName)
+
+            val db = database.openHelper.readableDatabase
+            val convCount = db.query("SELECT COUNT(*) FROM conversationentity").use {
+                if (it.moveToFirst()) it.getInt(0) else 0
+            }
+            val nodeCount = db.query("SELECT COUNT(*) FROM message_node").use {
+                if (it.moveToFirst()) it.getInt(0) else 0
+            }
+            var strippedAnnotations = 0
+            db.query("SELECT messages FROM message_node").use { cursor ->
+                while (cursor.moveToNext()) {
+                    val raw = cursor.getString(0) ?: continue
+                    if (raw.contains("Hidden") || raw.contains("CharacterCardData") ||
+                        raw.contains("ExampleMessage") || raw.contains("StCheckpointLink") ||
+                        raw.contains("PresetSlot")
+                    ) {
+                        strippedAnnotations += UpstreamBackupCompat.projectMessagesJsonForUpstream(raw).strippedAnnotationsCount
+                    }
+                }
+            }
+            var attachmentCount = 0
+            for (folder in ATTACHMENT_FOLDERS) {
+                val dir = File(context.filesDir, folder)
+                if (!dir.isDirectory) continue
+                attachmentCount += dir.walkTopDown().count { it.isFile }
+            }
+
+            UpstreamBackupCompat.UpstreamExportPreview(
+                conversationCount = convCount,
+                messageNodeCount = nodeCount,
+                assistantCount = settings.assistants.size,
+                attachmentCount = attachmentCount,
+                strippedStTables = listOf(
+                    "MemoryEntity",
+                    "knowledge_sources",
+                    "knowledge_chunks",
+                    "knowledge_source_assistants",
+                ),
+                strippedStColumns = listOf("conversationentity.st_parent_conversation_id"),
+                strippedStToolsCount = settingsProj.strippedStToolsCount,
+                strippedStAnnotationsCount = strippedAnnotations,
+                downgradedInjectionsCount = settingsProj.downgradedInjectionsCount,
+                fixedScanDepthCount = settingsProj.fixedScanDepthCount,
+            )
+        }
+
+    /**
+     * 方案 B3：生成可直接导入上游 RikkaHub v3.3.1 的干净备份 ZIP（v34 DB 投影 + 清洗后的 settings.json + 标准附件）。
+     */
+    suspend fun createUpstreamCompatibleBackup(
+        includeDatabase: Boolean = true,
+        includeFiles: Boolean = true,
+    ): File = withContext(Dispatchers.IO) {
+        val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+        val archive = File.createTempFile("rikkahub_upstream_${timestamp}_", ".zip", context.cacheDir)
+        val staging = Files.createTempDirectory(context.cacheDir.toPath(), "upstream-export-").toFile()
+        try {
+            val settings = settingsStore.awaitLoaded()
+            val rawSettings = json.encodeSettings(settings, settingsStore.launchCountFlow.first())
+            val projectedSettings = UpstreamBackupCompat.projectSettingsForUpstream(
+                settingsJson = rawSettings,
+                currentPackage = context.packageName,
+            )
+
+            ZipOutputStream(FileOutputStream(archive)).use { zip ->
+                zip.putNextEntry(ZipEntry("settings.json"))
+                zip.write(projectedSettings.projectedJson.toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+
+                if (includeDatabase) {
+                    val snapshot = File(staging, SQLiteConfiguration.DATABASE_NAME)
+                    DatabaseBackup.createSnapshot(database.openHelper.writableDatabase, snapshot)
+                    UpstreamBackupCompat.projectDatabaseForUpstream(
+                        context = context,
+                        stagedCopy = snapshot,
+                        currentPackage = context.packageName,
+                    )
+                    DatabaseBackup.removeSidecars(snapshot)
+                    addFile(zip, snapshot, DatabaseBackup.ARCHIVE_DATABASE)
+                }
+
+                if (includeFiles) {
+                    val seen = mutableSetOf<String>()
+                    for (folder in ATTACHMENT_FOLDERS) {
+                        val directory = File(context.filesDir, folder)
+                        val files = if (folder in NESTED_ATTACHMENT_FOLDERS) directory.walkTopDown().asSequence()
+                        else directory.listFiles().orEmpty().asSequence()
+                        for (file in files.filter { it.isFile }) {
+                            currentCoroutineContext().ensureActive()
+                            if (folder == FileFolders.MEDIA_CREATION &&
+                                file.name.endsWith(MediaCreationFiles.PARTIAL_SUFFIX)
+                            ) continue
+                            val relative = file.relativeTo(directory).invariantSeparatorsPath
+                            val entryName = "$folder/$relative"
+                            if (TavernBackupSupport.shouldExcludeFromBackup(entryName)) continue
+                            if (!seen.add(entryName)) continue
+                            PendingRestore.resolveInside(directory, relative)
+                            TavernBackupSupport.addFileSmart(zip, file, entryName)
                         }
                     }
                 }
@@ -85,7 +300,13 @@ class BackupManager(
         }
     }
 
-    suspend fun stageRestore(archive: File, includeDatabase: Boolean, includeFiles: Boolean) =
+    suspend fun stageRestore(
+        archive: File,
+        includeDatabase: Boolean,
+        includeFiles: Boolean,
+        includeTavernData: Boolean = true,
+        includeTavernExtensions: Boolean = true,
+    ) =
         withContext(Dispatchers.IO) {
             restoreMutex.withLock {
                 val restore = pendingRestore(context)
@@ -102,20 +323,42 @@ class BackupManager(
                             if (entry.isDirectory) continue
                             val target = when (entry.name) {
                                 "settings.json" -> File(staging, "settings.json")
+                                TavernBackupSupport.MANIFEST_ENTRY -> null
+                                TavernBackupSupport.WEBVIEW_STORAGE_SNAPSHOT_ENTRY -> if (includeTavernData) {
+                                    PendingRestore.resolveInside(
+                                        File(payload, "files"),
+                                        "st_runtime/webview_storage_snapshot.json",
+                                    )
+                                } else null
                                 DatabaseBackup.ARCHIVE_DATABASE -> if (includeDatabase) stagedDatabase else null
                                 DatabaseBackup.WAL -> if (includeDatabase) stagedWal else null
                                 DatabaseBackup.SHM -> null // Rebuilt by SQLite; never restore shared-memory state.
-                                else -> if (includeFiles && isAttachment(entry.name)) {
-                                    PendingRestore.resolveInside(File(payload, "files"), entry.name)
-                                } else null
+                                else -> when {
+                                    includeFiles && isAttachment(entry.name) ->
+                                        PendingRestore.resolveInside(File(payload, "files"), entry.name)
+                                    includeTavernData && isTavernDataEntry(entry.name) ->
+                                        PendingRestore.resolveInside(File(payload, "files"), entry.name)
+                                    includeTavernExtensions && isTavernExtensionEntry(entry.name) ->
+                                        PendingRestore.resolveInside(File(payload, "files"), entry.name)
+                                    else -> null
+                                }
                             } ?: continue
                             require(seen.add(entry.name)) { "Duplicate backup entry: ${entry.name}" }
+                            require(seen.add("target::" + target.canonicalPath)) { "Duplicate backup target: ${entry.name}" }
                             check(target.parentFile!!.isDirectory || target.parentFile!!.mkdirs()) {
                                 "Cannot create backup staging directory"
                             }
                             zip.getInputStream(entry).use { input ->
                                 FileOutputStream(target).use { output ->
-                                    input.copyTo(output)
+                                    val buf = ByteArray(64 * 1024)
+                                    var entryBytes = 0L
+                                    while (true) {
+                                        val read = input.read(buf)
+                                        if (read <= 0) break
+                                        entryBytes += read
+                                        require(entryBytes <= 256L * 1024L * 1024L) { "Backup entry too large: ${entry.name}" }
+                                        output.write(buf, 0, read)
+                                    }
                                     output.fd.sync()
                                 }
                             }
@@ -126,8 +369,8 @@ class BackupManager(
                     require(!stagedWal.exists() || stagedDatabase.exists()) { "Backup WAL has no matching database" }
                     if (stagedDatabase.exists()) {
                         DatabaseBackup.normalize(context, stagedDatabase)
-                        // 结构预检：备份里若出现当前版本不认识的列，说明它来自更新的应用，
-                        // 直接给出一句人话并中止（原库不动），不要等 Room 抛栈。
+                        // 方案 A2：在交给 Room 校验前，自动对上游 RikkaHub v3.3.1 及未来版本的额外列与缺失索引做动态安全投影适配
+                        UpstreamBackupCompat.adaptStagedUpstreamDatabase(context, stagedDatabase)
                         BackupSchemaGuard.findUnknownColumns(context, stagedDatabase)?.let { problem ->
                             throw IllegalStateException(problem)
                         }
@@ -138,13 +381,6 @@ class BackupManager(
                         } finally {
                             room.close()
                         }
-                        // 备份里的文件引用是绝对路径，指向**导出时那个安装的包名**。
-                        // 本应用是独立包名（me.rerere.rikkahub.st），目录不同，
-                        // 不改写的话头像/聊天背景/消息附件全部加载失败。
-                        // 文件本身在备份里是齐的，只是路径写错。
-                        //
-                        // 注意：此刻附件还在暂存区 payload/files，尚未落到 filesDir，
-                        // 所以存在性检查必须指向暂存区，否则会被「文件不存在」全部跳过。
                         BackupPathHealer.healDatabase(
                             context = context,
                             databaseFile = stagedDatabase,
@@ -156,17 +392,16 @@ class BackupManager(
                     val settingsFile = File(staging, "settings.json")
                     if (settingsFile.exists()) {
                         val migrated = SettingsJsonMigrator.migrate(settingsFile.readText())
-                        val settings = json.decodeFromString<Settings>(migrated)
+                        // 方案 A2：清洗上游 v3.3.1 / 未来版本新增的未知多态子类，避免 SerializationException
+                        val sanitized = UpstreamBackupCompat.sanitizeUpstreamSettingsJson(migrated).sanitizedJson
+                        val settings = json.decodeFromString<Settings>(sanitized)
                         require(!settings.init) { "Backup contains uninitialized settings" }
-                        // 同样把 settings 里的绝对路径改写成本机路径（头像、聊天背景、用户头像）。
-                        // 存在性检查同样指向暂存区。
                         val stagedFiles = File(payload, "files")
                         val rebased = BackupPathHealer.rewriteText(
-                            text = json.encodeSettings(settings, json.launchCountOf(migrated)),
+                            text = json.encodeSettings(settings, json.launchCountOf(sanitized)),
                             currentPackage = context.packageName,
                             filesDirAbsolute = context.filesDir.absolutePath,
                         ) { relative -> File(stagedFiles, relative).exists() }
-                        // Persist the migrated value once, including generated IDs, for restart/retry consistency.
                         PendingRestore.writeDurably(settingsFile, rebased)
                     }
                     currentCoroutineContext().ensureActive()
@@ -186,6 +421,18 @@ class BackupManager(
         return true
     }
 
+    private fun isTavernDataEntry(name: String): Boolean {
+        if ('/' !in name) return false
+        val folder = name.substringBefore('/')
+        return folder in TavernBackupSupport.TAVERN_DATA_FOLDERS && name.substringAfter('/').isNotBlank()
+    }
+
+    private fun isTavernExtensionEntry(name: String): Boolean {
+        if ('/' !in name) return false
+        val folder = name.substringBefore('/')
+        return folder in TavernBackupSupport.TAVERN_EXTENSION_FOLDERS && name.substringAfter('/').isNotBlank()
+    }
+
     private fun addFile(zip: ZipOutputStream, file: File, name: String) {
         zip.putNextEntry(ZipEntry(name))
         file.inputStream().use { it.copyTo(zip) }
@@ -199,7 +446,6 @@ class BackupManager(
         /** Backed up with their subdirectories; the other folders only contain top-level files. */
         private val NESTED_ATTACHMENT_FOLDERS = setOf(FileFolders.SKILLS, FileFolders.MEDIA_CREATION)
 
-        // 启动次数不在 Settings 里，备份文件里仍放在 settings.json 的这个字段，和旧备份保持一致
         private const val LAUNCH_COUNT_KEY = "launchCount"
 
         private fun Json.encodeSettings(settings: Settings, launchCount: Int): String {
@@ -207,7 +453,6 @@ class BackupManager(
             return encodeToString(JsonObject(fields))
         }
 
-        // 更早的备份没有这个字段，按 0 恢复，和它还在 Settings 里时的默认值一致
         private fun Json.launchCountOf(settingsJson: String): Int =
             parseToJsonElement(settingsJson).jsonObject[LAUNCH_COUNT_KEY]?.jsonPrimitive?.intOrNull ?: 0
 
@@ -215,6 +460,7 @@ class BackupManager(
             root = File(context.noBackupFilesDir, "backup-restore"),
             databaseFile = context.getDatabasePath(SQLiteConfiguration.DATABASE_NAME),
             filesDir = context.filesDir,
+            externalSkillsDir = context.getExternalFilesDir(null)?.resolve("skills"),
         )
 
         /** Must finish before Koin, Room, SettingsStore or any background consumers are initialized. */

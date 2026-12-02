@@ -50,7 +50,9 @@ import me.rerere.rikkahub.data.st.regex.RegexPlacement
 import me.rerere.rikkahub.data.st.regex.getStRegexed
 import me.rerere.rikkahub.data.st.regex.mergeActiveRegexScripts
 import me.rerere.rikkahub.data.st.regex.mergeRegexScripts
+import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
 import me.rerere.rikkahub.data.st.runtime.enabledPresetGroups
+import kotlin.uuid.Uuid
 import me.rerere.rikkahub.ui.components.richtext.MarkdownBlock
 import me.rerere.rikkahub.ui.components.ui.ChainOfThoughtScope
 import me.rerere.rikkahub.ui.context.LocalSettings
@@ -133,10 +135,19 @@ private fun ReasoningContent(
     scrollState: ScrollState,
     fadeHeight: Float,
     loading: Boolean,
+    depth: Int? = null,
+    extraModeInjectionIds: Set<Uuid> = emptySet(),
 ) {
     val isPreview = expandState == ReasoningCardState.Preview
     val settings = LocalSettings.current
-    val stRegexScripts = remember(settings.regexScripts, settings.modeInjections, settings.tavernPresets, assistant) { mergeActiveRegexScripts(settings, assistant) }
+    val stRegexScripts = remember(settings.regexScripts, settings.modeInjections, settings.tavernPresets, assistant, extraModeInjectionIds) {
+        mergeActiveRegexScripts(settings, assistant, extraModeInjectionIds)
+    }
+    val activeUserName = remember(settings.personas, settings.activePersonaId, settings.displaySetting.userNickname) {
+        settings.personas.firstOrNull { it.id == settings.activePersonaId }?.name
+            ?.takeIf { it.isNotBlank() }
+            ?: settings.displaySetting.userNickname.ifBlank { "User" }
+    }
     val reasoningTextStyle = MaterialTheme.typography.bodySmall.copy(
         fontFamily = LocalTextStyle.current.fontFamily,
     )
@@ -176,7 +187,16 @@ private fun ReasoningContent(
     ) {
         val reasoningContent = @Composable {
             MarkdownBlock(
-                content = rememberStRegexedText(reasoning.reasoning, stRegexScripts, assistant, AssistantAffectScope.ASSISTANT, RegexPlacement.REASONING),
+                content = rememberStRegexedText(
+                    text = reasoning.reasoning,
+                    scripts = stRegexScripts,
+                    assistant = assistant,
+                    scope = AssistantAffectScope.ASSISTANT,
+                    placement = RegexPlacement.REASONING,
+                    depth = depth,
+                    userName = activeUserName,
+                    conversationId = TavernRuntimeManager.activeConversationId,
+                ),
                 style = reasoningTextStyle,
                 modifier = Modifier.fillMaxSize(),
             )
@@ -200,6 +220,8 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
     assistant: Assistant?,
     fadeHeight: Float = 64f,
     collapsedAdaptiveWidth: Boolean = false,
+    depth: Int? = null,
+    extraModeInjectionIds: Set<Uuid> = emptySet(),
 ) {
     val (state, loading) = rememberReasoningState(reasoning)
     val thinkingTitle = reasoning.reasoning.extractThinkingTitle()
@@ -252,6 +274,8 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
                 scrollState = state.scrollState,
                 fadeHeight = fadeHeight,
                 loading = loading,
+                depth = depth,
+                extraModeInjectionIds = extraModeInjectionIds,
             )
         },
     )

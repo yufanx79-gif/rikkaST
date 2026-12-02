@@ -105,6 +105,34 @@ class PresetManager {
             const l = this.getPresetList();
             const i = l.preset_names.indexOf(String(name));
             if (i >= 0) l.presets[i] = preset; else { l.preset_names.push(String(name)); l.presets.push(preset); }
+            if (typeof window !== "undefined" && !window.__RIKKA_PANEL_MODE__ && !window.__RIKKA_EXT_SETTINGS_MODE__ && preset && typeof preset === "object") {
+                const payload = Object.assign({}, preset);
+                if (Array.isArray(payload.prompts) && Array.isArray(payload.prompt_order)) {
+                    const enabledMap = {};
+                    for (const p of payload.prompts) {
+                        if (!p || typeof p !== "object") continue;
+                        const ident = p.identifier != null ? String(p.identifier) : (p.id != null ? String(p.id) : null);
+                        if (ident && typeof p.enabled === "boolean") enabledMap[ident] = p.enabled;
+                    }
+                    payload.prompt_order = payload.prompt_order.map((bucket) => {
+                        if (!bucket || typeof bucket !== "object" || !Array.isArray(bucket.order)) return bucket;
+                        return Object.assign({}, bucket, {
+                            order: bucket.order.map((entry) => {
+                                if (!entry || typeof entry !== "object") return entry;
+                                const ident = entry.identifier != null ? String(entry.identifier) : null;
+                                if (ident && Object.prototype.hasOwnProperty.call(enabledMap, ident)) {
+                                    return Object.assign({}, entry, { enabled: enabledMap[ident] });
+                                }
+                                return entry;
+                            }),
+                        });
+                    });
+                }
+                const bridge = window.RikkaTavernBridge;
+                if (bridge && typeof bridge.saveTavernPreset === "function") {
+                    bridge.saveTavernPreset(String(name), JSON.stringify(payload));
+                }
+            }
         } catch (_e) { /* noop */ }
         // [v227 N1] ST openai.js:5079 / kai-settings.js:533 / textgen-settings.js:957 同形：
         // PRESET_CHANGED = { apiId, name }。扩展（含 JSR 预设页）靠它刷新缓存。

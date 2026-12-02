@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="referrer" content="no-referrer">
+    <title>rikkaST Tavern Panel Lite</title>
+    <!-- Unit 6 Tier 1 轻量面板宿主：
+         不预加载 jQuery / lodash / toastr / Vue / VueRouter（省去 ~650KB 框架解析开销），
+         仅在动态脚本按需调用 window.__rikkaEnsureVendor(name) 时懒加载对应库。 -->
+    <script>
+        window.__RIKKA_PANEL_MODE__ = true;
+        window.__RIKKA_PANEL_LITE__ = true;
+        (function () {
+            const VENDOR_MAP = {
+                jquery: './vendor/lib/jquery-3.5.1.min.js',
+                lodash: './vendor/lib/lodash.min.js',
+                toastr: './vendor/lib/toastr.min.js',
+                vue: './vendor/lib/vue.runtime.global.prod.js',
+                'vue-router': './vendor/lib/vue-router.global.prod.js',
+            };
+            const loaded = Object.create(null);
+            window.__rikkaEnsureVendor = function (name) {
+                const key = String(name || '').toLowerCase();
+                const src = VENDOR_MAP[key];
+                if (!src) return Promise.resolve(false);
+                if (loaded[key]) return loaded[key];
+                loaded[key] = new Promise(function (resolve) {
+                    const s = document.createElement('script');
+                    s.src = src;
+                    s.async = false;
+                    s.onload = function () { resolve(true); };
+                    s.onerror = function () { resolve(false); };
+                    (document.head || document.documentElement).appendChild(s);
+                });
+                return loaded[key];
+            };
+        })();
+    </script>
+    <style>
+        html, body { margin: 0; padding: 0; background: transparent; scroll-behavior: auto !important; }
+        #rikka-panel-root { width: 100%; overflow-x: hidden; }
+        body {
+            color: var(--rikka-fg, #e6e6e6);
+            color-scheme: light dark;
+        }
+        @media (prefers-color-scheme: light) {
+            body { color: var(--rikka-fg, #1c1b1f); }
+        }
+        html.rikka-quiescent *, html.rikka-quiescent *::before, html.rikka-quiescent *::after {
+            animation-play-state: paused !important;
+            transition: none !important;
+        }
+    </style>
+</head>
+<body>
+    <div id="rikka-panel-root"></div>
+    <script src="./panel-lite-bootstrap.js"></script>
+</body>
+</html>

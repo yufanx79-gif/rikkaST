@@ -12,7 +12,7 @@ const st = () => { const w = rootWin(); return (w && w.SillyTavern && w.SillyTav
 const host = () => (window.__rikkaSt || {});
 
 export const UNSET_VALUE = undefined;
-export const EMPTY_AUTHOR = '<No author>';
+export const EMPTY_AUTHOR = Object.freeze({ name: '', url: '' });
 export { SimpleMutex, SimpleMutex as ModuleWorkerWrapper };
 
 /**
@@ -186,14 +186,52 @@ export function loadExtensionSettings(_settings = {}) {
     } catch (_e) { /* noop */ }
 }
 
-export function isOfficialExtension(_name) {
-    return false;
+export function isOfficialExtension(url) {
+    if (!url || typeof url !== 'string') return false;
+    try {
+        const parsed = new URL(url);
+        const segs = parsed.pathname.split('/').filter(Boolean);
+        return parsed.host === 'github.com' && segs.length >= 2 && segs[0].toLowerCase() === 'sillytavern';
+    } catch (_e) {
+        return false;
+    }
 }
 
 export function cancelDebouncedMetadataSave() {}
 
-export async function runGenerationInterceptors(_chat, _contextSize, _abort, _type) {
-    return false;
+export async function runGenerationInterceptors(chat, contextSize, abort, type) {
+    let aborted = false;
+    const abortFn = (stop = true) => {
+        if (stop) aborted = true;
+        if (typeof abort === 'function') {
+            try { abort(stop); } catch (_e) {}
+        }
+    };
+    const root = typeof globalThis !== 'undefined' ? globalThis : {};
+    const ctx = (root.SillyTavern && typeof root.SillyTavern.getContext === 'function')
+        ? root.SillyTavern.getContext()
+        : {};
+    const disabled = new Set(
+        Array.isArray(ctx?.extensionSettings?.disabledExtensions)
+            ? ctx.extensionSettings.disabledExtensions
+            : (Array.isArray(extension_settings?.disabledExtensions) ? extension_settings.disabledExtensions : [])
+    );
+    const manifestMap = (ctx && ctx.extensionManifests)
+        || (root.__rikkaExtensionManifests)
+        || {};
+    const ordered = Object.entries(manifestMap || {})
+        .filter(([name, m]) => m && m.generate_interceptor && !disabled.has(name))
+        .sort((a, b) => Number(a[1].loading_order ?? 100) - Number(b[1].loading_order ?? 100));
+
+    for (const [_name, manifest] of ordered) {
+        const fnName = String(manifest.generate_interceptor);
+        const fn = root[fnName] || (typeof window !== 'undefined' ? window[fnName] : null);
+        if (typeof fn === 'function') {
+            await fn(chat, contextSize, abortFn, type);
+            if (aborted) return true;
+        }
+    }
+    return aborted;
 }
 
 /**
@@ -248,7 +286,14 @@ export function __setExtensionSettings(obj) {
 
 export const __setReplayContext = () => {};
 
-export function openThirdPartyExtensionMenu() {}
+export function openThirdPartyExtensionMenu() {
+    const root = typeof globalThis !== 'undefined' ? globalThis : {};
+    const ctx = (root.SillyTavern && typeof root.SillyTavern.getContext === 'function') ? root.SillyTavern.getContext() : {};
+    if (ctx.eventSource && typeof ctx.eventSource.emit === 'function') {
+        ctx.eventSource.emit('open_third_party_extension_menu');
+    }
+    return true;
+}
 
 /**
  * [v243 BUGFIX C1 + ST 1.19.0 别名支持] 扩展清单查询。
@@ -275,11 +320,88 @@ export function getExtensionManifest(extensionName) {
 }
 
 // ---- [ST 1.19.0 Full Export Parity] ----
-export async function deleteExtension(..._args) { return null; }
-export async function disableExtension(..._args) { return null; }
+async function invokeExtensionLifecycleHook(name, hookName) {
+    const root = typeof globalThis !== 'undefined' ? globalThis : {};
+    const hooksMap = root.__rikkaExtensionHooks || {};
+    const entry = hooksMap[name];
+    if (entry && typeof entry[hookName] === 'function') {
+        await entry[hookName]();
+    }
+}
+
+export async function enableExtension(name) {
+    const key = String(name || '');
+    if (!key) return false;
+    const root = typeof globalThis !== 'undefined' ? globalThis : {};
+    const ctx = (root.SillyTavern && typeof root.SillyTavern.getContext === 'function') ? root.SillyTavern.getContext() : {};
+    const settings = ctx.extensionSettings || extension_settings || {};
+    if (!Array.isArray(settings.disabledExtensions)) settings.disabledExtensions = [];
+    settings.disabledExtensions = settings.disabledExtensions.filter((x) => x !== key);
+    await invokeExtensionLifecycleHook(key, 'enable');
+    await invokeExtensionLifecycleHook(key, 'activate');
+    if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
+    if (ctx.eventSource && typeof ctx.eventSource.emit === 'function') {
+        await ctx.eventSource.emit('extension_enabled', key);
+    }
+    return true;
+}
+
+export async function disableExtension(name) {
+    const key = String(name || '');
+    if (!key) return false;
+    const root = typeof globalThis !== 'undefined' ? globalThis : {};
+    const ctx = (root.SillyTavern && typeof root.SillyTavern.getContext === 'function') ? root.SillyTavern.getContext() : {};
+    const settings = ctx.extensionSettings || extension_settings || {};
+    if (!Array.isArray(settings.disabledExtensions)) settings.disabledExtensions = [];
+    if (!settings.disabledExtensions.includes(key)) settings.disabledExtensions.push(key);
+    await invokeExtensionLifecycleHook(key, 'disable');
+    if (typeof ctx.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
+    if (ctx.eventSource && typeof ctx.eventSource.emit === 'function') {
+        await ctx.eventSource.emit('extension_disabled', key);
+    }
+    return true;
+}
+
+export async function deleteExtension(name) {
+    const key = String(name || '');
+    if (!key) return false;
+    const root = typeof globalThis !== 'undefined' ? globalThis : {};
+    const ctx = (root.SillyTavern && typeof root.SillyTavern.getContext === 'function') ? root.SillyTavern.getContext() : {};
+    await invokeExtensionLifecycleHook(key, 'delete');
+    if (root.__rikkaExtensionManifests && key in root.__rikkaExtensionManifests) {
+        delete root.__rikkaExtensionManifests[key];
+    }
+    if (ctx.eventSource && typeof ctx.eventSource.emit === 'function') {
+        await ctx.eventSource.emit('extension_deleted', key);
+    }
+    return true;
+}
 export function doDailyExtensionUpdatesCheck(..._args) { return null; }
-export async function enableExtension(..._args) { return null; }
-export function findExtension(..._args) { return null; }
-export function getAuthorFromUrl(..._args) { return null; }
+export function findExtension(name) {
+    if (!name || typeof name !== 'string') return null;
+    const norm = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    const target = norm(name);
+    const targetThirdParty = norm(`third-party/${name}`);
+    const internalExtensionName = extensionNames.find((extName) => {
+        const n = norm(extName);
+        return n === target || n === targetThirdParty;
+    });
+    if (!internalExtensionName) return null;
+    const disabled = Array.isArray(extension_settings?.disabledExtensions) ? extension_settings.disabledExtensions : [];
+    return { name: internalExtensionName, enabled: !disabled.includes(internalExtensionName) };
+}
+export function getAuthorFromUrl(url) {
+    const result = { name: EMPTY_AUTHOR.name, url: EMPTY_AUTHOR.url };
+    if (!url || typeof url !== 'string') return result;
+    try {
+        const parsedUrl = new URL(url);
+        const pathSegments = parsedUrl.pathname.split('/').filter((s) => s.length > 0);
+        if (parsedUrl.host === 'github.com' && pathSegments.length >= 2) {
+            result.name = pathSegments[0];
+            result.url = `${parsedUrl.protocol}//${parsedUrl.hostname}/${result.name}`;
+        }
+    } catch (_e) { /* noop */ }
+    return result;
+}
 export async function initExtensions(..._args) { return null; }
 export async function installExtension(..._args) { return null; }

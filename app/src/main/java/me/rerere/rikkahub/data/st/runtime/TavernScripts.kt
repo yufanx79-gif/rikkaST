@@ -104,9 +104,9 @@ fun buildTavernScriptsJson(assistant: Assistant?, settings: Settings?): String {
                 Json.parseToJsonElement(settings?.tavernPresets ?: "{}") as? JsonObject
             }.getOrNull()
             groups.forEach { g ->
-                // (a) UI 手动挂的脚本桶（用户可在此改启停 → 优先保留）
-                flattenTree(buckets[g].orEmpty()).forEach { addUnique(it) }
-                // (b) 预设文件自带脚本（extensions.tavern_helper.scripts）
+                // (a) UI 手动挂的脚本桶（用户可在此改启停 → 优先保留；经兼容层归一化 legacy buttons/value）
+                flattenTree(TavernScriptCompat.normalizeScripts(buckets[g].orEmpty())).forEach { addUnique(it) }
+                // (b) 预设文件自带脚本（extensions.tavern_helper.scripts / TavernHelper_scripts）
                 //     与 (a) 重复的条目会被 addUnique 丢弃，避免同 id 双 iframe。
                 val rawPreset = when (val el = presetRoot?.get(g)) {
                     is JsonPrimitive -> el.contentOrNull
@@ -115,9 +115,9 @@ fun buildTavernScriptsJson(assistant: Assistant?, settings: Settings?): String {
                 }
                 if (!rawPreset.isNullOrBlank()) {
                     val helperObj = runCatching {
-                        (Json.parseToJsonElement(rawPreset) as? JsonObject)
-                            ?.get("extensions")?.let { it as? JsonObject }
-                            ?.get("tavern_helper")?.let { it as? JsonObject }
+                        val ext = (Json.parseToJsonElement(rawPreset) as? JsonObject)
+                            ?.get("extensions") as? JsonObject
+                        if (ext != null) TavernScriptCompat.tavernHelper(ext) else null
                     }.getOrNull()
                     (helperObj?.get("scripts") as? JsonArray)?.let { arr ->
                         flattenTree(arr.toList()).forEach { addUnique(it) }

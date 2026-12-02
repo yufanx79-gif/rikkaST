@@ -94,7 +94,7 @@ private val INLINE_LATEX_REGEX = Regex("\\\\\\((.+?)\\\\\\)")
 private val BLOCK_LATEX_REGEX = Regex("\\\\\\[(.+?)\\\\\\]", RegexOption.DOT_MATCHES_ALL)
 private val CODE_BLOCK_REGEX = Regex("```[\\s\\S]*?```|`[^`\\n]*`", RegexOption.DOT_MATCHES_ALL)
 
-private val jsoupDocumentCache = object : LruCache<String, Document>(256 * 1024) {
+private val jsoupDocumentCache = object : LruCache<String, Document>(2 * 1024 * 1024) {
     override fun sizeOf(key: String, value: Document): Int = key.length.coerceAtLeast(1)
 }
 
@@ -350,9 +350,9 @@ private fun HtmlParagraphContent(
     density: Density,
     modifier: Modifier = Modifier,
 ) {
-    val hasImages = element.select("img").isNotEmpty()
+    val hasImages = remember(element) { element.select("img").isNotEmpty() }
     // A span.math with inline != "true" is a block math element
-    val hasBlockMath = element.select("span.math").any { it.attr("inline") != "true" }
+    val hasBlockMath = remember(element) { element.select("span.math").any { it.attr("inline") != "true" } }
 
     if (hasImages || hasBlockMath) {
         // Mixed block content: render children individually in a FlowRow
@@ -368,7 +368,7 @@ private fun HtmlParagraphContent(
     }
 
     val enableLatexRendering = LocalSettings.current.displaySetting.enableLatexRendering
-    val hasInlineMath = element.select("span.math").any { it.attr("inline") == "true" }
+    val hasInlineMath = remember(element) { element.select("span.math").any { it.attr("inline") == "true" } }
     val colorScheme = MaterialTheme.colorScheme
     val textStyle = LocalTextStyle.current
     val italicsColor = if (LocalSettings.current.displaySetting.enableTextColor) {
@@ -376,7 +376,7 @@ private fun HtmlParagraphContent(
     } else null
 
     val (annotatedString, inlineContents) = remember(
-        element.outerHtml(),
+        element,
         enableLatexRendering,
         italicsColor,
         colorScheme,

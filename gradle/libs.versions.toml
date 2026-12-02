@@ -60,9 +60,11 @@ appcompat = "1.8.0"
 material = "1.14.0"
 ucrop = "2.2.11-native"
 floatingx = "3.0.0"
-haze = "2.0.1"
+haze = "2.1.0"
+bettertext = "v0.1.6"
 termux = "0.118.0"
 snakeyaml = "2.7"
+onnxruntime = "1.20.0"
 uiautomator = "2.4.0"
 benchmarkMacroJunit4 = "1.5.0"
 baselineprofile = "1.5.0"
@@ -79,6 +81,11 @@ sardine = "0.9"
 aws-sdk-kotlin = "1.6.57"
 
 [libraries]
+bettertext-bom = { module = "com.github.re-ovo.bettertext:bom", version.ref = "bettertext" }
+bettertext-text = { module = "com.github.re-ovo.bettertext:text" }
+bettertext-latex = { module = "com.github.re-ovo.bettertext:latex" }
+bettertext-markdown = { module = "com.github.re-ovo.bettertext:markdown" }
+bettertext-highlight = { module = "com.github.re-ovo.bettertext:highlight" }
 android-gradle-plugin = { module = "com.android.tools.build:gradle", version.ref = "agp" }
 kotlin-compose-gradle-plugin = { module = "org.jetbrains.kotlin:compose-compiler-gradle-plugin", version.ref = "kotlin" }
 kotlin-gradle-plugin = { module = "org.jetbrains.kotlin:kotlin-gradle-plugin", version.ref = "kotlin" }
@@ -218,6 +225,8 @@ ktor-server-host-common = { module = "io.ktor:ktor-server-host-common", version.
 ktor-server-sse = { module = "io.ktor:ktor-server-sse", version.ref = "ktor" }
 xz = { module = "org.tukaani:xz", version = "1.12" }
 snakeyaml = { module = "org.yaml:snakeyaml", version.ref = "snakeyaml" }
+onnxruntime-android = { module = "com.microsoft.onnxruntime:onnxruntime-android", version.ref = "onnxruntime" }
+onnxruntime-jvm = { module = "com.microsoft.onnxruntime:onnxruntime", version.ref = "onnxruntime" }
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
 kotlin-compose = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

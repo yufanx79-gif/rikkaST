@@ -57,10 +57,8 @@ internal data class PresetEntryIndex(
  * 2. 缺失时回落 `prompts[].enabled`
  * 3. 再缺省按 `true`（ST 默认开启）
  */
-internal fun buildPresetEntryIndex(presetObj: JsonObject?, group: String): PresetEntryIndex {
-    if (presetObj == null || group.isBlank()) return PresetEntryIndex(emptyMap(), emptyMap())
-    val prompts = presetObj["prompts"] as? JsonArray ?: return PresetEntryIndex(emptyMap(), emptyMap())
-
+private fun extractOrderEnabledMap(presetObj: JsonObject?): Map<String, Boolean> {
+    if (presetObj == null) return emptyMap()
     val orderEnabled = LinkedHashMap<String, Boolean>()
     val orderBuckets = (presetObj["prompt_order"] as? JsonArray)
         ?.mapNotNull { it as? JsonObject }
@@ -74,19 +72,182 @@ internal fun buildPresetEntryIndex(presetObj: JsonObject?, group: String): Prese
         val en = (o["enabled"] as? JsonPrimitive)?.booleanOrNull ?: return@forEach
         orderEnabled[ident] = en
     }
+    return orderEnabled
+}
+
+private fun extractPromptsEnabledMap(presetObj: JsonObject?): Map<String, Boolean> {
+    if (presetObj == null) return emptyMap()
+    val out = LinkedHashMap<String, Boolean>()
+    (presetObj["prompts"] as? JsonArray)?.forEach { el ->
+        val o = el as? JsonObject ?: return@forEach
+        val ident = (o["identifier"] as? JsonPrimitive)?.contentOrNull
+            ?: (o["id"] as? JsonPrimitive)?.contentOrNull
+            ?: return@forEach
+        if (ident.isBlank()) return@forEach
+        val en = (o["enabled"] as? JsonPrimitive)?.booleanOrNull
+        if (en != null) out[ident] = en
+    }
+    return out
+}
+
+internal fun buildPresetEntryIndex(
+    presetObj: JsonObject?,
+    group: String,
+    previousPresetObj: JsonObject? = null,
+): PresetEntryIndex {
+    if (presetObj == null || group.isBlank()) return PresetEntryIndex(emptyMap(), emptyMap())
+    val prompts = presetObj["prompts"] as? JsonArray ?: return PresetEntryIndex(emptyMap(), emptyMap())
+
+    val orderEnabled = extractOrderEnabledMap(presetObj)
+    val prevOrderEnabled = extractOrderEnabledMap(previousPresetObj)
+    val prevPromptsEnabled = extractPromptsEnabledMap(previousPresetObj)
 
     val identifierById = LinkedHashMap<Uuid, String>()
     val enabledByIdentifier = LinkedHashMap<String, Boolean>()
     prompts.forEach { el ->
         val o = el as? JsonObject ?: return@forEach
-        val ident = (o["identifier"] as? JsonPrimitive)?.contentOrNull ?: return@forEach
+        val ident = (o["identifier"] as? JsonPrimitive)?.contentOrNull
+            ?: (o["id"] as? JsonPrimitive)?.contentOrNull
+            ?: return@forEach
         if (ident.isBlank()) return@forEach
         identifierById[PromptOrderSyncWriter.deterministicPresetEntryId(group, ident)] = ident
-        enabledByIdentifier[ident] = orderEnabled[ident]
-            ?: (o["enabled"] as? JsonPrimitive)?.booleanOrNull
-            ?: true
+        val curOrder = orderEnabled[ident]
+        val curPrompt = (o["enabled"] as? JsonPrimitive)?.booleanOrNull
+        val prevOrder = prevOrderEnabled[ident]
+        val prevPrompt = prevPromptsEnabled[ident]
+        // 若脚本仅改了 prompts[].enabled（如 JSR replacePreset）而未改 prompt_order[].enabled，
+        // 以发生翻转的一侧为准，避免未改动的 prompt_order 吞掉悬浮窗开关操作。
+        val promptFlipped = previousPresetObj != null && curPrompt != null && prevPrompt != null && curPrompt != prevPrompt
+        val orderFlipped = previousPresetObj != null && curOrder != null && prevOrder != null && curOrder != prevOrder
+        enabledByIdentifier[ident] = when {
+            promptFlipped && !orderFlipped -> curPrompt!!
+            orderFlipped && !promptFlipped -> curOrder!!
+            else -> curOrder ?: curPrompt ?: true
+        }
     }
     return PresetEntryIndex(identifierById, enabledByIdentifier)
+}
+
+/** 将最终仲裁出的 enabledByIdentifier 同步镜像回预设 JSON 的 prompts[] 与 prompt_order[] 两侧。 */
+internal fun mirrorEnabledStatesIntoPresetJson(
+    presetObj: JsonObject,
+    enabledByIdentifier: Map<String, Boolean>,
+): JsonObject {
+    if (enabledByIdentifier.isEmpty()) return presetObj
+    fun patchEl(el: JsonElement): JsonElement {
+        val o = el as? JsonObject ?: return el
+        val ident = (o["identifier"] as? JsonPrimitive)?.contentOrNull
+            ?: (o["id"] as? JsonPrimitive)?.contentOrNull
+            ?: return el
+        val target = enabledByIdentifier[ident] ?: return el
+        val existing = (o["enabled"] as? JsonPrimitive)?.booleanOrNull
+        if (existing == target) return el
+        return buildJsonObject {
+            o.forEach { (k, v) -> if (k != "enabled") put(k, v) }
+            put("enabled", JsonPrimitive(target))
+        }
+    }
+    return buildJsonObject {
+        presetObj.forEach { (k, v) ->
+            when (k) {
+                "prompts" -> {
+                    val arr = v as? JsonArray
+                    if (arr == null) put(k, v)
+                    else put(k, buildJsonArray { arr.forEach { add(patchEl(it)) } })
+                }
+                "prompt_order" -> {
+                    val arr = v as? JsonArray
+                    if (arr == null) put(k, v)
+                    else put(k, buildJsonArray {
+                        arr.forEach { bucket ->
+                            val bObj = bucket as? JsonObject
+                            val orderArr = bObj?.get("order") as? JsonArray
+                            if (bObj == null || orderArr == null) {
+                                add(bucket)
+                            } else {
+                                add(buildJsonObject {
+                                    bObj.forEach { (bk, bv) ->
+                                        if (bk == "order") {
+                                            put(bk, buildJsonArray { orderArr.forEach { add(patchEl(it)) } })
+                                        } else {
+                                            put(bk, bv)
+                                        }
+                                    }
+                                })
+                            }
+                        }
+                    })
+                }
+                else -> put(k, v)
+            }
+        }
+    }
+}
+
+/**
+ * 解析悬浮窗回写时对应的规范预设组键名，防止预设 JSON 内置 name 与 tavernPresets 桶名不一致导致写错桶。
+ */
+internal fun resolveCanonicalPresetGroupKey(
+    current: Settings,
+    incomingName: String,
+    assistantId: Uuid?,
+): String {
+    val root = runCatching { Json.parseToJsonElement(current.tavernPresets) as? JsonObject }.getOrNull()
+        ?: return incomingName
+    if (incomingName.isNotBlank() && root.containsKey(incomingName)) return incomingName
+    val assistant = assistantId?.let { id -> current.assistants.firstOrNull { it.id == id } }
+    val activeGroups = enabledPresetGroups(assistant, current)
+    if (activeGroups.size == 1) return activeGroups.first()
+    // 尝试按内置 name / presetName 匹配现有桶
+    for ((bucketKey, el) in root) {
+        val raw = (el as? JsonPrimitive)?.contentOrNull ?: continue
+        val obj = runCatching { Json.parseToJsonElement(raw) as? JsonObject }.getOrNull() ?: continue
+        val internalName = (obj["name"] as? JsonPrimitive)?.contentOrNull
+            ?: (obj["presetName"] as? JsonPrimitive)?.contentOrNull
+        if (internalName != null && internalName == incomingName) return bucketKey
+    }
+    return activeGroups.firstOrNull() ?: incomingName
+}
+
+/**
+ * 悬浮窗 saveTavernPreset 的原子端到端落盘入口：
+ * 1. 解析规范桶名（修复内置 name 错桶）；
+ * 2. 对比旧预设 JSON 仲裁 prompts[].enabled 与 prompt_order[].enabled 变更并双向镜像；
+ * 3. 同步更新 tavernPresets、modeInjections 与 assistant.modeInjectionIds。
+ */
+internal fun normalizeAndReconcilePresetWrite(
+    current: Settings,
+    incomingName: String,
+    rawPresetJson: String,
+    assistantId: Uuid? = null,
+): Settings {
+    if (rawPresetJson.isBlank()) return current
+    val group = resolveCanonicalPresetGroupKey(current, incomingName, assistantId)
+    if (group.isBlank()) return current
+    val root = runCatching { Json.parseToJsonElement(current.tavernPresets) as? JsonObject }.getOrNull()
+        ?: JsonObject(emptyMap())
+    val prevPresetObj = parseRawPresetGroup(current.tavernPresets, group)
+    val parsedIncoming = runCatching { Json.parseToJsonElement(rawPresetJson) as? JsonObject }.getOrNull()
+        ?: return current
+    val strippedIncoming = runCatching {
+        val transientName = (parsedIncoming["name"] as? JsonPrimitive)?.contentOrNull
+        if (transientName != null && (transientName == incomingName || transientName == group) && prevPresetObj?.containsKey("name") != true) {
+            JsonObject(parsedIncoming - "name")
+        } else {
+            parsedIncoming
+        }
+    }.getOrDefault(parsedIncoming)
+    val index = buildPresetEntryIndex(strippedIncoming, group, previousPresetObj = prevPresetObj)
+    val normalizedPresetObj = if (index.isEmpty) strippedIncoming else mirrorEnabledStatesIntoPresetJson(strippedIncoming, index.enabledByIdentifier)
+    val storedRaw = normalizedPresetObj.toString()
+    val nextPresets = JsonObject(root + (group to JsonPrimitive(storedRaw))).toString()
+    return reconcileModeInjectionsFromPreset(
+        current = current.copy(tavernPresets = nextPresets),
+        group = group,
+        rawPresetJson = storedRaw,
+        assistantId = assistantId,
+        previousPresetObj = prevPresetObj,
+    )
 }
 
 /** 把 `tavernPresets` 里的某个组解析成 JsonObject（兼容 JSON 字符串桶与对象桶两种存法）。 */
@@ -118,6 +279,7 @@ internal fun reconcileModeInjectionsFromPreset(
     group: String,
     rawPresetJson: String,
     assistantId: Uuid? = null,
+    previousPresetObj: JsonObject? = null,
 ): Settings {
     if (group.isBlank() || rawPresetJson.isBlank()) return current
     val parsed = runCatching { Json.parseToJsonElement(rawPresetJson) as? JsonObject }.getOrNull()
@@ -126,7 +288,8 @@ internal fun reconcileModeInjectionsFromPreset(
     // 也可能是「整个 tavernPresets 根对象」（调用方图省事直接传根）。两种都吃。
     val presetObj = if (parsed["prompts"] is JsonArray) parsed else parseRawPresetGroup(rawPresetJson, group)
         ?: return current
-    val index = buildPresetEntryIndex(presetObj, group)
+    val prevObj = previousPresetObj ?: parseRawPresetGroup(current.tavernPresets, group)?.takeIf { it != presetObj }
+    val index = buildPresetEntryIndex(presetObj, group, previousPresetObj = prevObj)
     if (index.isEmpty) return current
 
     // [v253] 第三处必须一起同步：assistant.modeInjectionIds。

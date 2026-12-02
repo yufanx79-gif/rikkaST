@@ -99,7 +99,7 @@ fun mergeRegexScripts(
     presetByGroup: Map<String, List<RegexScript>> = emptyMap(),
 ): List<RegexScript> {
     val cardList = card.orEmpty()
-    if (cardList.isEmpty() && preset.isEmpty() && presetByGroup.isEmpty()) return global
+    if (global.size <= 1 && cardList.isEmpty() && preset.isEmpty() && presetByGroup.isEmpty()) return global
     // [v2] 全局列表中已有快照的预设组：快照为权威，避免同一预设正则执行两遍。
     // 背景：mergePresetRegexScripts 会把预设正则带 sourcePresetGroup 写进 Settings.regexScripts，
     // 而这里又从 tavernPresets 取了一份；dedupKey 的 sourceTag 不同（global vs preset:<group>），
@@ -254,7 +254,7 @@ internal fun parseRegexScript(element: JsonElement): RegexScript? {
 
     return RegexScript(
         id = stringOf("id"),
-        scriptName = stringOf("scriptName", "script_name", "name"),
+        scriptName = stringOf("scriptName", "script_name").ifEmpty { stringOf("name") },
         findRegex = stringOf("findRegex", "find_regex"),
         replaceString = stringOf("replaceString", "replace_string"),
         trimStrings = stringListOf("trimStrings", "trim_strings"),

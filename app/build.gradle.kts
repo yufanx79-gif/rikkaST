@@ -69,11 +69,8 @@ android {
 
     splits {
         abi {
-            val isBuildingBundle = gradle.startParameter.taskNames.any { it.lowercase().contains("bundle") }
-            isEnable = !isBuildingBundle
-            reset()
-            include("arm64-v8a")
-            isUniversalApk = true
+            // defaultConfig.ndk.abiFilters 已限定 arm64-v8a，关闭冗余 ABI 分包以避免产出字节相同的假 universal 包
+            isEnable = false
         }
     }
 
@@ -281,7 +278,8 @@ dependencies {
     implementation(libs.koin.compose)
     implementation(libs.koin.androidx.workmanager)
     implementation(libs.diffutils)
-    implementation(libs.jetbrains.markdown)
+    // 使用与 bettertext-markdown 一致的 com.github.rikkahub:markdown:25d181c，避免与 org.jetbrains:markdown 重复类冲突
+    implementation("com.github.rikkahub:markdown:25d181c")
 
     // okhttp
     implementation(libs.okhttp)
@@ -316,6 +314,9 @@ dependencies {
 
     // YAML front matter
     implementation(libs.snakeyaml)
+
+    // 本地离线向量模型推理 (ONNX Runtime Android, arm64-v8a)
+    implementation(libs.onnxruntime.android)
 
     // zxing & exifinterface
     implementation(libs.zxing.core)
@@ -403,6 +404,7 @@ dependencies {
      */
     testImplementation(libs.org.json)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.onnxruntime.jvm)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
@@ -410,4 +412,21 @@ dependencies {
     androidTestImplementation(libs.androidx.room.testing)
     debugImplementation(libs.androidx.ui.tooling)
     debugImplementation(libs.androidx.ui.test.manifest)
+
+    // BetterText 富文本引擎（通过设置页「富文本引擎」开关按需启用，默认关闭）
+    implementation(platform(libs.bettertext.bom))
+    implementation(libs.bettertext.text)
+    implementation(libs.bettertext.markdown)
+    implementation(libs.bettertext.latex)
+    implementation(libs.bettertext.highlight)
+}
+
+configurations.configureEach {
+    // com.github.rikkahub:markdown (carried by bettertext-markdown) is a drop-in superset of org.jetbrains:markdown
+    exclude(group = "org.jetbrains", module = "markdown")
+    exclude(group = "org.jetbrains", module = "markdown-jvm")
+}
+
+tasks.withType<Test>().configureEach {
+    System.getProperty("java.io.tmpdir")?.let { systemProperty("java.io.tmpdir", it) }
 }

@@ -9,27 +9,24 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import me.rerere.ai.core.MessageRole
+import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.Lorebook
 import me.rerere.rikkahub.data.model.PromptInjection
+import kotlin.uuid.Uuid
 
 /**
  * [v228 S5] ST 世界书事件载荷构造（纯函数 -> 可单测）。
  *
- * 真源（`D:\\rikkaST-refs\\B-sillytavern\\SillyTavern__SillyTavern\\public\\scripts\\world-info.js`）：
+ * 真源（`public/scripts/world-info.js`）：
  * - `WORLDINFO_ENTRIES_LOADED`（`events.js:97`）在 `:4604` 发，载荷 `{globalLore, characterLore, chatLore, personaLore}`
  *   —— 全部世界书**加载完成、扫描开始之前**；四个数组里的元素是官方 WorldInfoEntry 对象。
  * - `WORLDINFO_SCAN_DONE`（`events.js:98`）在 `:5149-5175` 发（注释原文「after each scan loop」），载荷 `args`
  *   形状见 `:5150-5174`：state{current,next,loopCount} / new{all,successful} / activated{entries,text} /
  *   sortedEntries / recursionDelay{availableLevels,currentLevel} / budget{current,overflowed} / timedEffects。
- *
- * ## 本地映射与已知差异（绝不编默认值）
- * - 条目字段只映射**语义等价**的 ST 同名字段（key/keysecondary/content/comment/disable/order/...）；
- *   ST 的 `uid`（number）本地没有，用「本次载荷内的下标」稳定映射（同一份载荷内唯一、可索引）；
- *   `position`/`depth` 等 ST 数值枚举本地语义不同（我们用 InjectionPosition 枚举）-> **不发**。
- * - `timedEffects` 本地未跟踪 -> 发空对象（消费方按字段存在性读）。
- * - `state.current/next` 用官方 `scan_state` 数值（world-info.js:43-51：NONE=0 / INITIAL=1 / RECURSION=2 /
- *   MIN_ACTIVATIONS=3）；本地循环的 0/1/2 在 [mapState] 里换算，`-1`（本地「无下一步」）= 官方 NONE=0。
- * - 载荷是 `fireEvent`（Kotlin -> JS，单向）：ST 允许监听者改写 `args`，本地这一条**不回读**（已登记）。
+ * - `WORLD_INFO_ACTIVATED`（`events.js:73`）在 `:900-903` 发（扫描完成且 `!isDryRun && allActivatedEntries.size > 0`），
+ *   载荷为最终激活条目 JSON 数组，包含 `uid`/`comment`/`content`/`position`(0..7)/`depth`/`role`(0/1/2)/`order`/`outletName`/`world`，
+ *   供 `JS-Slash-Runner` WI Tracer (`trace.ts:124-138`) 与 `LittleWhiteBox` 消费。
  *
  * ⚠️ 用 kotlinx.serialization（而不是 org.json）：本文件要能被 **JVM 单测**直接跑真值断言
  *   （org.json 在 unit test 里是 android.jar 桩，`JSONObject.put` 会抛 "not mocked"）。
@@ -38,6 +35,7 @@ internal object TavernWorldInfoEvents {
 
     const val EVENT_ENTRIES_LOADED = "worldinfo_entries_loaded" // ST events.js:97
     const val EVENT_SCAN_DONE = "worldinfo_scan_done"           // ST events.js:98
+    const val EVENT_WORLD_INFO_ACTIVATED = "world_info_activated" // ST events.js:73
 
     private val json = Json
 
@@ -49,7 +47,27 @@ internal object TavernWorldInfoEvents {
         else -> 0 // NONE（本地 -1 = 无下一步）
     }
 
-    /** 单条目 -> 官方 WorldInfoEntry 的**同名字段子集**（映射见 KDoc；不映射的字段不发）。 */
+    /** 本地 [InjectionPosition] -> 官方 `world_info_position` 数值（world-info.js:855-864）。 */
+    fun mapPosition(position: InjectionPosition): Int = when (position) {
+        InjectionPosition.BEFORE_CHARACTER -> 0
+        InjectionPosition.AFTER_CHARACTER -> 1
+        InjectionPosition.BEFORE_AUTHOR_NOTE, InjectionPosition.AUTHOR_NOTE -> 2
+        InjectionPosition.AFTER_AUTHOR_NOTE -> 3
+        InjectionPosition.AT_DEPTH -> 4
+        InjectionPosition.EM_TOP -> 5
+        InjectionPosition.EM_BOTTOM -> 6
+        InjectionPosition.OUTLET -> 7
+        else -> 0
+    }
+
+    /** 本地 [MessageRole] -> 官方 `extension_prompt_roles` 数值（0=system, 1=user, 2=assistant）。 */
+    fun mapRole(role: MessageRole): Int = when (role) {
+        MessageRole.USER -> 1
+        MessageRole.ASSISTANT -> 2
+        else -> 0
+    }
+
+    /** 单条目 -> 官方 WorldInfoEntry 的**同名字段子集**（保留既有契约，不破坏旧测试）。 */
     fun entryJson(entry: PromptInjection.RegexInjection, uid: Int): JsonObject = buildJsonObject {
         put("uid", uid)
         putJsonArray("key") { entry.keywords.forEach { add(it) } }
@@ -78,6 +96,34 @@ internal object TavernWorldInfoEvents {
         put("matchWholeWords", entry.matchWholeWords)
         put("automationId", entry.automationId)
     }
+
+    /**
+     * `WORLD_INFO_ACTIVATED` 专用条目 JSON：在 [entryJson] 基础上补齐放置与来源字段
+     * （`position` 0..7、`depth`、`role` 0..2、`outletName`、`world`），
+     * 完全对齐 `JS-Slash-Runner` WI Tracer (`trace.ts:128-137`) 与 `LittleWhiteBox`。
+     */
+    fun activatedEntryJson(
+        entry: PromptInjection.RegexInjection,
+        uid: Int,
+        worldName: String = "",
+    ): JsonObject = buildJsonObject {
+        entryJson(entry, uid).forEach { (k, v) -> put(k, v) }
+        put("position", mapPosition(entry.position))
+        put("depth", entry.injectDepth)
+        put("role", mapRole(entry.role))
+        put("outletName", entry.outletName)
+        put("world", worldName)
+    }
+
+    /** `WORLD_INFO_ACTIVATED`（world-info.js:900-903）：最终激活条目 JSON 数组。 */
+    fun activatedPayload(
+        entries: List<PromptInjection.RegexInjection>,
+        worldByEntryId: Map<Uuid, String> = emptyMap(),
+    ): String = buildJsonArray {
+        entries.forEachIndexed { index, entry ->
+            add(activatedEntryJson(entry, uid = index, worldName = worldByEntryId[entry.id].orEmpty()))
+        }
+    }.toString()
 
     fun entryArray(entries: List<PromptInjection.RegexInjection>): JsonArray =
         buildJsonArray { entries.forEachIndexed { index, entry -> add(entryJson(entry, index)) } }
@@ -109,6 +155,9 @@ internal object TavernWorldInfoEvents {
         availableLevels: List<Int>,
         budget: Int,
         overflowed: Boolean,
+        stickyEffects: Map<Uuid, Int> = emptyMap(),
+        cooldownEffects: Map<Uuid, Int> = emptyMap(),
+        delayEffects: Map<Uuid, Int> = emptyMap(),
     ): String = buildJsonObject {
         putJsonObject("state") {
             put("current", mapState(currentState))
@@ -132,8 +181,23 @@ internal object TavernWorldInfoEvents {
             put("current", budget)
             put("overflowed", overflowed)
         }
-        // 本地未跟踪 timedEffects（ST 里是可选子集；发空对象而不是编字段）
-        putJsonObject("timedEffects") { }
+        putJsonObject("timedEffects") {
+            if (stickyEffects.any { it.value > 0 }) {
+                putJsonObject("sticky") {
+                    stickyEffects.filterValues { it > 0 }.forEach { (id, v) -> put(id.toString(), v) }
+                }
+            }
+            if (cooldownEffects.any { it.value > 0 }) {
+                putJsonObject("cooldown") {
+                    cooldownEffects.filterValues { it > 0 }.forEach { (id, v) -> put(id.toString(), v) }
+                }
+            }
+            if (delayEffects.any { it.value > 0 }) {
+                putJsonObject("delay") {
+                    delayEffects.filterValues { it > 0 }.forEach { (id, v) -> put(id.toString(), v) }
+                }
+            }
+        }
     }.toString()
 
     /** 排序条目数组（uid = 数组下标）；只在真的有人订阅时才构造（见 collectInjections）。 */

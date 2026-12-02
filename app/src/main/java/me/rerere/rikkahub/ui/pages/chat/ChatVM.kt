@@ -99,7 +99,12 @@ class ChatVM(
             .first()
             .firstOrNull()
             ?.id
-    var chatListInitialized by mutableStateOf(false) // 聊天列表是否已经滚动到底部
+    var chatListInitialized by mutableStateOf(false)
+    var conversationInitialized by mutableStateOf(false)
+        private set
+    var scrollToBottomRequestId by mutableStateOf(0)
+        private set
+    fun requestScrollToBottom() { scrollToBottomRequestId++ } // 聊天列表是否已经滚动到底部
 
     // 聊天输入状态 - 保存在 ViewModel 中避免 TransactionTooLargeException
     val inputState = ChatInputState()
@@ -135,7 +140,11 @@ class ChatVM(
 
         // 初始化对话
         viewModelScope.launch {
-            chatService.initializeConversation(_conversationId)
+            try {
+                chatService.initializeConversation(_conversationId)
+            } finally {
+                conversationInitialized = true
+            }
         }
 
         // 记住对话ID, 方便下次启动恢复
@@ -394,8 +403,12 @@ class ChatVM(
         }
     }
 
-    suspend fun forkMessage(message: UIMessage): Conversation {
-        return chatService.forkConversationAtMessage(_conversationId, message.id)
+    suspend fun forkMessage(message: UIMessage, targetSwipeIndex: Int? = null): Conversation {
+        return chatService.forkConversationAtMessage(_conversationId, message.id, targetSwipeIndex)
+    }
+
+    suspend fun selectMessageSwipeByIndex(messageIndex: Int, swipeIndex: Int): Boolean {
+        return chatService.selectMessageSwipeByIndex(_conversationId, messageIndex, swipeIndex)
     }
 
     fun deleteMessage(message: UIMessage) {

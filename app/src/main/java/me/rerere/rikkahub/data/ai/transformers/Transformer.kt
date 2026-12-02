@@ -162,6 +162,7 @@ suspend fun List<UIMessage>.onGenerationFinish(
     settings: Settings,
     conversationId: Uuid? = null,
     workspaceCwd: String? = null,
+    conversationModeInjectionIds: Set<Uuid> = emptySet(),
 ): List<UIMessage> {
     val ctx = TransformerContext(
         context = context,
@@ -170,6 +171,7 @@ suspend fun List<UIMessage>.onGenerationFinish(
         settings = settings,
         conversationId = conversationId,
         workspaceCwd = workspaceCwd,
+        conversationModeInjectionIds = conversationModeInjectionIds,
     )
     return transformers.fold(this) { acc, transformer ->
         if (transformer is OutputMessageTransformer) {

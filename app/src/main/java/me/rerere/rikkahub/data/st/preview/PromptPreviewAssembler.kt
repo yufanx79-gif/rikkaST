@@ -15,6 +15,7 @@ import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.export.StActivePresetConfig
 import me.rerere.rikkahub.data.export.parseActiveStPresetConfig
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.assembleMainPrompt
 import me.rerere.rikkahub.data.model.AuthorNotePosition
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.InjectionPosition
@@ -40,7 +41,7 @@ import kotlin.uuid.Uuid
  * - 完整检测全部 8 类生效的消息处理器（正则/脚本/EJS/MVU/SPreset/第三方扩展等）。
  */
 class PromptPreviewAssembler(
-    private val context: Context,
+    private val context: Context? = null,
 ) {
     suspend fun buildSnapshot(
         settings: Settings,
@@ -57,8 +58,8 @@ class PromptPreviewAssembler(
         // 1. 收集顶部已启用消息处理器
         val processors = collectActiveProcessors(settings, assistant, conversation, presetCfg)
 
-        // 2. 反查主预设中每个 ModeInjection.id 对应的原始 identifier（与 ExportSerializer.kt:516 完全一致）
-        val presetIdentifierById = buildPresetIdentifierLookup(settings.tavernPresets, primaryGroup)
+        // 2. 反查全部已启用预设组中每个 ModeInjection.id 对应的原始 identifier（多预设叠加完整去重，与 ExportSerializer.kt:516 一致）
+        val presetIdentifierById = buildPresetIdentifierLookup(settings.tavernPresets, activeGroupSet)
 
         // 3. 收集激活的 ModeInjection（严格对齐 PromptInjectionTransformer.kt:290-319）
         val allPromptInjectionIds = settings.promptInjections.map { it.id }.toSet()
@@ -77,9 +78,15 @@ class PromptPreviewAssembler(
                 val matchedId = item.id in activeModeIds
                 val matchedPreset = item.presetGroup != null && item.presetGroup in activeGroupSet
                 if (!matchedId && !matchedPreset) return@filter false
+                // 对齐 LIVE（PromptInjectionTransformer.kt:723）：按 normal 生成类型过滤 injection_trigger
+                if (item.triggers.isNotEmpty() &&
+                    me.rerere.rikkahub.data.model.GenerationType.NORMAL.value !in item.triggers
+                ) return@filter false
                 // 避免与 PresetMarker 重复展示 main / jailbreak
                 val ident = presetIdentifierById[item.id]
-                if (ident == "main" || ident == "jailbreak") return@filter false
+                if ((ident == "main" || ident == "jailbreak" || ident == "nsfw" || ident == "enhanceDefinitions") &&
+                    item.position != InjectionPosition.AT_DEPTH
+                ) return@filter false
                 true
             }
 
@@ -323,27 +330,41 @@ class PromptPreviewAssembler(
                 }
 
             val emittedMarkers = HashSet<String>()
-            val effectiveOrder = orderedSlots + ST_BUILTIN_MARKERS.filterNot { it in orderedSlots }
+            val effectiveOrder = buildList {
+                if ("main" !in orderedSlots) add("main")
+                addAll(orderedSlots)
+                addAll(ST_BUILTIN_MARKERS.filterNot { it in orderedSlots || it == "main" })
+            }
             for (marker in effectiveOrder) {
                 if (!emittedMarkers.add(marker)) continue
-                if (marker in presetCfg.disabledMarkers) continue
+                val isDisabled = marker in presetCfg.disabledMarkers
+                if (isDisabled && marker != "main") continue
                 when (marker) {
                     "main" -> {
-                        val rawMain = presetCfg.mainPromptContent?.takeIf { it.isNotBlank() } ?: assistant.systemPrompt
-                        add(
-                            PromptPreviewBlock(
-                                key = "marker_main",
-                                origin = PromptSlotOrigin.PresetMarker(primaryGroup.orEmpty(), "main"),
-                                categoryLabel = "预设",
-                                title = "主系统提示词 (main)",
-                                role = MessageRole.SYSTEM,
-                                plainBodyPreview = lightweightMacroPreview(PlainBodyPreviewExtractor.extract(rawMain), charName, userName).ifBlank { "默认系统提示词" },
-                                position = InjectionPosition.BEFORE_SYSTEM_PROMPT,
-                                injectDepth = null,
-                                priority = null,
-                                draggable = primaryGroup != null,
+                        if (!isDisabled) {
+                            val rawMain = if (assistant.tavernData != null) {
+                                assistant.assembleMainPrompt(
+                                    forbidOverrides = presetCfg.forbidOverridesMain,
+                                    presetMainPrompt = presetCfg.mainPromptContent,
+                                ).ifBlank { assistant.systemPrompt }
+                            } else {
+                                presetCfg.mainPromptContent?.takeIf { it.isNotBlank() } ?: assistant.systemPrompt
+                            }
+                            add(
+                                PromptPreviewBlock(
+                                    key = "marker_main",
+                                    origin = PromptSlotOrigin.PresetMarker(primaryGroup.orEmpty(), "main"),
+                                    categoryLabel = "预设",
+                                    title = "主系统提示词 (main)",
+                                    role = presetCfg.mainPromptRole,
+                                    plainBodyPreview = lightweightMacroPreview(PlainBodyPreviewExtractor.extract(rawMain), charName, userName).ifBlank { "默认系统提示词" },
+                                    position = InjectionPosition.BEFORE_SYSTEM_PROMPT,
+                                    injectDepth = null,
+                                    priority = null,
+                                    draggable = primaryGroup != null,
+                                )
                             )
-                        )
+                        }
                         // AFTER_SYSTEM_PROMPT 相对条目
                         relativeModes.filter { it.position == InjectionPosition.AFTER_SYSTEM_PROMPT }
                             .sortedWith(modeComparator())
@@ -370,6 +391,20 @@ class PromptPreviewAssembler(
                         }
                     }
                     "worldInfoBefore" -> {
+                        add(
+                            PromptPreviewBlock(
+                                key = "marker_worldInfoBefore",
+                                origin = PromptSlotOrigin.PresetMarker(primaryGroup.orEmpty(), "worldInfoBefore"),
+                                categoryLabel = "世界书槽位",
+                                title = "世界书 · 角色前 (worldInfoBefore)",
+                                role = MessageRole.SYSTEM,
+                                plainBodyPreview = "按此槽位顺序插入所有 BEFORE_CHARACTER 世界书词条（支持跨区拖动）",
+                                position = InjectionPosition.BEFORE_CHARACTER,
+                                injectDepth = null,
+                                priority = null,
+                                draggable = primaryGroup != null,
+                            )
+                        )
                         relativeLores.filter { it.third.first.position == InjectionPosition.BEFORE_CHARACTER || it.third.first.position == InjectionPosition.AFTER_SYSTEM_PROMPT }
                             .sortedBy { it.third.first.priority }
                             .forEach { (bookId, bookName, pair) ->
@@ -458,6 +493,20 @@ class PromptPreviewAssembler(
                         }
                     }
                     "worldInfoAfter" -> {
+                        add(
+                            PromptPreviewBlock(
+                                key = "marker_worldInfoAfter",
+                                origin = PromptSlotOrigin.PresetMarker(primaryGroup.orEmpty(), "worldInfoAfter"),
+                                categoryLabel = "世界书槽位",
+                                title = "世界书 · 角色后 (worldInfoAfter)",
+                                role = MessageRole.SYSTEM,
+                                plainBodyPreview = "按此槽位顺序插入所有 AFTER_CHARACTER 世界书词条（支持跨区拖动）",
+                                position = InjectionPosition.AFTER_CHARACTER,
+                                injectDepth = null,
+                                priority = null,
+                                draggable = primaryGroup != null,
+                            )
+                        )
                         relativeLores.filter {
                             it.third.first.position != InjectionPosition.BEFORE_CHARACTER &&
                                 it.third.first.position != InjectionPosition.AFTER_SYSTEM_PROMPT
@@ -549,7 +598,17 @@ class PromptPreviewAssembler(
                             }
                     }
                     "jailbreak" -> {
-                        val jb = presetCfg.jailbreakPromptContent.orEmpty()
+                        val hasEmbeddedPhi = me.rerere.rikkahub.data.ai.transformers.hasEmbeddedPhiInLorebooks(
+                            lorebooks = settings.lorebooks,
+                            effectiveLorebookIds = activeLorebookIds,
+                        )
+                        val jb = if (presetCfg.jailbreakIsAtDepth) "" else me.rerere.rikkahub.data.ai.resolveJailbreakSlotContent(
+                            presetJb = presetCfg.jailbreakPromptContent,
+                            cardPhi = assistant.tavernData?.postHistoryInstructions,
+                            forbidOverrides = presetCfg.forbidOverridesJailbreak,
+                            disabled = "jailbreak" in presetCfg.disabledMarkers,
+                            hasEmbeddedPhiInLorebook = hasEmbeddedPhi,
+                        ).orEmpty()
                         if (jb.isNotBlank()) {
                             add(
                                 PromptPreviewBlock(
@@ -557,47 +616,61 @@ class PromptPreviewAssembler(
                                     origin = PromptSlotOrigin.PresetMarker(primaryGroup.orEmpty(), "jailbreak"),
                                     categoryLabel = "预设",
                                     title = "破限/后置指令 (jailbreak)",
-                                    role = MessageRole.SYSTEM,
+                                    role = presetCfg.jailbreakPromptRole,
                                     position = InjectionPosition.AFTER_DIALOG,
                                     injectDepth = null,
                                     priority = null,
-                                    // 相对区锚定：能在 AFTER_DIALOG 区内调优先级，但不能跨区自由移动。
-                                    // 它仍然可以拖动，所以不能用 inactiveReason（那是「灰显 + 红字」的
-                                    // 未生效标记，会让用户误以为这条坏了）；提示放进正文预览里。
                                     draggable = primaryGroup != null,
                                     plainBodyPreview = lightweightMacroPreview(
                                         PlainBodyPreviewExtractor.extract(jb),
                                         charName,
                                         userName,
-                                    ) + "\n（可调整相对优先级；跨区位置由注入锚点决定）",
+                                    ),
                                 )
                             )
                         }
                     }
-                    // nsfw / enhanceDefinitions：SillyTavern 把它们算进 main 模板，预设 JSON 里
-                    // 通常没有同名 prompts 条目，发送链路也没有对应槽位。这里显式渲染成
-                    // 「锚定 · 不可拖动」，而不是让它们从面板上凭空消失——用户至少能知道
-                    // 这两个槽位存在、为什么拖不动，而不是以为面板漏了。
+                    // nsfw / enhanceDefinitions：已全量接入 12-Marker 统一 slotMap 与 prompt_order 自由排序；
+                    // 若已在深度区注入（IsAtDepth=true），跳过相对区避免重复展示，并保留预设自定义 role。
                     "nsfw", "enhanceDefinitions" -> {
+                        val isAtDepth = if (marker == "nsfw") {
+                            presetCfg.nsfwIsAtDepth
+                        } else {
+                            presetCfg.enhanceDefinitionsIsAtDepth
+                        }
+                        if (isAtDepth) continue
+                        val rawContent = if (marker == "nsfw") {
+                            presetCfg.nsfwPromptContent.orEmpty()
+                        } else {
+                            presetCfg.enhanceDefinitionsContent.orEmpty()
+                        }
+                        val slotRole = if (marker == "nsfw") {
+                            presetCfg.nsfwPromptRole
+                        } else {
+                            presetCfg.enhanceDefinitionsRole
+                        }
+                        val previewText = if (rawContent.isNotBlank()) {
+                            lightweightMacroPreview(PlainBodyPreviewExtractor.extract(rawContent), charName, userName)
+                        } else {
+                            "（当前预设未填写正文，仍可拖动调整槽位顺序）"
+                        }
                         add(
                             PromptPreviewBlock(
                                 key = "marker_$marker",
                                 origin = PromptSlotOrigin.PresetMarker(primaryGroup.orEmpty(), marker),
                                 categoryLabel = "预设",
                                 title = if (marker == "nsfw") {
-                                    "NSFW 开关槽位 (nsfw)"
+                                    "辅助/NSFW 提示 (nsfw)"
                                 } else {
                                     "角色定义增强 (enhanceDefinitions)"
                                 },
-                                role = MessageRole.SYSTEM,
-                                // 注意：被禁用的 marker 在上面的循环入口就 continue 掉了，
-                                // 走不到这里，所以不需要再判断 disabledMarkers。
-                                plainBodyPreview = "发送链路无独立槽位，内容随 main 模板一起下发",
+                                role = slotRole,
+                                plainBodyPreview = previewText,
                                 position = null,
                                 injectDepth = null,
                                 priority = null,
-                                draggable = false,
-                                inactiveReason = anchoredMarkerReason(marker),
+                                draggable = primaryGroup != null,
+                                inactiveReason = null,
                             )
                         )
                     }
@@ -673,22 +746,27 @@ class PromptPreviewAssembler(
         text.replace("{{char}}", charName, ignoreCase = true)
             .replace("{{user}}", userName, ignoreCase = true)
 
-    private fun buildPresetIdentifierLookup(rawPresetsJson: String, primaryGroup: String?): Map<Uuid, String> {
-        if (primaryGroup.isNullOrBlank() || rawPresetsJson.isBlank()) return emptyMap()
+    private fun buildPresetIdentifierLookup(rawPresetsJson: String, activeGroups: Set<String>): Map<Uuid, String> {
+        if (activeGroups.isEmpty() || rawPresetsJson.isBlank()) return emptyMap()
         return runCatching {
             val root = Json.parseToJsonElement(rawPresetsJson) as? JsonObject ?: return emptyMap()
-            val groupEl = root[primaryGroup] ?: return emptyMap()
-            val presetObj = when (groupEl) {
-                is JsonPrimitive -> Json.parseToJsonElement(groupEl.contentOrNull ?: return emptyMap()) as? JsonObject
-                is JsonObject -> groupEl
-                else -> null
-            } ?: return emptyMap()
-            val prompts = presetObj["prompts"] as? JsonArray ?: return emptyMap()
             buildMap {
-                for (el in prompts) {
-                    val ident = (el as? JsonObject)?.get("identifier")?.jsonPrimitive?.contentOrNull
-                    if (!ident.isNullOrBlank()) {
-                        put(PromptOrderSyncWriter.deterministicPresetEntryId(primaryGroup, ident), ident)
+                for (group in activeGroups) {
+                    if (group.isBlank()) continue
+                    val groupEl = root[group] ?: continue
+                    val presetObj = when (groupEl) {
+                        is JsonPrimitive -> runCatching {
+                            Json.parseToJsonElement(groupEl.contentOrNull ?: return@runCatching null) as? JsonObject
+                        }.getOrNull()
+                        is JsonObject -> groupEl
+                        else -> null
+                    } ?: continue
+                    val prompts = presetObj["prompts"] as? JsonArray ?: continue
+                    for (el in prompts) {
+                        val ident = (el as? JsonObject)?.get("identifier")?.jsonPrimitive?.contentOrNull
+                        if (!ident.isNullOrBlank()) {
+                            put(PromptOrderSyncWriter.deterministicPresetEntryId(group, ident), ident)
+                        }
                     }
                 }
             }
@@ -701,7 +779,7 @@ class PromptPreviewAssembler(
         conversation: Conversation,
         presetCfg: StActivePresetConfig,
     ): List<ActiveProcessorBadge> {
-        val installedExtensions = withContext(Dispatchers.IO) { listExtensions(context) }
+        val installedExtensions = withContext(Dispatchers.IO) { (context?.let { listExtensions(it) } ?: emptyList()) }
         return buildList {
         // 1) ST 正则脚本（全局 + 预设内嵌 + 角色卡内嵌）
         mergeActiveRegexScripts(settings, assistant, conversation.modeInjectionIds)

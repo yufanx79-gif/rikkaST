@@ -1,0 +1,329 @@
+/** rikkaST Unit 6 + Dim 8: panel-lite-bootstrap.js (<15KB) */
+(() => {
+  'use strict';
+  const root = typeof window !== 'undefined' ? window : globalThis;
+  root.__RIKKA_PANEL_MODE__ = true;
+  root.__RIKKA_PANEL_LITE__ = true;
+
+  let offscreenPaused = false;
+  const pausedRafMap = new Map();
+  let nextPausedRafId = -1;
+  const quiescentPendingEvents = new Set();
+
+  const origRaf = root.requestAnimationFrame ? root.requestAnimationFrame.bind(root) : null;
+  const origCancelRaf = root.cancelAnimationFrame ? root.cancelAnimationFrame.bind(root) : null;
+  if (origRaf && !root.__rikkaRafWrapped) {
+    root.__rikkaRafWrapped = true;
+    root.requestAnimationFrame = (cb) => {
+      if (offscreenPaused) {
+        const id = nextPausedRafId--;
+        pausedRafMap.set(id, cb);
+        return id;
+      }
+      return origRaf(cb);
+    };
+    if (origCancelRaf) {
+      root.cancelAnimationFrame = (id) => {
+        if (typeof id === 'number' && id < 0) { pausedRafMap.delete(id); return; }
+        return origCancelRaf(id);
+      };
+    }
+  }
+
+  const origSetInterval = root.setInterval ? root.setInterval.bind(root) : null;
+  if (origSetInterval && !root.__rikkaIntervalQuiescentWrapped) {
+    root.__rikkaIntervalQuiescentWrapped = true;
+    root.setInterval = (fn, delay, ...args) => {
+      if (typeof fn === 'function') {
+        return origSetInterval(() => { if (!offscreenPaused) return fn(...args); }, delay);
+      }
+      return origSetInterval(fn, delay, ...args);
+    };
+  }
+
+  root.__rikkaQueueQuiescentEvent = (evName) => {
+    if (offscreenPaused && evName) { quiescentPendingEvents.add(String(evName)); return true; }
+    return false;
+  };
+
+  root.__rikkaPauseOffscreen = () => {
+    try {
+      offscreenPaused = true;
+      root.__rikkaIsQuiescent = true;
+      if (document.documentElement) document.documentElement.classList.add('rikka-quiescent');
+    } catch (_) {}
+  };
+
+  root.__rikkaResumeOffscreen = () => {
+    try {
+      offscreenPaused = false;
+      root.__rikkaIsQuiescent = false;
+      if (document.documentElement) document.documentElement.classList.remove('rikka-quiescent');
+      if (origRaf && pausedRafMap.size > 0) {
+        const pending = Array.from(pausedRafMap.values());
+        pausedRafMap.clear();
+        pending.forEach((cb) => { try { origRaf(cb); } catch (_) {} });
+      }
+      if (quiescentPendingEvents.size > 0) {
+        const list = Array.from(quiescentPendingEvents);
+        quiescentPendingEvents.clear();
+        for (const ev of list) { try { root.dispatchEvent(new Event(ev)); } catch (_) {} }
+      }
+      try { root.dispatchEvent(new Event('rikka-quiescent-resumed')); } catch (_) {}
+    } catch (_) {}
+  };
+
+  root.__rikkaSetGpuReduction = (enabled) => {
+    try {
+      const existing = document.getElementById('rikka-gpu-reduction');
+      if (enabled && !existing) {
+        const st = document.createElement('style');
+        st.id = 'rikka-gpu-reduction';
+        st.textContent = '*{backdrop-filter:none !important;-webkit-backdrop-filter:none !important;box-shadow:none !important;text-shadow:none !important;}';
+        (document.head || document.documentElement).appendChild(st);
+      } else if (!enabled && existing && existing.parentNode) {
+        existing.parentNode.removeChild(existing);
+      }
+    } catch (_) {}
+  };
+
+  let lastReportedHeight = 0, lastMountedHtml = '', resizeObserver = null, mutationObserver = null;
+  const getScope = () => document.getElementById('rikka-panel-root') || document.body;
+
+  function measureHeight() {
+    try {
+      const c = getScope();
+      const h = Math.ceil(Math.max(c ? c.scrollHeight : 0, document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0));
+      return h > 0 ? h : 0;
+    } catch (_) { return 0; }
+  }
+
+  function reportHeightIfChanged(force) {
+    if (offscreenPaused && !force) return;
+    const h = measureHeight();
+    if (h > 0 && (force || Math.abs(h - lastReportedHeight) >= 2)) {
+      lastReportedHeight = h;
+      try { if (root.RikkaPanel && typeof root.RikkaPanel.panelResize === 'function') root.RikkaPanel.panelResize(h); } catch (_) {}
+    }
+  }
+
+  function executeInlineScripts(container) {
+    for (const oldScript of Array.from(container.querySelectorAll('script'))) {
+      const next = document.createElement('script');
+      for (const attr of Array.from(oldScript.attributes || [])) next.setAttribute(attr.name, attr.value);
+      next.textContent = oldScript.textContent || '';
+      if (oldScript.parentNode) oldScript.parentNode.replaceChild(next, oldScript);
+    }
+  }
+
+  root.__rikkaPanelMount = (html, reason) => {
+    try {
+      const nextHtml = String(html || '');
+      if (nextHtml === lastMountedHtml && reason !== 'force') return;
+      const container = getScope();
+      if (!container) return;
+      lastMountedHtml = nextHtml;
+      container.innerHTML = nextHtml;
+      executeInlineScripts(container);
+
+      if (typeof ResizeObserver === 'function' && !resizeObserver) {
+        resizeObserver = new ResizeObserver(() => reportHeightIfChanged(false));
+        resizeObserver.observe(container);
+      }
+      let mutRafScheduled = false;
+      const scheduleMeasure = () => {
+        if (offscreenPaused || mutRafScheduled) return;
+        mutRafScheduled = true;
+        const run = () => { mutRafScheduled = false; reportHeightIfChanged(false); };
+        if (origRaf) origRaf(run); else setTimeout(run, 16);
+      };
+      if (typeof MutationObserver === 'function' && !mutationObserver) {
+        mutationObserver = new MutationObserver(scheduleMeasure);
+        mutationObserver.observe(container, { childList: true, subtree: true, attributes: true });
+      }
+
+      const key = (root.RikkaPanel && typeof root.RikkaPanel.getPendingKey === 'function')
+        ? String(root.RikkaPanel.getPendingKey() || 'panel-lite') : 'panel-lite';
+      const emitReady = () => {
+        const h = measureHeight();
+        lastReportedHeight = h;
+        if (root.RikkaPanel && typeof root.RikkaPanel.onRenderReady === 'function') root.RikkaPanel.onRenderReady(key, h);
+        if (typeof root.__rikkaReportZones === 'function') root.__rikkaReportZones();
+        root.__rikkaPanelAwaitSettled();
+      };
+      const pendingImgs = Array.from(container.querySelectorAll ? container.querySelectorAll('img') : []).filter((img) => !img.complete);
+      if (pendingImgs.length === 0) {
+        emitReady();
+      } else {
+        let done = false, remaining = pendingImgs.length;
+        const finish = () => { if (!done) { done = true; emitReady(); } };
+        const timer = setTimeout(finish, 2500);
+        const onOne = () => { if (--remaining <= 0) { clearTimeout(timer); finish(); } };
+        pendingImgs.forEach((img) => { img.addEventListener('load', onOne, { once: true }); img.addEventListener('error', onOne, { once: true }); });
+      }
+    } catch (err) {
+      try { if (root.RikkaPanel && typeof root.RikkaPanel.onPanelError === 'function') root.RikkaPanel.onPanelError(String(err && err.message ? err.message : err)); } catch (_) {}
+    }
+  };
+
+  root.__rikkaPanelReset = () => {
+    try {
+      const c = document.getElementById('rikka-panel-root');
+      if (c) c.innerHTML = '';
+      lastMountedHtml = '';
+      lastReportedHeight = 0;
+    } catch (_) {}
+  };
+
+  root.__rikkaPanelAwaitSettled = () => {
+    try {
+      const notify = () => {
+        reportHeightIfChanged(true);
+        try { if (root.RikkaPanel && typeof root.RikkaPanel.onPanelResourcesSettled === 'function') root.RikkaPanel.onPanelResourcesSettled(false); } catch (_) {}
+      };
+      if (origRaf) origRaf(() => origRaf(notify)); else setTimeout(notify, 16);
+    } catch (_) {}
+  };
+
+  // 内层纵向滚动区上报（与 runtime.js onInnerVScrollZones 同协议）
+  (() => {
+    let cands = [], zRaf = 0, zScan = 0, lastZ = '';
+    const q = (v) => Math.round(v * 10) / 10;
+    function reportZones() {
+      zRaf = 0;
+      if (offscreenPaused) return;
+      const b = root.RikkaPanel;
+      if (!b || typeof b.onInnerVScrollZones !== 'function') return;
+      const z = [];
+      for (const n of cands) {
+        if (!n || !n.isConnected) continue;
+        const h = n.clientHeight, sh = n.scrollHeight;
+        if (sh <= h + 2) continue;
+        const r = n.getBoundingClientRect ? n.getBoundingClientRect() : null;
+        if (!r || r.width <= 0 || r.height <= 0) continue;
+        z.push([q(r.left), q(r.top), q(r.right), q(r.bottom), n.scrollTop > 1 ? 1 : 0, (n.scrollTop + h < sh - 1) ? 1 : 0]);
+      }
+      const json = JSON.stringify({ vw: root.innerWidth || 0, z });
+      if (json === lastZ) return;
+      lastZ = json;
+      try { b.onInnerVScrollZones(json); } catch (_) {}
+    }
+    function scanZones() {
+      zScan = 0;
+      const out = [];
+      try {
+        const sc = getScope();
+        const nodes = sc && sc.querySelectorAll ? sc.querySelectorAll('*') : [];
+        const getCS = typeof root.getComputedStyle === 'function' ? root.getComputedStyle : null;
+        for (const n of nodes) {
+          try {
+            const oy = getCS ? getCS(n).overflowY : '';
+            if ((oy === 'auto' || oy === 'scroll') && n.scrollHeight > n.clientHeight + 2) out.push(n);
+          } catch (_) {}
+        }
+      } catch (_) {}
+      cands = out;
+      reportZones();
+    }
+    const schedR = () => { if (!zRaf) { if (origRaf) zRaf = origRaf(reportZones); else reportZones(); } };
+    const schedS = () => { if (!zScan) zScan = setTimeout(scanZones, 250); };
+    try {
+      document.addEventListener('scroll', schedR, true);
+      document.addEventListener('touchstart', () => { lastZ = ''; reportZones(); }, { capture: true, passive: true });
+      if (typeof root.addEventListener === 'function') root.addEventListener('resize', schedS);
+    } catch (_) {}
+    root.__rikkaReportZones = scanZones;
+  })();
+
+  // 轻量脱水/复水与唤醒点击补发
+  const DID = 'data-rikka-did';
+  const didOf = (el) => (el && el.getAttribute && el.getAttribute(DID)) || '';
+  root.__rikkaDehydratePanel = () => {
+    try {
+      const sc = getScope();
+      if (!sc) return '';
+      const all = sc.querySelectorAll ? sc.querySelectorAll('*') : [];
+      const lim = Math.min(all.length, 300);
+      for (let i = 0; i < lim; i++) {
+        const el = all[i];
+        if (el && el.getAttribute && !el.getAttribute(DID)) el.setAttribute(DID, 'l:' + (el.tagName || '').toLowerCase() + ':' + i);
+      }
+      const details = Array.from(sc.querySelectorAll('details') || []).map((d, idx) => ({ idx, id: didOf(d), open: !!d.open }));
+      const inputs = Array.from(sc.querySelectorAll('input, textarea, select') || []).map((el, idx) => {
+        const tag = (el.tagName || '').toLowerCase();
+        if (tag === 'select') return { idx, id: didOf(el), tag, selectedIndex: el.selectedIndex, value: el.value };
+        if (tag === 'input' && (el.type === 'checkbox' || el.type === 'radio')) return { idx, id: didOf(el), tag, type: el.type, checked: !!el.checked };
+        return { idx, id: didOf(el), tag, value: el.value || '' };
+      });
+      const scrolls = [], actives = [];
+      for (let i = 0; i < lim; i++) {
+        const el = all[i];
+        if (el.scrollTop > 0 || el.scrollLeft > 0) scrolls.push({ idx: i, id: didOf(el), top: el.scrollTop | 0, left: el.scrollLeft | 0 });
+        if ((el.classList && el.classList.contains('active')) || (el.getAttribute && (el.getAttribute('aria-selected') === 'true' || el.getAttribute('data-active') === 'true'))) {
+          actives.push({ idx: i, id: didOf(el) });
+        }
+      }
+      return JSON.stringify({ state: { details, inputs, scrolls, actives }, html: sc.innerHTML || '' });
+    } catch (_) { return ''; }
+  };
+  root.__rikkaHydrateState = (stateJson) => {
+    try {
+      if (!stateJson) return false;
+      const st = typeof stateJson === 'string' ? JSON.parse(stateJson) : stateJson;
+      if (!st || typeof st !== 'object') return false;
+      const sc = getScope();
+      if (!sc) return false;
+      const byId = (id, idx, list) => {
+        if (id && sc.querySelector) {
+          try {
+            const esc = (root.CSS && typeof root.CSS.escape === 'function')
+              ? root.CSS.escape(String(id))
+              : String(id).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+            const hit = sc.querySelector('[' + DID + '="' + esc + '"]');
+            if (hit) return hit;
+          } catch (_) {}
+        }
+        return list && typeof idx === 'number' ? list[idx] : null;
+      };
+      const dEls = sc.querySelectorAll('details') || [];
+      (st.details || []).forEach((it, i) => { const el = byId(it && it.id, it && it.idx != null ? it.idx : i, dEls); if (el) el.open = !!(it && it.open); });
+      const iEls = sc.querySelectorAll('input, textarea, select') || [];
+      (st.inputs || []).forEach((it, i) => {
+        const el = byId(it && it.id, it && it.idx != null ? it.idx : i, iEls);
+        if (!el) return;
+        if (it.tag === 'select') { if (typeof it.selectedIndex === 'number') el.selectedIndex = it.selectedIndex; else if (it.value != null) el.value = it.value; }
+        else if (it.type === 'checkbox' || it.type === 'radio') el.checked = !!it.checked;
+        else if (it.value != null) el.value = it.value;
+      });
+      const all = sc.querySelectorAll('*') || [];
+      (st.scrolls || []).forEach((it) => { const el = byId(it && it.id, it && it.idx, all); if (el) { el.scrollTop = it.top || 0; el.scrollLeft = it.left || 0; } });
+      (st.actives || []).forEach((it) => { const el = byId(it && it.id, it && it.idx, all); if (el && el.classList) el.classList.add('active'); });
+      return true;
+    } catch (_) { return false; }
+  };
+  root.__rikkaReplayClick = (x, y) => {
+    try {
+      if (typeof document.elementFromPoint !== 'function') return false;
+      const el = document.elementFromPoint(Number(x) || 0, Number(y) || 0);
+      if (el && typeof el.click === 'function') { el.click(); return true; }
+      return false;
+    } catch (_) { return false; }
+  };
+
+  function boot() {
+    try {
+      if (root.RikkaPanel && typeof root.RikkaPanel.onPanelRuntimeReady === 'function') root.RikkaPanel.onPanelRuntimeReady();
+      if (root.RikkaPanel && typeof root.RikkaPanel.getPendingHtml === 'function') {
+        const pending = root.RikkaPanel.getPendingHtml();
+        if (pending && String(pending).trim().length > 0) root.__rikkaPanelMount(pending, 'boot');
+      }
+    } catch (err) {
+      try { if (root.RikkaPanel && typeof root.RikkaPanel.onPanelError === 'function') root.RikkaPanel.onPanelError(String(err && err.message ? err.message : err)); } catch (_) {}
+    }
+  }
+
+  if (typeof document !== 'undefined') {
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
+    else boot();
+  }
+})();

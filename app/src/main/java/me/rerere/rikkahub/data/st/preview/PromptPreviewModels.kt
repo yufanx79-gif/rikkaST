@@ -35,27 +35,15 @@ val ST_BUILTIN_MARKERS: List<String> = listOf(
  *
  * 面板据此把条目显示为「锚定 · 不可拖动」，避免 UI 承诺超过引擎能力。
  */
-val ST_ANCHORED_MARKERS: Set<String> = setOf(
-    "enhanceDefinitions",
-    "nsfw",
-)
+val ST_ANCHORED_MARKERS: Set<String> = emptySet()
 
 /**
- * 相对区锚定的 marker：可以拖动，但只能在所属相对区内换序，无法跨区自由移动。
+ * 全部 12 个标准 SillyTavern marker 均已打通统一 slotMap 与双向 prompt_order 排序。
  */
-val ST_RELATIVE_ANCHORED_MARKERS: Set<String> = setOf(
-    "worldInfoBefore",
-    "worldInfoAfter",
-    "jailbreak",
-)
+val ST_RELATIVE_ANCHORED_MARKERS: Set<String> = emptySet()
 
-/** 面板上用于解释「为什么这一条拖不动」的文案 */
-fun anchoredMarkerReason(identifier: String): String? = when (identifier) {
-    in ST_ANCHORED_MARKERS -> "该槽位在发送链路中无对应实现，拖动不会改变顺序"
-    "worldInfoBefore", "worldInfoAfter" -> "世界书位置由注入锚点决定，只能在相对区内换序"
-    "jailbreak" -> "破限指令由注入锚定，只能调整相对优先级"
-    else -> null
-}
+/** 面板上用于解释「为什么这一条拖不动」的文案（12-marker 全量打通后均返回 null） */
+fun anchoredMarkerReason(identifier: String): String? = null
 
 /**
  * 每一块预览条目的精确溯源坐标，用于点击“保存”时 100% 可逆回写配置。

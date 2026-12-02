@@ -2,6 +2,7 @@ package me.rerere.rikkahub.utils
 
 import org.apache.commons.text.StringEscapeUtils
 import java.net.URLDecoder
+import java.net.URLConnection
 import java.net.URLEncoder
 import kotlin.io.encoding.Base64
 import kotlin.io.encoding.ExperimentalEncodingApi
@@ -150,4 +151,11 @@ fun String.removeBracketedContent(): String? {
     val pattern = """\([^)]*?\)|（[^）]*?）""".toRegex()
     val result = pattern.replace(this, "").trim()
     return result.ifBlank { null }
+}
+
+fun guessMimeTypeFromFileName(fileName: String): String {
+    val ext = fileName.substringAfterLast('/').substringAfterLast('.', "").filter { it.isLetterOrDigit() }
+    return ext.takeIf { it.isNotEmpty() }
+        ?.let { URLConnection.guessContentTypeFromName("file.${it.lowercase()}") }
+        ?: "application/octet-stream"
 }

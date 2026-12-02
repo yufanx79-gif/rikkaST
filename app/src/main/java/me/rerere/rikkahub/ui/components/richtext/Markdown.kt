@@ -232,7 +232,7 @@ private fun ASTNode.containsHtml(): Boolean {
     return children.any { it.containsHtml() }
 }
 
-private val markdownParseCache = object : LruCache<String, MarkdownParseResult>(512 * 1024) {
+private val markdownParseCache = object : LruCache<String, MarkdownParseResult>(2 * 1024 * 1024) {
     override fun sizeOf(key: String, value: MarkdownParseResult): Int = key.length.coerceAtLeast(1)
 }
 private val LocalMarkdownQuoteColor = staticCompositionLocalOf<Color?> { null }
@@ -306,6 +306,15 @@ fun MarkdownBlock(
     onClickCitation: (String) -> Unit = {}
 ) {
     val settings = LocalSettings.current.displaySetting
+    if (settings.enableRichTextEngine) {
+        BetterTextMarkdownBlock(
+            content = content,
+            modifier = modifier,
+            style = style,
+            enableLatexRendering = settings.enableLatexRendering,
+        )
+        return
+    }
     val darkMode = LocalDarkMode.current
     val quoteColorHex = if (settings.enableTextColor) {
         settings.quoteColor.ifBlank { if (darkMode) "#E18A24" else "#C7731E" }
@@ -315,7 +324,15 @@ fun MarkdownBlock(
     }
 
     // 先解析原始 content（走 LRU 缓存），避免纯文本因引号着色注入 <span> 被强行拖入 MarkdownNew + Jsoup 双重解析
-    var (data, setData) = remember { mutableStateOf(parseMarkdown(content)) }
+    var (data, setData) = remember {
+        val cached = markdownParseCache.get(content)
+        val initial = if (me.rerere.rikkahub.ui.components.message.ChatPerfPolicies.shouldParseMarkdownSync(content.length, cached != null)) {
+            cached ?: parseMarkdown(content)
+        } else {
+            MarkdownParseResult("", parser.buildMarkdownTreeFromString(""), false)
+        }
+        mutableStateOf(initial)
+    }
 
     // 监听内容变化，重新解析AST树
     // 这里在后台线程解析AST树, 防止频繁更新的时候掉帧

@@ -33,6 +33,8 @@ import { normalizeStCharacter } from './character-shape.js';
 import { power_user as stCompatPowerUser } from './st-compat/power-user.js';
 // [v236 R1] ST `#chat` 楼层 DOM 桩（updateMessageBlock / addCopyToCodeBlocks / appendMediaToMessage）
 import * as chatDom from './st-compat/chat-dom.js';
+import * as stCompatTokenizers from './st-compat/tokenizers.js';
+import * as stCompatReasoning from './st-compat/reasoning.js';
 import { MessageFormatter, formatting_stage } from './st-compat/message-formatter.js';
 import { accountStorage } from './st-compat/util/AccountStorage.js';
 import { ChatCompletionService } from './st-compat/custom-request.js';
@@ -41,6 +43,8 @@ import { ChatCompletionService } from './st-compat/custom-request.js';
 // 必须与 chatCompletionSettingsStub 保持同一份数据，否则「两处模型名不一致」——
 // 这正是旧实现「面板显示未知模型、而 getChatCompletionModel 却返回另一值」的来源。
 import { oai_settings as stCompatOaiSettings } from './st-compat/openai.js';
+import { timestampToMoment as stCompatTimestampToMoment } from './st-compat/utils.js';
+import { QuickReplyApi as stCompatQuickReplyApiClass, quickReplyApi as stCompatQuickReplyApi } from './st-compat/extensions/quick-reply/index.js';
 
 // ---------------------------------------------------------------- ESM 库（zod / yaml）
 import * as zodModule from './vendor/lib/zod.esm.js';
@@ -742,6 +746,117 @@ const LOG_PREFIX = '[RikkaTavern]';
                 if (p === '/api/rikkahub/v1/models') return handleNativeImageModels();
                 if (p.indexOf('/api/sd/comfy/') === 0) return handleComfyProxyFetch(rawUrl, url, options, p);
                 if (p.indexOf('/api/plugins/') === 0 || p.indexOf('/api/host/') === 0 || p === '/health') return handleNodePluginRequest(url, options, p);
+                if (p === '/api/backends/chat-completions/models' || p === '/api/openai/models') {
+                    let models = [];
+                    try { models = JSON.parse(callBridge('getModelListJson') || '[]'); } catch (_e) { models = []; }
+                    if (!Array.isArray(models)) models = [];
+                    return Promise.resolve(jsonResponse({ data: models, models }, 200));
+                }
+                if (p === '/api/chats/get' || p === '/api/chats/group/get') {
+                    let chatArr = [];
+                    try { chatArr = JSON.parse(callBridge('getChatJson') || '[]'); } catch (_e) { chatArr = []; }
+                    return Promise.resolve(jsonResponse(Array.isArray(chatArr) ? chatArr : [], 200));
+                }
+                if ((p === '/api/chats/save' || p === '/api/chats/group/save') && method === 'POST') {
+                    return readBody(url, options).then((bodyStr) => {
+                        try {
+                            let req = null;
+                            if (bodyStr) {
+                                try { req = JSON.parse(bodyStr); } catch (_e) { req = null; }
+                            }
+                            if (typeof state !== 'undefined' && Array.isArray(state.chat) && state.chat.length === 0 && typeof pullChat === 'function') {
+                                pullChat(true);
+                            }
+                            if (req && Array.isArray(req.chat) && typeof state !== 'undefined' && Array.isArray(state.chat)) {
+                                let incoming = req.chat;
+                                if (incoming.length > 0 && incoming[0] && typeof incoming[0] === 'object' && incoming[0].chat_metadata && typeof incoming[0].chat_metadata === 'object') {
+                                    state.chatMetadata = Object.assign(state.chatMetadata || {}, incoming[0].chat_metadata);
+                                    incoming = incoming.slice(1);
+                                }
+                                if (incoming.length === state.chat.length) {
+                                    for (let i = 0; i < incoming.length; i++) {
+                                        const src = incoming[i];
+                                        const dst = state.chat[i];
+                                        if (!src || typeof src !== 'object' || !dst || typeof dst !== 'object') continue;
+                                        if (src.mes !== undefined) dst.mes = src.mes;
+                                        if (Array.isArray(src.swipes)) dst.swipes = src.swipes.slice();
+                                        if (typeof src.swipe_id === 'number') dst.swipe_id = src.swipe_id;
+                                        if (src.is_system !== undefined) dst.is_system = !!src.is_system;
+                                        if (src.name !== undefined) dst.name = src.name;
+                                        if (Array.isArray(src.variables)) dst.variables = src.variables;
+                                    }
+                                }
+                            }
+                            if (typeof tChat !== 'undefined') clearTimeout(tChat);
+                            if (typeof pushMessageVars === 'function') pushMessageVars();
+                            if (typeof pushChatContent === 'function') pushChatContent();
+                            if (typeof pushChatVars === 'function') pushChatVars();
+                        } catch (_e) { /* noop */ }
+                        return jsonResponse({ ok: true, result: 'ok' }, 200);
+                    });
+                }
+                if (p === '/api/groups/all') {
+                    const groupsList = (typeof stCtx !== 'undefined' && Array.isArray(stCtx.groups)) ? stCtx.groups : [];
+                    return Promise.resolve(jsonResponse(groupsList, 200));
+                }
+                if (p === '/api/settings/get') {
+                    let settingsObj = {};
+                    try { settingsObj = JSON.parse(callBridge('getSettingsJson') || '{}'); } catch (_e) { settingsObj = {}; }
+                    return Promise.resolve(jsonResponse({ settings: JSON.stringify(settingsObj), ...settingsObj }, 200));
+                }
+                if (p === '/api/worldinfo/get' && method === 'POST') {
+                    return readBody(url, options).then((bodyStr) => {
+                        let req = {};
+                        try { req = JSON.parse(bodyStr || '{}'); } catch (_e) { req = {}; }
+                        let wb = { entries: {} };
+                        try {
+                            const raw = callBridge('getLorebookJson', String(req.name || ''));
+                            if (raw) wb = JSON.parse(raw);
+                        } catch (_e) { wb = { entries: {} }; }
+                        return jsonResponse(wb || { entries: {} }, 200);
+                    });
+                }
+                if (p === '/api/extensions/version') {
+                    return Promise.resolve(jsonResponse({
+                        currentBranchName: 'main',
+                        currentCommitHash: 'rikkaST',
+                        isUpToDate: true,
+                    }, 200));
+                }
+                if (p === '/api/users/me') {
+                    const userName = (typeof state !== 'undefined' && state.userName) ? state.userName : 'User';
+                    return Promise.resolve(jsonResponse({ handle: 'default-user', name: userName, admin: true }, 200));
+                }
+                if (p === '/api/secrets') {
+                    // 安全铁律：绝不向插件暴露任何真实 API Key，严格返回只读空对象
+                    return Promise.resolve(jsonResponse({}, 200));
+                }
+                if ((p === '/api/tokenizers/claude/encode' || p === '/api/tokenizers/openai/encode' || /^\/api\/tokenizers\/[^/]+\/encode$/.test(p)) && method === 'POST') {
+                    return readBody(url, options).then((bodyStr) => {
+                        let req = {};
+                        try { req = JSON.parse(bodyStr || '{}'); } catch (_e) { req = {}; }
+                        const text = String(req.text || '');
+                        if (!text) return jsonResponse({ ids: [], count: 0 }, 200);
+                        const tokType = p.split('/')[3] || 'openai';
+                        const rawChunks = stCompatTokenizers.getTextTokens(tokType, text) || [];
+                        const estCount = Math.max(1, Number(stCompatTokenizers.getTokenCount(text)) || rawChunks.length || 1);
+                        const ids = new Array(estCount);
+                        for (let i = 0; i < estCount; i++) {
+                            const chunk = rawChunks[i];
+                            if (typeof chunk === 'number' && Number.isSafeInteger(chunk) && chunk >= 0) {
+                                ids[i] = chunk;
+                            } else {
+                                const s = String(chunk ?? i);
+                                let h = 2166136261 >>> 0;
+                                for (let j = 0; j < s.length; j++) {
+                                    h = Math.imul(h ^ s.charCodeAt(j), 16777619) >>> 0;
+                                }
+                                ids[i] = h & 0x7fffffff;
+                            }
+                        }
+                        return jsonResponse({ ids, count: ids.length }, 200);
+                    });
+                }
             } catch (e) {
                 callBridge('log', 'warn', '[a1] fetch patch error: ' + String(e && e.message || e));
             }
@@ -1671,6 +1786,16 @@ function pushPromptTogglesToPreset() {
             return Object.assign({}, bucket, { order: patchList(bucket.order) });
         });
     }
+    if (Array.isArray(next.prompts)) {
+        next.prompts = next.prompts.map((el) => {
+            if (!el || typeof el !== 'object') return el;
+            const ident = el.identifier != null ? el.identifier : el.id;
+            if (typeof ident !== 'string' || !(ident in changed)) return el;
+            if ((el.enabled !== false) === changed[ident]) return el;
+            patched++;
+            return Object.assign({}, el, { enabled: changed[ident] });
+        });
+    }
     if (patched === 0) return false;
 
     // buildTavernPresetJson 为了 getPreset(name) 匹配会临时补一个 name 字段；
@@ -1858,6 +1983,9 @@ function substituteParamsWithMacros(text, name1, name2, original, group) {
     } catch (_e) { /* noop */ }
     if (!out.includes('{{')) return out;
     try {
+        const macroNonce = (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function')
+            ? crypto.randomUUID()
+            : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
         out = out.replace(/\{\{\s*([\w.-]+)\s*\}\}/g, (m, name) => {
             const lower = String(name).toLowerCase();
             if (lower === 'lastmessageid') {
@@ -1886,7 +2014,8 @@ function substituteParamsWithMacros(text, name1, name2, original, group) {
                 try {
                     const entry = stMacroRegistry.get(name) ?? stMacroRegistry.get(lower);
                     const fn = (entry && typeof entry === 'object' && 'fn' in entry) ? entry.fn : entry;
-                    return typeof fn === 'function' ? String(fn()) : String(fn ?? '');
+                    const res = typeof fn === 'function' ? fn(macroNonce) : fn;
+                    return res == null ? '' : String(res);
                 } catch (_e) { return m; }
             }
             return m;
@@ -2010,7 +2139,7 @@ function stUpdateMessageBlock(messageId, message, options) {
             }
             resolved = cur;
             try { callBridge('updateChatMessages', JSON.stringify(state.chat)); } catch (_e) { /* noop */ }
-            try { eventSource.emit('message_updated', { message_id: idx, message: cur }); } catch (_e) { /* noop */ }
+            try { eventSource.emit(event_types.MESSAGE_UPDATED, idx); } catch (_e) { /* noop */ }
         }
         // [v236 R1] 同步 `#chat` 楼层 DOM（卡内脚本 / ST-PT 读写楼层节点）
         chatDom.updateMessageBlock(Number.isFinite(idx) ? idx : messageId, resolved, options);
@@ -2369,6 +2498,79 @@ function cmrsPullProfiles() {
     return list;
 }
 
+class RikkaBuiltinQuickReplyApi {
+    constructor() {
+        this._fallback = { isEnabled: true, sets: {}, globalSets: [], chatSets: [] };
+    }
+    _store() {
+        const ext = (typeof stCtx !== 'undefined' && stCtx.extensionSettings) ? stCtx.extensionSettings : null;
+        if (ext) {
+            if (!ext.quickReplyV2 || typeof ext.quickReplyV2 !== 'object') {
+                ext.quickReplyV2 = { isEnabled: true, sets: {}, globalSets: [], chatSets: [] };
+            }
+            if (!ext.quickReplyV2.sets) ext.quickReplyV2.sets = {};
+            if (!Array.isArray(ext.quickReplyV2.globalSets)) ext.quickReplyV2.globalSets = [];
+            if (!Array.isArray(ext.quickReplyV2.chatSets)) ext.quickReplyV2.chatSets = [];
+            return ext.quickReplyV2;
+        }
+        return this._fallback;
+    }
+    get isEnabled() { return this._store().isEnabled !== false; }
+    listSets() { return Object.keys(this._store().sets); }
+    listGlobalSets() { return [...this._store().globalSets]; }
+    listChatSets() { return [...this._store().chatSets]; }
+    getSetByName(name) { return this._store().sets[String(name || '')] || null; }
+    async createSet(name, props = {}) {
+        const key = String(name || '').trim();
+        if (!key) throw new Error('QuickReply set name is required');
+        const s = this._store();
+        if (!s.sets[key]) s.sets[key] = { version: 2, name: key, qrList: [], ...props };
+        return s.sets[key];
+    }
+    async deleteSet(name) {
+        const key = String(name || '');
+        const s = this._store();
+        if (!(key in s.sets)) return false;
+        delete s.sets[key];
+        s.globalSets = s.globalSets.filter((x) => x !== key);
+        s.chatSets = s.chatSets.filter((x) => x !== key);
+        return true;
+    }
+    async addGlobalSet(name) {
+        const key = String(name || '');
+        const s = this._store();
+        if (!s.globalSets.includes(key)) s.globalSets.push(key);
+    }
+    async removeGlobalSet(name) {
+        const key = String(name || '');
+        const s = this._store();
+        s.globalSets = s.globalSets.filter((x) => x !== key);
+    }
+    listQuickReplies(setName) {
+        const set = this.getSetByName(setName);
+        return set && Array.isArray(set.qrList) ? set.qrList.map((q) => q.label) : [];
+    }
+    getQrByLabel(setName, label) {
+        const set = this.getSetByName(setName);
+        return set && Array.isArray(set.qrList) ? (set.qrList.find((q) => q && q.label === label) || null) : null;
+    }
+    createQuickReply(setName, label, props = {}) {
+        const set = this.getSetByName(setName);
+        if (!set) throw new Error('QuickReply set not found: ' + setName);
+        const qr = { id: (set.qrList.length + 1), label: String(label || ''), message: String(props.message || ''), ...props };
+        set.qrList.push(qr);
+        return qr;
+    }
+    async executeQuickReply(setName, label, options = {}) {
+        const qr = this.getQrByLabel(setName, label);
+        if (!qr) throw new Error('QuickReply not found: ' + setName + '/' + label);
+        if (typeof stCtx !== 'undefined' && typeof stCtx.executeSlashCommandsWithOptions === 'function') {
+            return await stCtx.executeSlashCommandsWithOptions(String(qr.message || ''), options);
+        }
+        return { pipe: String(qr.message || '') };
+    }
+}
+
 class ConnectionManagerRequestService {
     static get defaultSendRequestParams() { return CMRS_DEFAULT_PARAMS; }
 
@@ -2461,14 +2663,7 @@ class ConnectionManagerRequestService {
     static async sendRequest(profileId, prompt, maxTokens, custom = CMRS_DEFAULT_PARAMS, overridePayload = {}) {
         const opts = Object.assign({}, CMRS_DEFAULT_PARAMS, custom || {});
 
-        // DIVERGENCE 1：只支持非流式
-        if (opts.stream === true) {
-            throw new Error(
-                '[rikkaST] ConnectionManagerRequestService.sendRequest: ' +
-                'stream:true 暂不支持（只支持非流式）。' +
-                '如需流式请改用 JSR generate()。'
-            );
-        }
+        const isStream = opts.stream === true;
 
         const profile = this.getProfile(profileId);
         const selectedApiMap = this.validateProfile(profile);
@@ -2489,7 +2684,7 @@ class ConnectionManagerRequestService {
             model: String(profile.model || ''),
             messages: messages,
             max_tokens: typeof maxTokens === 'number' && maxTokens > 0 ? maxTokens : undefined,
-            stream: false,
+            stream: isStream,
         }, overridePayload && typeof overridePayload === 'object' ? overridePayload : {});
 
         // 去掉 undefined，避免宿主侧 JSON 里出现字面量 undefined
@@ -2513,6 +2708,80 @@ class ConnectionManagerRequestService {
             throw new Error(
                 `[rikkaST] sendRequest 失败：HTTP ${resp ? resp.status : '?'}${detail ? ' — ' + detail : ''}`
             );
+        }
+
+        if (isStream) {
+            const signal = opts.signal || null;
+            return async function* streamData() {
+                let text = '';
+                const swipes = [];
+                const streamState = { reasoning: '', images: [], signature: '', toolSignatures: {} };
+                if (!resp.body || typeof resp.body.getReader !== 'function') {
+                    let fallback = null;
+                    try { fallback = await resp.json(); } catch (_e) { fallback = null; }
+                    const c = fallback?.choices?.[0]?.message?.content ?? fallback?.content ?? '';
+                    const r = fallback?.choices?.[0]?.message?.reasoning_content ?? fallback?.reasoning ?? '';
+                    text = String(c);
+                    streamState.reasoning = String(r);
+                    yield { text, content: text, swipes, state: streamState, reasoning: streamState.reasoning };
+                    return;
+                }
+                const reader = resp.body.getReader();
+                const decoder = new TextDecoder();
+                let buf = '';
+                const parseLine = (line) => {
+                    const trimmed = line.trim();
+                    if (!trimmed || !trimmed.startsWith('data:')) return null;
+                    const dataStr = trimmed.slice(5).trim();
+                    if (dataStr === '[DONE]') return 'DONE';
+                    let parsed = null;
+                    try { parsed = JSON.parse(dataStr); } catch (_e) { return null; }
+                    if (parsed && parsed.error) {
+                        throw new Error(String(parsed.error.message || parsed.error));
+                    }
+                    const choice = Array.isArray(parsed?.choices) ? parsed.choices[0] : null;
+                    const delta = choice?.delta || choice?.message || {};
+                    const dReasoning = typeof delta.reasoning_content === 'string'
+                        ? delta.reasoning_content
+                        : (typeof delta.reasoning === 'string' ? delta.reasoning : '');
+                    const dContent = typeof delta.content === 'string'
+                        ? delta.content
+                        : (typeof choice?.text === 'string' ? choice.text : '');
+                    if (dReasoning) streamState.reasoning += dReasoning;
+                    if (choice && typeof choice.index === 'number' && choice.index > 0) {
+                        const sIdx = choice.index - 1;
+                        swipes[sIdx] = (swipes[sIdx] || '') + dContent;
+                    } else if (dContent) {
+                        text += dContent;
+                    }
+                    if (!dReasoning && !dContent) return null;
+                    return { text, content: text, swipes: swipes.slice(), state: Object.assign({}, streamState), reasoning: streamState.reasoning };
+                };
+                try {
+                    while (true) {
+                        if (signal && signal.aborted) {
+                            try { await reader.cancel(); } catch (_e) {}
+                            return;
+                        }
+                        const { done, value } = await reader.read();
+                        if (done) break;
+                        buf += decoder.decode(value, { stream: true });
+                        const lines = buf.split(/\r?\n/);
+                        buf = lines.pop() || '';
+                        for (const line of lines) {
+                            const out = parseLine(line);
+                            if (out === 'DONE') return;
+                            if (out) yield out;
+                        }
+                    }
+                    if (buf.trim()) {
+                        const out = parseLine(buf);
+                        if (out && out !== 'DONE') yield out;
+                    }
+                } finally {
+                    try { reader.releaseLock(); } catch (_e) {}
+                }
+            };
         }
 
         let payload = null;
@@ -2545,7 +2814,7 @@ class ConnectionManagerRequestService {
      * 填 profile 下拉框 + 绑回调。签名与上游一致。
      * DIVERGENCE 3：不建 optgroup（我们只有 openai 类 profile），平铺。
      */
-    static handleDropdown(selector, initialSelectedProfileId, onChange = () => {}, onCreate = () => {}, unUpdate = () => {}, onDelete = () => {}) {
+    static handleDropdown(selector, initialSelectedProfileId, onChange = () => {}, onCreate = () => {}, onUpdate = () => {}, onDelete = () => {}) {
         const $ = (typeof window !== 'undefined' && window.jQuery) ? window.jQuery : null;
         const doc = (typeof document !== 'undefined') ? document : null;
         if (!doc || typeof doc.querySelector !== 'function') return null;
@@ -2598,13 +2867,31 @@ class ConnectionManagerRequestService {
             let profile;
             try {
                 const id = this && this.value !== undefined ? this.value : dropdown.value;
-                profile = id ? this.getProfile(id) : undefined;
+                profile = id ? ConnectionManagerRequestService.getProfile(id) : undefined;
             } catch (_e) { profile = undefined; }
             try { onChange(profile); } catch (_e) { /* noop */ }
         });
+        try {
+            if (eventSource && typeof eventSource.on === 'function') {
+                const prev = ConnectionManagerRequestService.__dropdownEventHandlers && ConnectionManagerRequestService.__dropdownEventHandlers.get(selector);
+                if (prev && typeof eventSource.removeListener === 'function') {
+                    if (prev.onCreate) eventSource.removeListener(event_types.CONNECTION_PROFILE_CREATED, prev.onCreate);
+                    if (prev.onUpdate) eventSource.removeListener(event_types.CONNECTION_PROFILE_UPDATED, prev.onUpdate);
+                    if (prev.onDelete) eventSource.removeListener(event_types.CONNECTION_PROFILE_DELETED, prev.onDelete);
+                }
+                const hCreate = typeof onCreate === 'function' ? (p) => { try { onCreate(p); } catch (_e) {} } : null;
+                const hUpdate = typeof onUpdate === 'function' ? (oldP, newP) => { try { onUpdate(oldP, newP); } catch (_e) {} } : null;
+                const hDelete = typeof onDelete === 'function' ? (p) => { try { onDelete(p); } catch (_e) {} } : null;
+                if (hCreate) eventSource.on(event_types.CONNECTION_PROFILE_CREATED, hCreate);
+                if (hUpdate) eventSource.on(event_types.CONNECTION_PROFILE_UPDATED, hUpdate);
+                if (hDelete) eventSource.on(event_types.CONNECTION_PROFILE_DELETED, hDelete);
+                ConnectionManagerRequestService.__dropdownEventHandlers = ConnectionManagerRequestService.__dropdownEventHandlers || new Map();
+                ConnectionManagerRequestService.__dropdownEventHandlers.set(selector, { onCreate: hCreate, onUpdate: hUpdate, onDelete: hDelete });
+            }
+        } catch (_e) { /* noop */ }
 
         // 暴露回调供扩展自行触发（上游通过 UI 按钮调用，我们让插件直接调）
-        ConnectionManagerRequestService.__dropdownCallbacks = { onChange, onCreate, unUpdate, onDelete };
+        ConnectionManagerRequestService.__dropdownCallbacks = { onChange, onCreate, onUpdate, unUpdate: onUpdate, onDelete };
         return dropdown;
     }
 }
@@ -2692,10 +2979,6 @@ const stCtx = {
     getCharacterCardFields: () => ({ name: state.name2 || '', description: '', personality: '', scenario: '', first_mes: '', mes_example: '' }),
     callGenericPopup: callGenericPopupStub,
     Popup,
-    POPUP_TYPE,
-    POPUP_RESULT,
-    registerFunctionTool: registerStFunctionTool,
-    unregisterFunctionTool: unregisterStFunctionTool,
     registerMacro: stMacrosFacade.registerMacro,
     unregisterMacro: stMacrosFacade.unregisterMacro,
     extensionPrompts: {},
@@ -2930,7 +3213,93 @@ const stCtx = {
         } catch (_e) { /* noop */ }
     },
     saveReply: async () => {},
-    sendSystemMessage: () => {},
+    sendSystemMessage: (type, text, extra = {}) => {
+        const msg = {
+            name: 'System',
+            is_user: false,
+            is_system: true,
+            mes: String(text ?? ''),
+            extra: { type: String(type ?? 'generic'), ...(extra || {}) },
+        };
+        try {
+            if (Array.isArray(state.chat)) state.chat.push(msg);
+            panelCommand('send_system_message', { type: String(type ?? 'generic'), text: String(text ?? ''), extra: extra || {} });
+            eventSource.emit(event_types.MESSAGE_RECEIVED, Array.isArray(state.chat) ? state.chat.length - 1 : 0, 'system');
+        } catch (_e) { /* noop */ }
+        return msg;
+    },
+    get SendSystemMessage() { return stCtx.sendSystemMessage; },
+    saveChatConditional: async () => saveChat(),
+    isGenerationStopped: () => Boolean(state.isGenerationStopped),
+    get QuickReplyApi() {
+        if (typeof globalThis !== 'undefined' && globalThis.__rikkaQuickReplyApiClass) {
+            return globalThis.__rikkaQuickReplyApiClass;
+        }
+        return RikkaBuiltinQuickReplyApi;
+    },
+    get quickReplyApi() {
+        if (typeof globalThis !== 'undefined') {
+            if (!globalThis.__rikkaQuickReplyApi) {
+                globalThis.__rikkaQuickReplyApi = new RikkaBuiltinQuickReplyApi();
+            }
+            return globalThis.__rikkaQuickReplyApi;
+        }
+        return new RikkaBuiltinQuickReplyApi();
+    },
+    createWorldInfoEntry: (_bookName, data) => {
+        if (!data || typeof data !== 'object') return null;
+        if (!data.entries || typeof data.entries !== 'object') data.entries = {};
+        const existingUids = Object.keys(data.entries).map((k) => Number(k)).filter((n) => !Number.isNaN(n));
+        const nextUid = existingUids.length ? Math.max(...existingUids) + 1 : 0;
+        const entry = {
+            uid: nextUid,
+            key: [],
+            keysecondary: [],
+            comment: '',
+            content: '',
+            constant: false,
+            vectorized: false,
+            selective: true,
+            selectiveLogic: 0,
+            addMemo: true,
+            order: 100,
+            position: 0,
+            disable: false,
+            excludeRecursion: false,
+            preventRecursion: false,
+            delayUntilRecursion: false,
+            probability: 100,
+            useProbability: true,
+            depth: 4,
+            group: '',
+            groupOverride: false,
+            groupWeight: 100,
+            scanDepth: null,
+            caseSensitive: null,
+            matchWholeWords: null,
+            useGroupScoring: null,
+            automationId: '',
+            role: 0,
+            sticky: 0,
+            cooldown: 0,
+            delay: 0,
+        };
+        data.entries[nextUid] = entry;
+        return entry;
+    },
+    deleteWorldInfoEntry: async (data, uid) => {
+        if (!data || !data.entries || typeof data.entries !== 'object') return false;
+        const key = String(uid);
+        if (key in data.entries) {
+            delete data.entries[key];
+            return true;
+        }
+        if (uid in data.entries) {
+            delete data.entries[uid];
+            return true;
+        }
+        return false;
+    },
     activateSendButtons: () => {},
     deactivateSendButtons: () => {},
     showLoader: () => {},
@@ -2938,9 +3307,8 @@ const stCtx = {
     callPopup: callGenericPopupStub,
     registerHelper: () => {},
     registerDebugFunction: () => {},
-    isToolCallingSupported: () => true,
-    canPerformToolCalls: () => true,
     getWorldInfoPrompt: async (chat, maxContext, isDryRun, globalScanData) => {
+        const fallback = { worldInfoString: '', worldInfoBefore: '', worldInfoAfter: '', worldInfoExamples: [], worldInfoDepth: [], anBefore: [], anAfter: [], outletEntries: {} };
         try {
             if (window.RikkaBridge && typeof window.RikkaBridge.getWorldInfoPrompt === 'function') {
                 const raw = window.RikkaBridge.getWorldInfoPrompt(
@@ -2949,22 +3317,39 @@ const stCtx = {
                     Boolean(isDryRun ?? true),
                     JSON.stringify(globalScanData || {}),
                 );
-                if (raw) return JSON.parse(raw);
+                if (raw) {
+                    const parsed = JSON.parse(raw);
+                    if (parsed && typeof parsed === 'object') {
+                        const merged = Object.assign({}, fallback, parsed);
+                        if (!Array.isArray(merged.anBefore)) {
+                            merged.anBefore = (typeof merged.anBefore === 'string' && merged.anBefore.length > 0)
+                                ? [merged.anBefore] : [];
+                        }
+                        if (!Array.isArray(merged.anAfter)) {
+                            merged.anAfter = (typeof merged.anAfter === 'string' && merged.anAfter.length > 0)
+                                ? [merged.anAfter] : [];
+                        }
+                        if (Array.isArray(merged.outletEntries)) {
+                            const map = {};
+                            for (const item of merged.outletEntries) {
+                                if (!item || typeof item !== 'object') continue;
+                                const name = String(item.outletName ?? item.name ?? '').trim();
+                                const content = String(item.content ?? '');
+                                if (!name || !content) continue;
+                                map[name] = map[name] ? `${map[name]}\n${content}` : content;
+                            }
+                            merged.outletEntries = map;
+                        } else if (!merged.outletEntries || typeof merged.outletEntries !== 'object') {
+                            merged.outletEntries = {};
+                        }
+                        return merged;
+                    }
+                }
             }
         } catch (_e) { /* noop */ }
-        return { worldInfoString: '', worldInfoBefore: '', worldInfoAfter: '', worldInfoExamples: [], worldInfoDepth: [], anBefore: '', anAfter: '', outletEntries: [] };
+        return fallback;
     },
     reloadWorldInfoEditor: () => {},
-    Popup: class Popup {
-        constructor(content, type, inputValue, options) {
-            this.content = content;
-            this.type = type;
-            this.value = inputValue;
-            this.options = options || {};
-            this.result = 1;
-        }
-        async show() { return this.value !== undefined ? this.value : this.result; }
-    },
     get AccountStorage() { return accountStorage; },
     ARGUMENT_TYPE: { STRING: 'string', NUMBER: 'number', BOOLEAN: 'boolean', LIST: 'list', OBJECT: 'object', CLOSURE: 'closure', SUBCOMMAND: 'subcommand' },
     ConnectionManagerRequestService: ConnectionManagerRequestService,
@@ -2984,10 +3369,79 @@ const stCtx = {
     SlashCommandParser: slashCommandParser,
     TextCompletionService: { create: () => ({}), sendRequest: async () => ({}) },
     convertCharacterBook: (book) => (book && typeof book === 'object' ? book : { entries: {} }),
-    getPresetManager: () => ({ getPresetList: () => ({ presets: [], preset_names: {} }), getCompletionPresetByName: () => ({}), updateList: () => {} }),
+    getPresetManager: (apiId = 'openai') => {
+        const readActivePresetObj = () => {
+            try {
+                if (window.RikkaBridge && typeof window.RikkaBridge.getTavernPresetJson === 'function') {
+                    const raw = window.RikkaBridge.getTavernPresetJson();
+                    if (raw) return JSON.parse(raw);
+                }
+            } catch (_e) {}
+            return null;
+        };
+        const readPresets = () => {
+            try {
+                if (window.RikkaBridge && typeof window.RikkaBridge.getProxyPresetNamesJson === 'function') {
+                    const names = JSON.parse(window.RikkaBridge.getProxyPresetNamesJson() || '[]');
+                    if (Array.isArray(names) && names.length > 0) return names;
+                }
+            } catch (_e) {}
+            const active = readActivePresetObj();
+            if (active && active.name) return [String(active.name)];
+            return Array.isArray(state.presetNames) ? state.presetNames.slice() : (state.activePresetName ? [state.activePresetName] : []);
+        };
+        return {
+            apiId: String(apiId || 'openai'),
+            getSelectedPresetName: () => {
+                const active = readActivePresetObj();
+                if (active && active.name) return String(active.name);
+                return String(state.activePresetName || '');
+            },
+            getPresetList: () => {
+                const names = readPresets();
+                const preset_names = {};
+                names.forEach((n, idx) => { preset_names[String(n)] = idx; });
+                return { presets: names, preset_names };
+            },
+            getCompletionPresetByName: (name) => {
+                if (state.presets && state.presets[name]) return state.presets[name];
+                const active = readActivePresetObj();
+                if (active && (!name || String(active.name || '') === String(name))) return active;
+                return {};
+            },
+            savePreset: async (name, preset) => {
+                if (!state.presets) state.presets = {};
+                state.presets[String(name)] = preset || {};
+                if (window.RikkaBridge && typeof window.RikkaBridge.saveTavernPreset === 'function') {
+                    window.RikkaBridge.saveTavernPreset(String(name), JSON.stringify(preset || {}));
+                }
+                return true;
+            },
+            selectPreset: async (name) => {
+                state.activePresetName = String(name || '');
+                panelCommand('select_preset', { name: state.activePresetName });
+                return true;
+            },
+            updateList: () => {},
+        };
+    },
     getWorldInfoNames: () => (Array.isArray(state.worldNames) ? state.worldNames.slice() : []),
     registerDataBankScraper: () => {},
-    registerSlashCommand: () => {},
+    registerSlashCommand: (name, callback, aliases = [], helpString = '', interruptsGeneration = false, purgeFromMessage = true) => {
+        try {
+            const cmdObj = {
+                name: String(name || ''),
+                callback: typeof callback === 'function' ? callback : () => '',
+                aliases: Array.isArray(aliases) ? aliases : [],
+                helpString: String(helpString || ''),
+                interruptsGeneration: Boolean(interruptsGeneration),
+                purgeFromMessage: Boolean(purgeFromMessage),
+            };
+            if (stCtx.SlashCommandParser && typeof stCtx.SlashCommandParser.addCommandObject === 'function') {
+                stCtx.SlashCommandParser.addCommandObject(cmdObj);
+            }
+        } catch (_e) { /* noop */ }
+    },
     saveWorldInfo: async (name, data) => {
         try {
             if (window.RikkaBridge && typeof window.RikkaBridge.createOrReplaceLorebook === 'function') {
@@ -2997,11 +3451,12 @@ const stCtx = {
         } catch (_e) { /* noop */ }
         return false;
     },
-    tokenizers: {},
+    tokenizers: stCompatTokenizers.tokenizers,
     updateWorldInfoList: async () => {},
     shouldSendOnEnter: () => false,
     isMobile: () => true,
-    timestampToMoment: () => ({ format: () => '' }),
+    timestampToMoment: (ts) => stCompatTimestampToMoment(ts),
+    POPUP_RESULT,
     uuidv4: () => {
         try {
             if (typeof crypto !== 'undefined' && crypto.randomUUID) return crypto.randomUUID();
@@ -3055,15 +3510,15 @@ const stCtx = {
         } catch (_e) { return null; }
     },
     openThirdPartyExtensionMenu: () => {},
-    renderExtensionTemplate: (extensionName, templateId, templateData) => renderExtensionTemplateAsync(extensionName, templateId, templateData),
+    renderExtensionTemplate: (extensionName, templateId, templateData, sanitize) => renderExtensionTemplate(extensionName, templateId, templateData, sanitize),
     renderExtensionTemplateAsync: (extensionName, templateId, templateData) => renderExtensionTemplateAsync(extensionName, templateId, templateData),
     updateReasoningUI: () => {},
-    parseReasoningFromString: (text) => String(text == null ? '' : text),
-    getReasoningTemplateByName: () => null,
-    getTokenizerModel: () => '',
-    getTextTokens: () => 0,
-    getTokenCount: () => 0,
-    getTokenCountAsync: async () => 0,
+    parseReasoningFromString: (text, options, template) => stCompatReasoning.parseReasoningFromString(text, options, template),
+    getReasoningTemplateByName: (name) => stCompatReasoning.getReasoningTemplateByName(name),
+    getTokenizerModel: () => stCompatTokenizers.getTokenizerModel(),
+    getTextTokens: (tokenizerType, text) => stCompatTokenizers.getTextTokens(tokenizerType, text),
+    getTokenCount: (text) => stCompatTokenizers.getTokenCount(text),
+    getTokenCountAsync: (text, encoding) => stCompatTokenizers.getTokenCountAsync(text, encoding),
 };
 
 // ---------------------------------------------------------------- SillyTavern 全局（顶层静态成员，MVU bundle 大量使用）
@@ -3272,11 +3727,39 @@ function getPresetNames() {
     return [String(n)];
 }
 
+/** 将 prompts[].enabled 同步镜像到 prompt_order[].order[].enabled，保证双数组一致。 */
+function syncPromptEnabledToOrder(preset) {
+    if (!preset || typeof preset !== 'object') return preset;
+    if (!Array.isArray(preset.prompts) || !Array.isArray(preset.prompt_order)) return preset;
+    const enabledMap = {};
+    for (const p of preset.prompts) {
+        if (!p || typeof p !== 'object') continue;
+        const ident = p.identifier != null ? String(p.identifier) : (p.id != null ? String(p.id) : null);
+        if (ident && typeof p.enabled === 'boolean') enabledMap[ident] = p.enabled;
+    }
+    const next = Object.assign({}, preset);
+    next.prompt_order = preset.prompt_order.map((bucket) => {
+        if (!bucket || typeof bucket !== 'object' || !Array.isArray(bucket.order)) return bucket;
+        return Object.assign({}, bucket, {
+            order: bucket.order.map((entry) => {
+                if (!entry || typeof entry !== 'object') return entry;
+                const ident = entry.identifier != null ? String(entry.identifier) : null;
+                if (ident && Object.prototype.hasOwnProperty.call(enabledMap, ident)) {
+                    return Object.assign({}, entry, { enabled: enabledMap[ident] });
+                }
+                return entry;
+            }),
+        });
+    });
+    return next;
+}
+
 /** JSR replacePreset(preset)：把修改后的预设整体写回宿主。 */
 async function replacePreset(preset) {
     if (!preset || typeof preset !== 'object') throw new Error('replacePreset: preset must be an object');
-    const name = String(preset.name ?? preset.presetName ?? 'in_use');
-    const ok = callBridge('saveTavernPreset', name, JSON.stringify(preset));
+    const synced = syncPromptEnabledToOrder(preset);
+    const name = String(synced.name ?? synced.presetName ?? 'in_use');
+    const ok = callBridge('saveTavernPreset', name, JSON.stringify(synced));
     invalidatePresetCache();
     if (ok === false) throw new Error('replacePreset: host rejected the update');
     return true;
@@ -4240,7 +4723,12 @@ window.__rikkaRunGenerationHooks = async function __rikkaRunGenerationHooks(seq,
             if (!isEpochAborted()) {
                 try {
                     try { callBridge("log", "info", "[event] GENERATION_AFTER_COMMANDS " + JSON.stringify({ args: ["normal", {}, false] })); } catch (_eLog) { /* noop */ }
-                    await eventSource.emitAndWait(event_types.GENERATION_AFTER_COMMANDS, eventData);
+                    await eventSource.emitAndWait(
+                        event_types.GENERATION_AFTER_COMMANDS,
+                        (eventData && eventData.type) || 'normal',
+                        (eventData && eventData.options) || {},
+                        Boolean(eventData && eventData.dryRun),
+                    );
                 } catch (eAfter) {
                     console.error('[RikkaTavern] GENERATION_AFTER_COMMANDS handler failed:', (eAfter && eAfter.stack) || eAfter);
                 }
@@ -5110,7 +5598,7 @@ function syncDeclaredScriptButtons(scripts) {
         const keepIds = [];
         for (const sc of scripts || []) {
             if (!sc) continue;
-            const scriptId = String(sc.id == null ? '' : sc.id);
+            const scriptId = String(sc.id == null || sc.id === '' ? (sc.name == null ? 'script' : sc.name) : sc.id);
             if (!scriptId) continue;
             keepIds.push(scriptId);
             const btnCfg = sc.button;
@@ -5367,6 +5855,32 @@ async function loadThirdPartyExtensions(force) {
     try {
         window.__rikkaSt = window.__rikkaSt || {};
         window.__rikkaSt.extensions = list;
+        const manifestMap = {};
+        const hooksMap = window.__rikkaExtensionHooks || {};
+        for (const ext of list) {
+            if (!ext || !ext.folder) continue;
+            const key = 'third-party/' + String(ext.folder);
+            const entry = {
+                folder: String(ext.folder),
+                display_name: ext.displayName || ext.folder,
+                loading_order: Number(ext.loadingOrder) || 100,
+                generate_interceptor: ext.generateInterceptor || ext.generate_interceptor || null,
+                js: ext.js || '',
+                css: ext.css || '',
+            };
+            manifestMap[key] = entry;
+            manifestMap[String(ext.folder)] = entry;
+            if (!hooksMap[key]) {
+                hooksMap[key] = {
+                    activate: () => invokeExtensionHook(String(ext.folder), 'activate'),
+                    enable: () => invokeExtensionHook(String(ext.folder), 'enable'),
+                    disable: () => invokeExtensionHook(String(ext.folder), 'disable'),
+                    delete: () => invokeExtensionHook(String(ext.folder), 'delete'),
+                };
+            }
+        }
+        window.__rikkaExtensionManifests = manifestMap;
+        window.__rikkaExtensionHooks = hooksMap;
     } catch (_e) { /* noop */ }
 
     if (list.length === 0) return;
@@ -5721,12 +6235,15 @@ function createMvuIframe() {
 // 注意：chat_completion_settings_ready 是「生成前由宿主填充 messages」的语义，
 // 不能在 chat ready 时无参 emit；旧的无参 emit 会让 ST-Prompt-Template 的 handler 取 data.messages 直接崩。
 function notifyChatReady() {
+    // 切换会话后数据库可能晚于 active_conversation_changed 才完成加载，
+    // 在通知 MVU / 脚本 chat_changed 前强制拉取一次最新 chat，避免误判「不存在任何一条消息」。
+    try { pullChat(true); } catch (_e) { /* noop */ }
     // [batch17] ST 里 CHAT_CHANGED 的常量值是 'chat_id_changed'（见 shims/constants.js:21），
     // 以前这里只发 'chat_changed' 且载荷只有 chatId（可能还是 undefined）→ 两边的名字都对不上。
     // 现在两个名字都发，并带上 { chatId, messages }，监听方拿到的至少是个对象。
-    const chatChangedPayload = { chatId: String(state.chatId == null ? '' : state.chatId), messages: Array.isArray(state.chat) ? state.chat : [] };
-    try { eventSource.emit('chat_changed', chatChangedPayload); } catch (_e) { /* noop */ }
-    try { eventSource.emit('chat_id_changed', chatChangedPayload); } catch (_e) { /* noop */ }
+    const chatIdStr = String(state.chatId == null ? '' : state.chatId);
+    try { eventSource.emit('chat_changed', chatIdStr); } catch (_e) { /* noop */ }
+    try { eventSource.emit('chat_id_changed', chatIdStr); } catch (_e) { /* noop */ }
 }
 
 function waitForMvu(timeoutMs = 30000) {
@@ -6118,9 +6635,12 @@ function installPanelMode() {
         try {
             const key = window.__rikkaPanelMessageKey;
             if (key) {
+                const rawKey = String(key);
+                const baseKey = rawKey.replace(/#p\d+$/, '');
                 const chat = (window.SillyTavern.getContext().chat) || [];
                 for (let i = 0; i < chat.length; i++) {
-                    if (chat[i] && String(chat[i].id) === String(key)) {
+                    const cid = chat[i] ? String(chat[i].id) : '';
+                    if (cid && (cid === rawKey || cid === baseKey)) {
                         window.__rikkaPanelMessageKeyIndex = i;
                         return i;
                     }
@@ -6739,27 +7259,43 @@ function installPanelMode() {
         // 挂载时变量就已经就绪 → 卡脚本已经拿到数据，不必等待、不必重挂
         if (hasMvuVars(readMvuVars())) { varsReady = true; return; }
         let ticks = 0;
-        try { if (window.RikkaPanel && RikkaPanel.log) RikkaPanel.log('debug', '[panel] vars wait: start'); } catch (_e) { /* noop */ }
-        varsWaitTimer = setInterval(() => {
-            ticks++;
+        const cleanupVarsWait = () => {
+            if (varsWaitTimer) { clearInterval(varsWaitTimer); varsWaitTimer = null; }
+            try { window.removeEventListener('rikka-st-refresh', onVarsSignal); } catch (_e) {}
+            try { window.removeEventListener('mag_variable_update_ended', onVarsSignal); } catch (_e) {}
+            try { window.removeEventListener('rikka-quiescent-resumed', onVarsSignal); } catch (_e) {}
+        };
+        const tryResolveVars = (sourceTag) => {
+            if (varsReady) { cleanupVarsWait(); return true; }
             const v = readMvuVars();
             if (hasMvuVars(v)) {
-                clearInterval(varsWaitTimer); varsWaitTimer = null;
+                cleanupVarsWait();
                 varsReady = true;
                 try {
                     if (window.RikkaPanel && RikkaPanel.log) {
-                        RikkaPanel.log('debug', '[panel] vars ready after ' + ticks + ' ticks keys=[' +
+                        RikkaPanel.log('debug', '[panel] vars ready via ' + sourceTag + ' keys=[' +
                             Object.keys(v).slice(0, 8).join(',') + '] → remount');
                     }
                 } catch (_e) { /* noop */ }
                 try { window.dispatchEvent(new CustomEvent('mag_variable_initialized', { detail: v })); } catch (_e) { /* noop */ }
                 try { window.dispatchEvent(new CustomEvent('mag_variable_update_ended', { detail: v })); } catch (_e) { /* noop */ }
-                // 只重挂一次：整棵面板重新执行，让「一次性渲染」的卡脚本拿到变量
                 try { if (lastPanelHtml && window.__rikkaPanelMount) window.__rikkaPanelMount(lastPanelHtml, 'remount'); } catch (_e) { /* noop */ }
-                return;
+                return true;
             }
-            if (ticks >= 30) {
-                clearInterval(varsWaitTimer); varsWaitTimer = null;
+            return false;
+        };
+        const onVarsSignal = () => { tryResolveVars('event'); };
+        try { window.addEventListener('rikka-st-refresh', onVarsSignal); } catch (_e) {}
+        try { window.addEventListener('mag_variable_update_ended', onVarsSignal); } catch (_e) {}
+        try { window.addEventListener('rikka-quiescent-resumed', onVarsSignal); } catch (_e) {}
+        try { if (window.RikkaPanel && RikkaPanel.log) RikkaPanel.log('debug', '[panel] vars wait: event-driven start'); } catch (_e) { /* noop */ }
+        // Unit 6: 事件驱动优先，仅保留 1000ms 低频安全网（离屏静默时跳过检查），比原 200ms 轮询降低 5x 后台开销
+        varsWaitTimer = setInterval(() => {
+            if (window.__rikkaIsQuiescent) return;
+            ticks++;
+            if (tryResolveVars('fallback_tick_' + ticks)) return;
+            if (ticks >= 10) {
+                cleanupVarsWait();
                 try {
                     if (window.RikkaPanel && RikkaPanel.log) {
                         let mvuState = 'n/a';
@@ -6770,7 +7306,7 @@ function installPanelMode() {
                     }
                 } catch (_e) { /* noop */ }
             }
-        }, 200);
+        }, 1000);
     };
         // [v218.1] 面板渲染完成后补发 ST 的 RENDERED 事件（见 __rikkaPanelMount 里的调用点）
         function emitRenderedEvent(tag) {
@@ -7205,36 +7741,67 @@ function installPanelMode() {
         setTimeout(report, 60);
         setTimeout(report, 240);
     }, true);
+    // 阶段 6.1 + Dim 8：单层统一 setInterval / rAF 离屏静默包装（不触碰全局 pauseTimers，不误杀可见面板定时器）
+    let offscreenPaused = false;
     const panelIntervals = new Set();
     const origSetInterval = window.setInterval.bind(window);
     const origClearInterval = window.clearInterval.bind(window);
-    window.setInterval = function (fn, ms, ...args) {
-        const id = origSetInterval(fn, ms, ...args);
-        panelIntervals.add(id);
-        return id;
-    };
-    window.clearInterval = function (id) {
-        panelIntervals.delete(id);
-        return origClearInterval(id);
-    };
-    // 阶段 6.1：离屏暂停 CSS 动画与 requestAnimationFrame（不触碰全局 pauseTimers）
-    let offscreenPaused = false;
-    const pausedRafQueue = [];
+    if (!window.__rikkaIntervalQuiescentWrapped) {
+        window.__rikkaIntervalQuiescentWrapped = true;
+        window.setInterval = function (fn, ms, ...args) {
+            const wrapped = (typeof fn === 'function')
+                ? () => { if (offscreenPaused) return; return fn(...args); }
+                : fn;
+            const id = (typeof fn === 'function')
+                ? origSetInterval(wrapped, ms)
+                : origSetInterval(fn, ms, ...args);
+            panelIntervals.add(id);
+            return id;
+        };
+        window.clearInterval = function (id) {
+            panelIntervals.delete(id);
+            return origClearInterval(id);
+        };
+    }
+    const pausedRafMap = new Map();
+    let nextPausedRafId = -1;
     const origRaf = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
+    const origCancelRaf = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
     if (origRaf && !window.__rikkaRafWrapped) {
         window.__rikkaRafWrapped = true;
         window.requestAnimationFrame = function (cb) {
             panelRafCount++;
             if (offscreenPaused) {
-                pausedRafQueue.push(cb);
-                return -pausedRafQueue.length;
+                const id = nextPausedRafId--;
+                pausedRafMap.set(id, cb);
+                return id;
             }
             return origRaf(cb);
         };
+        if (origCancelRaf) {
+            window.cancelAnimationFrame = function (id) {
+                if (typeof id === 'number' && id < 0) {
+                    pausedRafMap.delete(id);
+                    return;
+                }
+                return origCancelRaf(id);
+            };
+        }
     }
+    // Unit 6: rikka-quiescent 零 CPU/GPU 离屏静默保活 + 差量状态回放
+    const quiescentPendingEvents = new Set();
+    window.__rikkaQueueQuiescentEvent = (eventName) => {
+        if (offscreenPaused && eventName) {
+            quiescentPendingEvents.add(String(eventName));
+            return true;
+        }
+        return false;
+    };
     window.__rikkaPauseOffscreen = () => {
         try {
             offscreenPaused = true;
+            window.__rikkaIsQuiescent = true;
+            if (document.documentElement) document.documentElement.classList.add('rikka-quiescent');
             if (!document.getElementById('rikka-offscreen-pause')) {
                 const st = document.createElement('style');
                 st.id = 'rikka-offscreen-pause';
@@ -7246,12 +7813,23 @@ function installPanelMode() {
     window.__rikkaResumeOffscreen = () => {
         try {
             offscreenPaused = false;
+            window.__rikkaIsQuiescent = false;
+            if (document.documentElement) document.documentElement.classList.remove('rikka-quiescent');
             const st = document.getElementById('rikka-offscreen-pause');
             if (st && st.parentNode) st.parentNode.removeChild(st);
-            if (origRaf && pausedRafQueue.length > 0) {
-                const pending = pausedRafQueue.splice(0, pausedRafQueue.length);
+            if (origRaf && pausedRafMap.size > 0) {
+                const pending = Array.from(pausedRafMap.values());
+                pausedRafMap.clear();
                 pending.forEach((cb) => { try { origRaf(cb); } catch (_e2) {} });
             }
+            if (quiescentPendingEvents.size > 0) {
+                const toReplay = Array.from(quiescentPendingEvents);
+                quiescentPendingEvents.clear();
+                for (const evName of toReplay) {
+                    try { window.dispatchEvent(new Event(evName)); } catch (_e3) {}
+                }
+            }
+            try { window.dispatchEvent(new Event('rikka-quiescent-resumed')); } catch (_e4) {}
         } catch (_e) { /* noop */ }
     };
     // 阶段 6.3：GPU 减负（可选开关，关闭 backdrop-filter / box-shadow / text-shadow / filter）
@@ -7272,11 +7850,9 @@ function installPanelMode() {
     };
     window.__rikkaQuiescePanel = () => {
         try {
+            // 仅停止宿主一次性引导轮询，绝不销毁可见面板自身的定时器和动画（离屏时由 __rikkaPauseOffscreen 自动静默）
             if (varsWaitTimer) { origClearInterval(varsWaitTimer); varsWaitTimer = null; }
-            for (const id of Array.from(panelIntervals)) {
-                origClearInterval(id);
-            }
-            panelIntervals.clear();
+            if (reportInterval) { origClearInterval(reportInterval); reportInterval = null; }
             report();
         } catch (_e) { /* noop */ }
     };
@@ -7290,12 +7866,12 @@ function installPanelMode() {
     };
     // [P0-2 修复] 高度稳定 6 次后自动停止 1500ms 轮询（后续由 ResizeObserver / MutationObserver 驱动），消除静置状态下永久强制重排
     let stableReportTicks = 0;
-    const reportInterval = setInterval(() => {
+    let reportInterval = origSetInterval(() => {
         const prev = lastReportedHeight;
         report();
         if (lastReportedHeight > 48 && lastReportedHeight === prev) {
             stableReportTicks++;
-            if (stableReportTicks >= 6) clearInterval(reportInterval);
+            if (stableReportTicks >= 6 && reportInterval) { origClearInterval(reportInterval); reportInterval = null; }
         } else {
             stableReportTicks = 0;
         }
@@ -8913,6 +9489,9 @@ function installUniversalFloatingAndTtsBridge() {
 
         const t0 = Date.now();
         try {
+            if (window.__rikkaWebViewStorageRestorePromise) {
+                try { await window.__rikkaWebViewStorageRestorePromise; } catch (_e) {}
+            }
             // 先立即挂载直接可交互的设置面板（0ms 首屏可见，绝不白屏）
             await ensureExtensionSettingsUiMounted(extFolder);
             normalizeExtensionSettingsDom();
@@ -8964,6 +9543,9 @@ function installUniversalFloatingAndTtsBridge() {
     // [P0-1 根因1修复] 重排冷启动顺序，消除冷启动直落重度脚本卡（如大小姐）时的 CrRendererMain 死锁：
     // 1) 先装载第三方扩展（ST-Prompt-Template / JS-Slash-Runner，本地实测 ~450ms），
     //    确保 window.TavernHelper（180 keys）完整就绪后再启动角色卡脚本 iframe，避免 JSR 覆盖 TavernHelper 与 6 个 iframe 并发争抢。
+    if (window.__rikkaWebViewStorageRestorePromise) {
+        try { await window.__rikkaWebViewStorageRestorePromise; } catch (_e) {}
+    }
     const extT0 = Date.now();
     try { await loadThirdPartyExtensions(false); } catch (_e) { /* noop */ }
     rebindHostTavernHelperShims();

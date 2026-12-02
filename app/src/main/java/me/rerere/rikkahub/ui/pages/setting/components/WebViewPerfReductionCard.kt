@@ -90,6 +90,29 @@ fun WebViewPerfReductionCard(
         title = { Text("WebView 渲染与性能降低设置") },
     ) {
         item(
+            headlineContent = { Text("webview面板呈现方案") },
+            supportingContent = {
+                Text(
+                    if (displaySetting.enableSharedMessageWebViewHost) {
+                        "已开启：将单条助手消息内的多面板合并至 1 个共享 WebView 宿主（受 2048px 安全高度保护防屏闪，超长自动内部滚动）。"
+                    } else {
+                        "已关闭：使用原有方案，每个 HTML 面板独立创建 WebView 渲染（受 2048px 安全高度保护防屏闪）。"
+                    }
+                )
+            },
+            trailingContent = {
+                Switch(
+                    checked = displaySetting.enableSharedMessageWebViewHost,
+                    onCheckedChange = { enabled ->
+                        onUpdateDisplaySetting(
+                            displaySetting.copy(enableSharedMessageWebViewHost = enabled)
+                        )
+                    },
+                )
+            },
+        )
+
+        item(
             headlineContent = { Text("性能降低开关") },
             supportingContent = {
                 Text("基础安全预算（首屏懒加载、活跃 WebView 数量上限、离屏暂停、快照内存上限）始终生效；这里选择历史楼层的额外降载方案。")

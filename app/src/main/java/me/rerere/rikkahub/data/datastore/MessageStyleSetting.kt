@@ -199,7 +199,7 @@ fun splitAssistantSegments(text: String): List<String> {
     // —— 保护状态（单状态机；开/闭都在行尾推进，保证开栏/开块行本身进入保护）——
     var fenceChar: Char? = null   // 反引号 / 波浪号
     var fenceLength = 0           // 开栏 run 长度：收栏必须同字符且不短于它
-    var mathBlock = false         // 独占一行的显示数学块
+    var mathBlockEnd: String? = null // 独占一行的显示数学块收尾标记（$$ 或 \]）
     var detailsDepth = 0          // details 嵌套深度；未闭合时容错保持大于 0
 
     val detailsTag = Regex("</details>|<details(?:\\s[^<>]*)?>", RegexOption.IGNORE_CASE)
@@ -250,10 +250,17 @@ fun splitAssistantSegments(text: String): List<String> {
     for (i in lines.indices) {
         val line = lines[i]
         val trimmed = line.trimStart()
-        val insideProtected = fenceChar != null || mathBlock || detailsDepth > 0
+        val insideProtected = fenceChar != null || mathBlockEnd != null || detailsDepth > 0
 
-        // 1) 分段边界 = 空行 且 不在任何保护区内 且 下一非空行不是缩进续行。
-        if (line.isBlank() && !insideProtected && !nextNonBlankIndented[i + 1]) {
+        // 1) 分段边界 = 空行 且 不在任何保护区内 且 下一非空行不是缩进续行（列表项下允许 1+ 空格缩进续行，对齐上游 MarkdownParagraphs）。
+        val nextNonBlankLine = if (line.isBlank() && !insideProtected && !nextNonBlankIndented[i + 1]) {
+            ((i + 1) until lines.size).firstOrNull { !lines[it].isBlank() }?.let { lines[it] }
+        } else null
+        val continuesCurrentList = nextNonBlankLine != null &&
+            (nextNonBlankLine.startsWith(" ") || nextNonBlankLine.startsWith("\t")) &&
+            current.isNotEmpty() &&
+            startsWithListItem(current.toString())
+        if (line.isBlank() && !insideProtected && !nextNonBlankIndented[i + 1] && !continuesCurrentList) {
             flush()
             continue
         }
@@ -273,11 +280,21 @@ fun splitAssistantSegments(text: String): List<String> {
             continue // 围栏内不识别 details / math
         }
 
+        val activeMathEnd = mathBlockEnd
+        if (activeMathEnd != null) {
+            if (trimmed == activeMathEnd) {
+                mathBlockEnd = null
+            }
+            continue // 显示数学块优先：内部不识别围栏 / details
+        }
         if (trimmed == MATH_FENCE) {
-            mathBlock = !mathBlock
+            mathBlockEnd = MATH_FENCE
             continue
         }
-        if (mathBlock) continue // 显示数学块优先：内部不识别围栏 / details
+        if (trimmed == "\\[") {
+            mathBlockEnd = "\\]"
+            continue
+        }
 
         val opening = fenceOpening(trimmed)
         if (opening != null) {

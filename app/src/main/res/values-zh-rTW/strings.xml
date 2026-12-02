@@ -5,7 +5,7 @@
   <string name="about_page_system">系統</string>
   <string name="about_page_title">關於</string>
   <string name="about_page_version">版本</string>
-  <string name="about_page_website">官網</string>
+  <string name="about_page_website">RikkaHub 官網</string>
   <string name="add">添加</string>
   <string name="app_name">RikkaHub</string>
   <string name="asr_button_content_description">語音辨識</string>
@@ -1672,4 +1672,9 @@
   <string name="setting_provider_page_grok_disclaimer">以 Grok CLI 的方式登入，使用你的 SuperGrok 訂閱。實驗性功能：xAI 可能隨時變更或限制此功能。</string>
   <string name="setting_provider_page_device_code_hint">請在瀏覽器中確認此驗證碼</string>
   <string name="setting_provider_page_device_code_reopen">輕觸重新開啟頁面</string>
+    <string name="backup_page_import_deepseek_missing_attachment">[附件未包含在匯出檔中或無法匯入：%1$s]</string>
+    <string name="backup_page_import_deepseek_read_error">無法讀取 DeepSeek 匯出檔案</string>
+    <string name="backup_page_import_deepseek_desc">僅將 DeepSeek 匯出 ZIP 中每個聊天的目前分支匯入目前的助理，包括思考過程和附件。已存在的對話會略過。</string>
+    <string name="backup_page_import_deepseek_complete">DeepSeek 匯入完成</string>
+    <string name="backup_page_import_deepseek_summary">已匯入 %1$d 個對話\n略過 %2$d 個已存在的對話\n略過 %3$d 個空對話\n%4$d 個附件未包含在匯出檔中或無法匯入，已保留檔案名稱提示。</string>
 </resources>

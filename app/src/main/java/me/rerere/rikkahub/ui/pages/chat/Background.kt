@@ -32,7 +32,7 @@ fun AssistantBackground(setting: Settings, modifier: Modifier) {
     val backgroundColor = MaterialTheme.colorScheme.background
     val backgroundImage = assistant.background
     if (backgroundImage == null) {
-        Box(modifier = modifier.background(backgroundColor))
+        Box(modifier = modifier.fillMaxSize().background(backgroundColor))
         return
     }
     val backgroundOpacity = assistant.backgroundOpacity.coerceIn(0f, 1f)

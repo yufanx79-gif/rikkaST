@@ -21,6 +21,7 @@ import me.rerere.rikkahub.data.model.WORLD_INFO_DECORATOR_ACTIVATE
 import me.rerere.rikkahub.data.model.WORLD_INFO_DECORATOR_DONT_ACTIVATE
 import me.rerere.rikkahub.data.st.regex.RegexPlacement
 import me.rerere.rikkahub.data.st.runtime.TavernWorldInfoEvents
+import me.rerere.rikkahub.data.st.runtime.TimedEffectRecord
 import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
 import me.rerere.rikkahub.data.st.tokenizer.TokenizerMode
 import me.rerere.rikkahub.data.st.tokenizer.countTokens
@@ -41,14 +42,112 @@ import kotlin.math.roundToInt
  *
  * 根据 Assistant 关联的 ModeInjection 和 Lorebook 进行提示词注入
  */
+internal fun hasEmbeddedPhiInLorebooks(
+    lorebooks: List<Lorebook>,
+    effectiveLorebookIds: Set<Uuid>,
+): Boolean = lorebooks.any { b ->
+    b.enabled && effectiveLorebookIds.contains(b.id) && b.isCharacterBook &&
+        b.entries.any { e -> e.enabled && e.position == InjectionPosition.AFTER_DIALOG && e.name == "历史后续指令" }
+}
+
+internal const val MARKER_SENTINEL_WI_BEFORE = "__RIKKA_MARKER_SLOT_WORLD_INFO_BEFORE__"
+internal const val MARKER_SENTINEL_WI_AFTER = "__RIKKA_MARKER_SLOT_WORLD_INFO_AFTER__"
+
+internal fun stripMarkerSentinels(messages: List<UIMessage>): List<UIMessage> =
+    messages.filterNot {
+        it.role == MessageRole.SYSTEM &&
+            (it.toText() == MARKER_SENTINEL_WI_BEFORE || it.toText() == MARKER_SENTINEL_WI_AFTER)
+    }
+
 object PromptInjectionTransformer : InputMessageTransformer {
 
-    // 粘性追踪：assistantId:conversationId → (injectionId → 剩余轮数)
+    // 粘性追踪：assistantId:conversationId → (injectionId → 剩余轮数，兼容读取与旧快照)
     private val stickyTracker = mutableMapOf<String, MutableMap<Uuid, Int>>()
-    // 冷却追踪：assistantId:conversationId → (injectionId → 剩余冷却轮数)
+    // 冷却追踪：assistantId:conversationId → (injectionId → 剩余冷却轮数，兼容读取与旧快照)
     private val cooldownTracker = mutableMapOf<String, MutableMap<Uuid, Int>>()
+    // 消息高度区间追踪（对齐 ST WorldInfoTimedEffects: {start, end, protected}）
+    private val stickyRecordsTracker = mutableMapOf<String, MutableMap<Uuid, TimedEffectRecord>>()
+    private val cooldownRecordsTracker = mutableMapOf<String, MutableMap<Uuid, TimedEffectRecord>>()
     // 延迟覆盖追踪（供 /wi-set-timed-effect effect=delay 动态覆写）
     private val delayOverrides = mutableMapOf<String, MutableMap<Uuid, Int>>()
+    // 并发锁与已从磁盘懒加载过的 scopeKey 集合
+    private val timedEffectsLock = Any()
+    private val loadedTimedScopes = mutableSetOf<String>()
+    @Volatile
+    private var timedEffectsStore: me.rerere.rikkahub.data.st.runtime.WorldInfoTimedEffectsStore? = null
+
+    fun attachTimedEffectsStore(store: me.rerere.rikkahub.data.st.runtime.WorldInfoTimedEffectsStore?) {
+        synchronized(timedEffectsLock) {
+            timedEffectsStore = store
+            loadedTimedScopes.clear()
+        }
+    }
+
+    fun resetTimedEffectsMemoryForTest() {
+        synchronized(timedEffectsLock) {
+            stickyTracker.clear()
+            cooldownTracker.clear()
+            stickyRecordsTracker.clear()
+            cooldownRecordsTracker.clear()
+            delayOverrides.clear()
+            loadedTimedScopes.clear()
+        }
+        activatedAutomationIds.clear()
+    }
+
+    /**
+     * 一站式清理已删除会话的世界书内存追踪状态与磁盘持久化文件，避免内存泄漏与残留。
+     */
+    fun clearScope(scopeKey: String) {
+        synchronized(timedEffectsLock) {
+            stickyTracker.remove(scopeKey)
+            cooldownTracker.remove(scopeKey)
+            stickyRecordsTracker.remove(scopeKey)
+            cooldownRecordsTracker.remove(scopeKey)
+            delayOverrides.remove(scopeKey)
+            loadedTimedScopes.remove(scopeKey)
+        }
+        activatedAutomationIds.remove(scopeKey)
+        timedEffectsStore?.clear(scopeKey)
+    }
+
+    private fun ensureTimedEffectsLoaded(scopeKey: String) {
+        val store = timedEffectsStore ?: return
+        synchronized(timedEffectsLock) {
+            if (scopeKey in loadedTimedScopes) return
+            loadedTimedScopes.add(scopeKey)
+            val full = store.loadFull(scopeKey)
+            if (full.sticky.isNotEmpty()) stickyTracker.getOrPut(scopeKey) { mutableMapOf() }.putAll(full.sticky)
+            if (full.cooldown.isNotEmpty()) cooldownTracker.getOrPut(scopeKey) { mutableMapOf() }.putAll(full.cooldown)
+            if (full.delay.isNotEmpty()) delayOverrides.getOrPut(scopeKey) { mutableMapOf() }.putAll(full.delay)
+            if (full.stickyRecords.isNotEmpty()) stickyRecordsTracker.getOrPut(scopeKey) { mutableMapOf() }.putAll(full.stickyRecords)
+            if (full.cooldownRecords.isNotEmpty()) cooldownRecordsTracker.getOrPut(scopeKey) { mutableMapOf() }.putAll(full.cooldownRecords)
+        }
+    }
+
+    private fun persistTimedEffects(scopeKey: String) {
+        val store = timedEffectsStore ?: return
+        val sSnap: Map<Uuid, Int>
+        val cSnap: Map<Uuid, Int>
+        val dSnap: Map<Uuid, Int>
+        val sRecSnap: Map<Uuid, TimedEffectRecord>
+        val cRecSnap: Map<Uuid, TimedEffectRecord>
+        synchronized(timedEffectsLock) {
+            sSnap = stickyTracker[scopeKey]?.toMap().orEmpty()
+            cSnap = cooldownTracker[scopeKey]?.toMap().orEmpty()
+            dSnap = delayOverrides[scopeKey]?.toMap().orEmpty()
+            sRecSnap = stickyRecordsTracker[scopeKey]?.toMap().orEmpty()
+            cRecSnap = cooldownRecordsTracker[scopeKey]?.toMap().orEmpty()
+        }
+        store.saveFull(
+            scopeKey = scopeKey,
+            sticky = sSnap,
+            cooldown = cSnap,
+            delay = dSnap,
+            stickyRecords = sRecSnap,
+            cooldownRecords = cRecSnap,
+        )
+    }
     // 最近一次扫描激活的 automationId 列表：assistantId:conversationId → List<String>
     private val activatedAutomationIds = java.util.concurrent.ConcurrentHashMap<String, List<String>>()
 
@@ -65,38 +164,67 @@ object PromptInjectionTransformer : InputMessageTransformer {
     var vectorMaxEntries: Int = 5
 
     fun getTimedEffect(scopeKey: String, entryId: Uuid, effect: String): Int {
-        return when (effect.trim().lowercase()) {
-            "sticky" -> stickyTracker[scopeKey]?.get(entryId) ?: 0
-            "cooldown" -> cooldownTracker[scopeKey]?.get(entryId) ?: 0
-            "delay" -> delayOverrides[scopeKey]?.get(entryId) ?: 0
-            else -> 0
+        ensureTimedEffectsLoaded(scopeKey)
+        return synchronized(timedEffectsLock) {
+            when (effect.trim().lowercase()) {
+                "sticky" -> stickyTracker[scopeKey]?.get(entryId)
+                    ?: stickyRecordsTracker[scopeKey]?.get(entryId)?.let { (it.end - it.start).coerceAtLeast(1) }
+                    ?: 0
+                "cooldown" -> cooldownTracker[scopeKey]?.get(entryId)
+                    ?: cooldownRecordsTracker[scopeKey]?.get(entryId)?.let { (it.end - it.start).coerceAtLeast(1) }
+                    ?: 0
+                "delay" -> delayOverrides[scopeKey]?.get(entryId) ?: 0
+                else -> 0
+            }
         }
     }
 
     fun setTimedEffect(scopeKey: String, entryId: Uuid, effect: String, value: Int) {
+        ensureTimedEffectsLoaded(scopeKey)
         val v = value.coerceAtLeast(0)
-        when (effect.trim().lowercase()) {
-            "sticky" -> {
-                val map = stickyTracker.getOrPut(scopeKey) { mutableMapOf() }
-                if (v == 0) map.remove(entryId) else map[entryId] = v
-            }
-            "cooldown" -> {
-                val map = cooldownTracker.getOrPut(scopeKey) { mutableMapOf() }
-                if (v == 0) map.remove(entryId) else map[entryId] = v
-            }
-            "delay" -> {
-                val map = delayOverrides.getOrPut(scopeKey) { mutableMapOf() }
-                if (v == 0) map.remove(entryId) else map[entryId] = v
+        synchronized(timedEffectsLock) {
+            when (effect.trim().lowercase()) {
+                "sticky" -> {
+                    val map = stickyTracker.getOrPut(scopeKey) { mutableMapOf() }
+                    val recMap = stickyRecordsTracker.getOrPut(scopeKey) { mutableMapOf() }
+                    if (v == 0) {
+                        map.remove(entryId)
+                        recMap.remove(entryId)
+                    } else {
+                        map[entryId] = v
+                        recMap.remove(entryId) // 下次扫描按当前 chatLength 重新锚定
+                    }
+                }
+                "cooldown" -> {
+                    val map = cooldownTracker.getOrPut(scopeKey) { mutableMapOf() }
+                    val recMap = cooldownRecordsTracker.getOrPut(scopeKey) { mutableMapOf() }
+                    if (v == 0) {
+                        map.remove(entryId)
+                        recMap.remove(entryId)
+                    } else {
+                        map[entryId] = v
+                        recMap.remove(entryId)
+                    }
+                }
+                "delay" -> {
+                    val map = delayOverrides.getOrPut(scopeKey) { mutableMapOf() }
+                    if (v == 0) map.remove(entryId) else map[entryId] = v
+                }
             }
         }
+        persistTimedEffects(scopeKey)
     }
 
     fun findTimedEffectScopeKey(conversationId: String?): String {
         val suffix = ":${conversationId ?: "no-conversation"}"
-        return stickyTracker.keys.firstOrNull { it.endsWith(suffix) }
-            ?: cooldownTracker.keys.firstOrNull { it.endsWith(suffix) }
-            ?: delayOverrides.keys.firstOrNull { it.endsWith(suffix) }
-            ?: "default$suffix"
+        return synchronized(timedEffectsLock) {
+            stickyRecordsTracker.keys.firstOrNull { it.endsWith(suffix) }
+                ?: cooldownRecordsTracker.keys.firstOrNull { it.endsWith(suffix) }
+                ?: stickyTracker.keys.firstOrNull { it.endsWith(suffix) }
+                ?: cooldownTracker.keys.firstOrNull { it.endsWith(suffix) }
+                ?: delayOverrides.keys.firstOrNull { it.endsWith(suffix) }
+                ?: "default$suffix"
+        }
     }
 
     fun recordActivatedAutomationIds(scopeKey: String, ids: List<String>) {
@@ -271,9 +399,19 @@ object PromptInjectionTransformer : InputMessageTransformer {
         // 官方把 sticky/cooldown 存在 chat_metadata（按对话），这里也必须按对话隔离，
         // 避免 A 对话的粘性/冷却泄漏到同一助手的 B 对话
         val key = "${ctx.assistant.id}:${ctx.conversationId ?: "no-conversation"}"
-        val activeSticky = stickyTracker.getOrPut(key) { mutableMapOf() }
-        val cooldowns = cooldownTracker.getOrPut(key) { mutableMapOf() }
-        val delayMap = delayOverrides.getOrPut(key) { mutableMapOf() }
+        ensureTimedEffectsLoaded(key)
+        val activeSticky: MutableMap<Uuid, Int>
+        val cooldowns: MutableMap<Uuid, Int>
+        val delayMap: Map<Uuid, Int>
+        val stickyRecs: MutableMap<Uuid, TimedEffectRecord>
+        val cooldownRecs: MutableMap<Uuid, TimedEffectRecord>
+        synchronized(timedEffectsLock) {
+            activeSticky = stickyTracker[key]?.toMutableMap() ?: mutableMapOf()
+            cooldowns = cooldownTracker[key]?.toMutableMap() ?: mutableMapOf()
+            delayMap = delayOverrides[key]?.toMap().orEmpty()
+            stickyRecs = stickyRecordsTracker[key]?.toMutableMap() ?: mutableMapOf()
+            cooldownRecs = cooldownRecordsTracker[key]?.toMutableMap() ?: mutableMapOf()
+        }
 
         val activeGroups = enabledPresetGroups(ctx.assistant, ctx.settings, ctx.conversationModeInjectionIds)
         val activePresetConfig = parseActiveStPresetConfig(ctx.settings.tavernPresets, activeGroups)
@@ -369,8 +507,8 @@ object PromptInjectionTransformer : InputMessageTransformer {
         val result = transformMessages(
             messages = messages,
             assistant = runtimeAssistant,
-            // [第6轮 D1 方案 A] 两通道并集：预设仓（modeInjections）+ 提示词注入（promptInjections）。
-            modeInjections = ctx.settings.modeInjections + ctx.settings.promptInjections,
+            // [第6轮 D1 方案 A] 两通道并集：预设仓（modeInjections）+ 提示词注入（promptInjections），按 id 去重对齐 PREVIEW。
+            modeInjections = (ctx.settings.modeInjections + ctx.settings.promptInjections).distinctBy { it.id },
             lorebooks = ctx.settings.lorebooks,
             regexScripts = mergeActiveRegexScripts(ctx.settings, runtimeAssistant, runtimeConvModeIds),
             wiFormat = activePresetConfig.wiFormat,
@@ -385,6 +523,9 @@ object PromptInjectionTransformer : InputMessageTransformer {
             activeStickyEntries = activeSticky,
             cooldownEntries = cooldowns,
             delayOverrideEntries = delayMap,
+            stickyRecords = stickyRecs,
+            cooldownRecords = cooldownRecs,
+            scopeKey = key,
             authorNotePosition = ctx.settings.authorNotePosition,
             authorNoteDepth = ctx.settings.authorNoteDepth,
             authorNote = if (anActiveThisTurn) ctx.settings.authorNote else "",
@@ -423,6 +564,13 @@ object PromptInjectionTransformer : InputMessageTransformer {
             },
         )
 
+        synchronized(timedEffectsLock) {
+            if (activeSticky.isEmpty()) stickyTracker.remove(key) else stickyTracker[key] = activeSticky
+            if (cooldowns.isEmpty()) cooldownTracker.remove(key) else cooldownTracker[key] = cooldowns
+            if (stickyRecs.isEmpty()) stickyRecordsTracker.remove(key) else stickyRecordsTracker[key] = stickyRecs
+            if (cooldownRecs.isEmpty()) cooldownRecordsTracker.remove(key) else cooldownRecordsTracker[key] = cooldownRecs
+        }
+        persistTimedEffects(key)
         return result
     }
 }
@@ -440,6 +588,10 @@ internal fun transformMessages(
     activeStickyEntries: MutableMap<Uuid, Int> = mutableMapOf(),
     cooldownEntries: MutableMap<Uuid, Int> = mutableMapOf(),
     delayOverrideEntries: Map<Uuid, Int> = emptyMap(),
+    stickyRecords: MutableMap<Uuid, TimedEffectRecord>? = null,
+    cooldownRecords: MutableMap<Uuid, TimedEffectRecord>? = null,
+    isDryRun: Boolean = false,
+    scopeKey: String? = null,
     authorNotePosition: AuthorNotePosition = AuthorNotePosition.IN_CHAT,
     authorNoteDepth: Int = 4,
     worldInfoBudget: Int = 25,
@@ -488,7 +640,7 @@ internal fun transformMessages(
     authorNote: String = "",
     authorNoteRole: MessageRole = MessageRole.SYSTEM,
 ): List<UIMessage> {
-    // 收集所有需要注入的内容
+    // 收集所有需要注入的内容（timedEffects 的前置检查与后置落盘已统一收敛在 collectInjections 内部）
     val injections = collectInjections(
         wiFormat = wiFormat,
         forbidOverridesMain = forbidOverridesMain,
@@ -506,6 +658,10 @@ internal fun transformMessages(
         activeStickyEntries = activeStickyEntries,
         cooldownEntries = cooldownEntries,
         delayOverrideEntries = delayOverrideEntries,
+        stickyRecords = stickyRecords,
+        cooldownRecords = cooldownRecords,
+        isDryRun = isDryRun,
+        scopeKey = scopeKey,
         semanticScorer = semanticScorer,
         vectorMaxEntries = vectorMaxEntries,
         worldInfoBudget = worldInfoBudget,
@@ -526,12 +682,9 @@ internal fun transformMessages(
     )
 
     if (injections.isEmpty()) {
-        // 无注入时仍要推进粘性和冷却状态
-        tickSticky(activeStickyEntries, cooldownEntries, emptyList())
-        tickCooldowns(cooldownEntries)
         // 本次未激活任何条目 → 清除旧 outlet 快照（官方 extension_prompts 每次扫描重建）
         outletSink?.invoke(emptyMap())
-        return messages
+        return stripMarkerSentinels(messages)
     }
 
     // 按位置分组（严格满足传递性的全序比较器，杜绝混排触发 JVM TimSort 传递性异常）：
@@ -545,12 +698,13 @@ internal fun transformMessages(
     )
     val byPosition = sortedInjections.groupBy { it.position }
 
-    // 官方 outlet（position=7）：自身不注入任何位置，按 outlet_name 汇聚（多个同名 "\n" 连接），
+    // 官方 outlet（position=7，world-info.js:5203,5254）：在 order 降序遍历中 push 汇聚（高 order 在前），
     // 发布给 {{outlet::name}} 宏（对齐 world-info.js setExtensionPrompt(CUSTOM_WI_OUTLET)）
     val outletValues = LinkedHashMap<String, MutableList<String>>()
-    for (injection in sortedInjections) {
-        if (injection !is PromptInjection.RegexInjection) continue
-        if (injection.position != InjectionPosition.OUTLET) continue
+    for (injection in injections.filterIsInstance<PromptInjection.RegexInjection>()
+        .filter { it.position == InjectionPosition.OUTLET }
+        .sortedByDescending { it.priority }
+    ) {
         val name = injection.outletName.trim()
         if (name.isEmpty() || injection.content.isEmpty()) continue
         outletValues.getOrPut(name) { mutableListOf() }.add(injection.content)
@@ -558,7 +712,7 @@ internal fun transformMessages(
     outletSink?.invoke(outletValues.mapValues { (_, contents) -> contents.joinToString("\n") })
 
     // 应用注入
-    val result = applyInjections(
+    return applyInjections(
         messages = messages,
         byPosition = byPosition,
         authorNotePosition = authorNotePosition,
@@ -567,12 +721,6 @@ internal fun transformMessages(
         authorNoteRole = authorNoteRole,
         orderedMarkers = orderedMarkers,
     )
-
-    // 推进粘性和冷却
-    tickSticky(activeStickyEntries, cooldownEntries, injections.filterIsInstance<PromptInjection.RegexInjection>())
-    tickCooldowns(cooldownEntries)
-
-    return result
 }
 
 /**
@@ -588,6 +736,10 @@ internal fun collectInjections(
     activeStickyEntries: MutableMap<Uuid, Int> = mutableMapOf(),
     cooldownEntries: MutableMap<Uuid, Int> = mutableMapOf(),
     delayOverrideEntries: Map<Uuid, Int> = emptyMap(),
+    stickyRecords: MutableMap<Uuid, TimedEffectRecord>? = null,
+    cooldownRecords: MutableMap<Uuid, TimedEffectRecord>? = null,
+    isDryRun: Boolean = false,
+    scopeKey: String? = null,
     worldInfoBudget: Int = 25,
     worldInfoBudgetCap: Int = 0,
     worldInfoMinActivations: Int = 0,
@@ -645,10 +797,7 @@ internal fun collectInjections(
     val cardSysPrompt = assistant.tavernData?.systemPrompt?.trim().orEmpty()
     val cardPhi = assistant.tavernData?.postHistoryInstructions?.trim().orEmpty()
     val firstSysMsgText = messages.firstOrNull { it.role == MessageRole.SYSTEM }?.toText().orEmpty()
-    val hasEmbeddedPhiInLorebook = lorebooks.any { b ->
-        b.enabled && effectiveLorebookIds.contains(b.id) && b.isCharacterBook &&
-            b.entries.any { e -> e.enabled && e.position == InjectionPosition.AFTER_DIALOG && e.name == "历史后续指令" }
-    }
+    val hasEmbeddedPhiInLorebook = hasEmbeddedPhiInLorebooks(lorebooks, effectiveLorebookIds)
     var presetJailbreakBaseContent: String? = null
 
     // 1. 获取关联的 ModeInjection（同时按 generationType 过滤 injection_trigger，并处理 main / jailbreak 的 forbid_overrides 与 {{original}}）
@@ -664,8 +813,34 @@ internal fun collectInjections(
                 val mainId = Uuid.parse(java.util.UUID.nameUUIDFromBytes("$pGroup::main".toByteArray(Charsets.UTF_8)).toString())
                 val jbId = Uuid.parse(java.util.UUID.nameUUIDFromBytes("$pGroup::jailbreak".toByteArray(Charsets.UTF_8)).toString())
                 val nsfwId = Uuid.parse(java.util.UUID.nameUUIDFromBytes("$pGroup::nsfw".toByteArray(Charsets.UTF_8)).toString())
+                val enhanceId = Uuid.parse(java.util.UUID.nameUUIDFromBytes("$pGroup::enhanceDefinitions".toByteArray(Charsets.UTF_8)).toString())
+                if (inj.id == enhanceId) {
+                    if ("enhanceDefinitions" in disabledMarkers) return@mapNotNull null
+                    if (messages.any { m ->
+                            m.annotations.any { a -> a is UIMessageAnnotation.PresetSlot && a.identifier == "enhanceDefinitions" } ||
+                                (m.role == MessageRole.SYSTEM && m.toText().trim() == inj.content.trim())
+                        }
+                    ) {
+                        return@mapNotNull null
+                    }
+                    return@mapNotNull inj
+                }
+                if (inj.id == nsfwId) {
+                    if ("nsfw" in disabledMarkers) return@mapNotNull null
+                    if (messages.any { m ->
+                            m.annotations.any { a -> a is UIMessageAnnotation.PresetSlot && a.identifier == "nsfw" } ||
+                                (m.role == MessageRole.SYSTEM && m.toText().trim() == inj.content.trim())
+                        }
+                    ) {
+                        return@mapNotNull null
+                    }
+                    return@mapNotNull inj
+                }
                 if (inj.id == mainId) {
                     if ("main" in disabledMarkers) return@mapNotNull null
+                    if (messages.any { m -> m.annotations.any { a -> a is UIMessageAnnotation.PresetSlot && a.identifier == "main" } }) {
+                        return@mapNotNull null
+                    }
                     val effectiveForbidMain = forbidOverridesMain || inj.forbidOverrides
                     if (effectiveForbidMain) {
                         if (firstSysMsgText.isNotEmpty() && firstSysMsgText.contains(inj.content)) {
@@ -688,9 +863,15 @@ internal fun collectInjections(
                         return@mapNotNull null
                     }
                 }
-                if (inj.id == jbId || inj.id == nsfwId) {
-                    if ("jailbreak" in disabledMarkers && inj.id == jbId) return@mapNotNull null
-                    if ("nsfw" in disabledMarkers && inj.id == nsfwId) return@mapNotNull null
+                if (inj.id == jbId) {
+                    if ("jailbreak" in disabledMarkers) return@mapNotNull null
+                    if (messages.any { m ->
+                            m.annotations.any { a -> a is UIMessageAnnotation.PresetSlot && a.identifier == "jailbreak" } ||
+                                (m.role == MessageRole.SYSTEM && m.toText().trim() == inj.content.trim())
+                        }
+                    ) {
+                        return@mapNotNull null
+                    }
                     if (presetJailbreakBaseContent == null || inj.id == jbId) {
                         presetJailbreakBaseContent = inj.content
                     }
@@ -704,7 +885,11 @@ internal fun collectInjections(
                             } else {
                                 cardPhi
                             }
-                            inj.copy(content = resolvedJb)
+                            if (messages.any { it.role == MessageRole.SYSTEM && it.toText().trim() == resolvedJb.trim() }) {
+                                null
+                            } else {
+                                inj.copy(content = resolvedJb)
+                            }
                         }
                     }
                 }
@@ -739,6 +924,12 @@ internal fun collectInjections(
                                     placement = if (message.role == MessageRole.USER) RegexPlacement.USER_INPUT else RegexPlacement.AI_OUTPUT,
                                     isPrompt = true,
                                     depth = regexDepth,
+                                    substitute = { s ->
+                                        val cName = assistant.tavernData?.nickname?.takeIf { it.isNotBlank() } ?: assistant.name
+                                        val uName = userName.ifBlank { "User" }
+                                        s.replace("{{char}}", cName, ignoreCase = true)
+                                            .replace("{{user}}", uName, ignoreCase = true)
+                                    },
                                 )
                             )
                         } else {
@@ -753,12 +944,13 @@ internal fun collectInjections(
         // 官方 match_* 开关：按条目决定哪些角色卡字段纳入扫描（默认只扫聊天）
         val tav = assistant.tavernData
         fun buildCharScanContext(entry: PromptInjection.RegexInjection): String = buildString {
-            if (tav == null) return@buildString
-            if (entry.matchCharacterDescription && tav.description.isNotBlank()) appendLine(tav.description)
-            if (entry.matchCharacterPersonality && tav.personality.isNotBlank()) appendLine(tav.personality)
-            if (entry.matchScenario && tav.scenario.isNotBlank()) appendLine(tav.scenario)
-            if (entry.matchCreatorNotes && tav.creatorNotes.isNotBlank()) appendLine(tav.creatorNotes)
-            if (entry.matchCharacterDepthPrompt && tav.depthPrompt.isNotBlank()) appendLine(tav.depthPrompt)
+            if (tav != null) {
+                if (entry.matchCharacterDescription && tav.description.isNotBlank()) appendLine(tav.description)
+                if (entry.matchCharacterPersonality && tav.personality.isNotBlank()) appendLine(tav.personality)
+                if (entry.matchScenario && tav.scenario.isNotBlank()) appendLine(tav.scenario)
+                if (entry.matchCreatorNotes && tav.creatorNotes.isNotBlank()) appendLine(tav.creatorNotes)
+                if (entry.matchCharacterDepthPrompt && tav.depthPrompt.isNotBlank()) appendLine(tav.depthPrompt)
+            }
             if (entry.matchPersonaDescription && personaDescription.isNotBlank()) appendLine(personaDescription)
         }.trim()
 
@@ -837,24 +1029,73 @@ internal fun collectInjections(
             null
         }
 
+        // 宏替换函数提前构造：同时用于关键词匹配前 substituteParams 与扫描后 WORLD_INFO 正则替换
+        val charName = assistant.tavernData?.nickname?.takeIf { it.isNotBlank() } ?: assistant.name
+        val resolvedUserName = userName.ifBlank { "User" }
+        val wiMacroSub: (String) -> String = { s ->
+            s.replace("{{char}}", charName, ignoreCase = true)
+                .replace("{{user}}", resolvedUserName, ignoreCase = true)
+        }
+
+        // 记录每条目的所属世界书名与 sortedEntries 中的策略位次（保留 worldInfoCharacterStrategy 顺序）
+        val worldByEntryId = HashMap<Uuid, String>(sortedEntries.size)
+        val sortedEntriesIndex = HashMap<Uuid, Int>(sortedEntries.size)
+        val allEntriesById = HashMap<Uuid, PromptInjection.RegexInjection>(sortedEntries.size)
+        sortedEntries.forEachIndexed { idx, (book, entry) ->
+            worldByEntryId[entry.id] = book.name
+            sortedEntriesIndex[entry.id] = idx
+            allEntriesById[entry.id] = entry
+        }
+
+        // 对齐上游 WorldInfoTimedEffects.checkTimedEffects()（world-info.js:619-688）：
+        // 扫描前先基于当前 chatLength = nonSystemMessages.size 评估本轮生效的 sticky / cooldown，
+        // 删楼/回滚（chatLength <= start && !protected）自动撤销，sticky 到期无缝转入 protected cooldown。
+        val chatLength = nonSystemMessages.size
+        val activeStickyIds = mutableSetOf<Uuid>()
+        val activeCooldownIds = mutableSetOf<Uuid>()
+        val priorLegacyStickyIds: Set<Uuid>
+        val priorLegacyCooldownIds: Set<Uuid>
+        if (stickyRecords != null && cooldownRecords != null) {
+            priorLegacyStickyIds = emptySet()
+            priorLegacyCooldownIds = emptySet()
+            checkTimedEffectRecords(
+                chatLength = chatLength,
+                allEntriesById = allEntriesById,
+                stickyRecords = stickyRecords,
+                cooldownRecords = cooldownRecords,
+                legacySticky = activeStickyEntries,
+                legacyCooldown = cooldownEntries,
+                isDryRun = isDryRun,
+                outActiveStickyIds = activeStickyIds,
+                outActiveCooldownIds = activeCooldownIds,
+            )
+        } else {
+            priorLegacyStickyIds = activeStickyEntries.filterValues { it > 0 }.keys.toSet()
+            priorLegacyCooldownIds = cooldownEntries.filterValues { it > 0 }.keys.toSet()
+            activeStickyIds.addAll(priorLegacyStickyIds)
+            activeCooldownIds.addAll(priorLegacyCooldownIds)
+        }
+
         // 官方 checkWorldInfo 单循环共享状态：
         // allActivatedEntries（Map，key=world.uid 去重）、递归缓冲、failedProbabilityChecks、skew、预算
         val activatedEntries = mutableListOf<PromptInjection.RegexInjection>()
         val knownIds = mutableSetOf<Uuid>()
         var recursionContext = ""
+        var allActivatedBudgetTokens = 0
         var skew = 0
-        var currentLevel = 0
         var overflowed = false
         var count = 0
         // 官方 scan_state：INITIAL / RECURSION / MIN_ACTIVATIONS（官方 world_info_scan_type 枚举）
         var scanState = 0 // 0=INITIAL 1=RECURSION 2=MIN_ACTIVATIONS
-        // 官方 availableRecursionDelayLevels：全部条目的 delay_until_recursion 去重升序，逐级开放
+        // 官方 availableRecursionDelayLevels（world-info.js:4754-4759）：
+        // 全部条目的 delay_until_recursion 去重升序，并在循环开始前预加载第 1 级（避免首轮递归空转）
         val availableLevels = sortedEntries
             .map { it.second.delayUntilRecursion }
             .filter { it > 0 }
             .distinct()
             .sorted()
             .toMutableList()
+        var currentLevel = if (availableLevels.isNotEmpty()) availableLevels.removeAt(0) else 0
         // 官方预算（world-info.js）：budget = round(world_info_budget% × maxContext / 100) || 1；cap > 0 时封顶。
         // maxContext 必须取模型/预设上下文窗口上限（默认 16384），绝不能用当前聊天消息实时 token 数作为分母（否则新对话只有几十 token 会导致正常世界书条目全部被判溢出丢弃）。
         val effectiveMaxContext = when {
@@ -866,9 +1107,13 @@ internal fun collectInjections(
             .let { if (worldInfoBudgetCap > 0 && it > worldInfoBudgetCap) worldInfoBudgetCap else it }
 
         // 官方 while (scanState)：INITIAL → (RECURSION / MIN_ACTIVATIONS / 层级开放) 循环
-        // max_recursion_steps 语义（官方）：每轮开头检查 count >= 上限则停止，count 从 0 起算，
-        // 即总扫描轮数上限 = max_recursion_steps；0 = 不限制
-        while (worldInfoMaxRecursionSteps <= 0 || count < worldInfoMaxRecursionSteps) {
+        // 上游 world-info.js:4767, 6241：min_activations 开启时与 max_recursion_steps 互斥；同时设置安全硬上限防异常死循环。
+        val effectiveMaxSteps = when {
+            worldInfoMinActivations > 0 -> MAX_WORLD_INFO_SCAN_DEPTH + 64
+            worldInfoMaxRecursionSteps > 0 -> worldInfoMaxRecursionSteps
+            else -> MAX_WORLD_INFO_SCAN_DEPTH + 64
+        }
+        while (count < effectiveMaxSteps) {
             count++
             val isRecursion = scanState == 1
             val newlyTriggered = mutableListOf<PromptInjection.RegexInjection>()
@@ -878,7 +1123,7 @@ internal fun collectInjections(
             // 必须攒齐后统一按相似度取前 N 条（vector_max_entries 语义）。
             val vectorHits = mutableListOf<Pair<PromptInjection.RegexInjection, Double>>()
 
-            for ((lorebook, entry) in sortedEntries) {
+            for ((_, entry) in sortedEntries) {
                 // 官方：已激活条目和概率失败过的条目直接跳过
                 if (knownIds.contains(entry.id) || failedProbabilityIds.contains(entry.id)) continue
 
@@ -895,30 +1140,27 @@ internal fun collectInjections(
                 val effectiveDelay = delayOverrideEntries[entry.id] ?: entry.delay
                 if (effectiveDelay > 0 && nonSystemMessages.size < effectiveDelay) continue
 
+                val isSticky = entry.id in activeStickyIds
+                val isCooldown = entry.id in activeCooldownIds
+
                 // 冷却中的条目跳过（官方 isCooldown && !isSticky：粘性豁免）
-                if (cooldownEntries.containsKey(entry.id) && !activeStickyEntries.containsKey(entry.id)) continue
+                if (isCooldown && !isSticky) continue
 
                 // 官方：非递归扫描跳过所有 delay_until_recursion 条目（粘性豁免）
-                if (entry.delayUntilRecursion > 0 &&
-                    !isRecursion &&
-                    !activeStickyEntries.containsKey(entry.id)
-                ) {
+                if (entry.delayUntilRecursion > 0 && !isRecursion && !isSticky) {
                     continue
                 }
 
                 // 官方：递归扫描只放行层级 <= 当前开放层级的条目（粘性豁免）
-                if (isRecursion &&
-                    entry.delayUntilRecursion > currentLevel &&
-                    !activeStickyEntries.containsKey(entry.id)
-                ) {
+                if (isRecursion && entry.delayUntilRecursion > currentLevel && !isSticky) {
                     continue
                 }
 
                 // 官方：exclude_recursion 条目在递归扫描中被跳过（官方还要求全局递归开关开启；
                 // 全局递归关时 delay_until_recursion 层级开放也走 RECURSION 状态，但官方不视其为递归，不排除）
-                if (isRecursion && worldInfoRecursive && entry.excludeRecursion && !activeStickyEntries.containsKey(entry.id)) continue
+                if (isRecursion && worldInfoRecursive && entry.excludeRecursion && !isSticky) continue
 
-                // 官方 world-info.js:4763-4770：装饰器判定在关键词扫描之前、constant/sticky 之前。
+                // 官方 world-info.js:4875-4884：装饰器判定在关键词扫描之前、constant/sticky 之前。
                 // @@activate → 无条件激活（仍走后续分组/概率/预算检查）；@@dont_activate → 直接跳过。
                 val decorators = decoratorsByEntryId[entry.id].orEmpty()
                 if (decorators.contains(WORLD_INFO_DECORATOR_ACTIVATE)) {
@@ -929,9 +1171,8 @@ internal fun collectInjections(
                     continue
                 }
 
-                // 官方 WorldInfoBuffer.get：条目 scanDepth 优先，否则全局深度 + skew；
-                // 官方 startDepth 恒为 0（advanceScan 只增 skew），min_activations 推进时整段重扫
-                val depth = entry.scanDepth ?: (worldInfoDepth + skew)
+                // 官方 WorldInfoBuffer.get：条目 scanDepth 优先，否则全局深度 + skew，并截断至 MAX_SCAN_DEPTH(1000)
+                val depth = (entry.scanDepth ?: (worldInfoDepth + skew)).coerceIn(0, MAX_WORLD_INFO_SCAN_DEPTH)
                 val chatContext = extractContextForMatching(scanMessages, depth, 0)
                 // 官方 match_*：只把该条目开启的角色卡字段纳入扫描
                 val entryCharScan = buildCharScanContext(entry)
@@ -950,20 +1191,20 @@ internal fun collectInjections(
 
                 // CCv3 @@exclude_keys：只要扫描上下文命中任一排除词（含 constantActive 常驻条目，仅 @@activate 除外），本轮立即跳过
                 if (entry.excludeKeys.isNotEmpty() &&
-                    entry.matchesAnyKey(entry.excludeKeys, context)
+                    entry.matchesAnyKey(entry.excludeKeys, context, substituteKey = wiMacroSub)
                 ) {
                     continue
                 }
 
                 // 官方：constant / 激活中 sticky 条目直接加入（constant 在前，sticky 在后）
-                if (entry.constantActive || activeStickyEntries.containsKey(entry.id)) {
+                if (entry.constantActive || isSticky) {
                     newlyTriggered.add(entry)
                     continue
                 }
 
-                if (entry.isTriggered(context, rollProbability = false)) {
+                if (entry.isTriggered(context, rollProbability = false, substituteKey = wiMacroSub)) {
                     newlyTriggered.add(entry)
-                    triggeredScores[entry.id] = entry.matchedKeyScore(context)
+                    triggeredScores[entry.id] = entry.matchedKeyScore(context, substituteKey = wiMacroSub)
                 } else if (entry.vectorized && PromptInjectionTransformer.vectorWorldInfoEnabled) {
                     // [v249] 诊断：确认向量分支真的被进入（真机验证用，后续可降级）
                     if (vectorHits.isEmpty()) {
@@ -1010,48 +1251,48 @@ internal fun collectInjections(
                 }
             }
 
-            // 官方：组选后逐条掷概率 + 预算（newEntries.sort：粘性优先，再按 sortedEntries 顺序）
+            // 官方：先按 sticky 优先 + sortedEntries 位次排序（保留 worldInfoCharacterStrategy 顺序），再执行 Inclusion Groups 筛选
+            val orderedTriggered = newlyTriggered.sortedWith(
+                compareByDescending<PromptInjection.RegexInjection> { it.id in activeStickyIds }
+                    .thenBy { sortedEntriesIndex[it.id] ?: Int.MAX_VALUE }
+            )
             val found = selectGroupWinners(
-                newlyTriggered = newlyTriggered,
+                newlyTriggered = orderedTriggered,
                 triggeredScores = triggeredScores,
-                activeStickyEntries = activeStickyEntries,
+                activeStickyIds = activeStickyIds,
                 alreadyActivated = activatedEntries,
                 globalUseGroupScoring = worldInfoUseGroupScoring,
             )
             val accepted = mutableListOf<PromptInjection.RegexInjection>()
             var pendingIgnoreBudget = found.count { it.ignoreBudget }
-            // 官方 newContent：本轮概率已通过的条目内容（含预算溢出的，官方 += 在预算检查之前）
             var newContentTokens = 0
-            for (entry in found.sortedWith(
-                compareByDescending<PromptInjection.RegexInjection> { activeStickyEntries.containsKey(it.id) }
-                    .thenByDescending { it.priority }
-            )) {
+            for (entry in found) {
                 pendingIgnoreBudget -= if (entry.ignoreBudget) 1 else 0
                 // 官方：预算溢出后非 ignoreBudget 条目不再注入（后面还有 ignoreBudget 则跳过，否则停止）
                 if (overflowed && !entry.ignoreBudget) {
                     if (pendingIgnoreBudget > 0) continue else break
                 }
                 // 官方 verifyProbability：useProbability 且 <100 才掷；sticky 免掷；失败记入 failedProbabilityChecks
-                if (entry.useProbability && entry.probability < 100 && !activeStickyEntries.containsKey(entry.id)) {
+                if (entry.useProbability && entry.probability < 100 && entry.id !in activeStickyIds) {
                     if (Random.nextInt(100) >= entry.probability) {
                         failedProbabilityIds.add(entry.id)
                         continue
                     }
                 }
                 if (!entry.ignoreBudget) {
-                    // 官方预算检查：递归缓冲 token + 本轮内容 token >= 预算 → 溢出，该条目也不注入
-                    if (countTokens(recursionContext, tokenizerMode) + newContentTokens +
-                        countTokens(entry.content, tokenizerMode) >= budget
-                    ) {
+                    val entryTokens = countTokens(entry.content, tokenizerMode)
+                    // 跨轮预算累计：使用所有已激活非 ignoreBudget 条目 token 总和（含 preventRecursion 条目），避免跨轮漏算；
+                    // 溢出被跳过的条目不再累加 newContentTokens。
+                    if (allActivatedBudgetTokens + newContentTokens + entryTokens >= budget) {
                         overflowed = true
                         if (worldInfoOverflowAlert) onOverflow()
-                        newContentTokens += countTokens(entry.content, tokenizerMode)
                         continue
                     }
-                    newContentTokens += countTokens(entry.content, tokenizerMode)
+                    newContentTokens += entryTokens
                 }
                 accepted.add(entry)
             }
+            allActivatedBudgetTokens += newContentTokens
 
             val newOnes = accepted.filter { it.id !in knownIds }
             newOnes.forEach { knownIds.add(it.id) }
@@ -1080,11 +1321,15 @@ internal fun collectInjections(
                 nextScanState = 1
             }
             // 3. min_activations 未满足 → 扫描深度 +1 重扫（官方 buffer.advanceScan），
-            //    深度超限（min_activations_depth_max 或全部消息）才停；min 扫描不带递归缓冲
+            //    严格以「下一步深度」对照 min_activations_depth_max / MAX_SCAN_DEPTH(1000) / 消息总数，杜绝越界 +1 与空转
             val minNotSatisfied = worldInfoMinActivations > 0 && activatedEntries.size < worldInfoMinActivations
-            val overMaxDepth = (worldInfoMinActivationsDepthMax > 0 &&
-                worldInfoDepth + skew > worldInfoMinActivationsDepthMax) ||
-                (worldInfoDepth + skew > nonSystemMessages.size)
+            val nextDepth = worldInfoDepth + skew + 1
+            val maxAllowedDepth = if (worldInfoMinActivationsDepthMax > 0) {
+                minOf(worldInfoMinActivationsDepthMax, MAX_WORLD_INFO_SCAN_DEPTH)
+            } else {
+                MAX_WORLD_INFO_SCAN_DEPTH
+            }
+            val overMaxDepth = nextDepth > maxAllowedDepth || nextDepth > nonSystemMessages.size
             if (nextScanState == -1 && !overflowed && minNotSatisfied && !overMaxDepth) {
                 nextScanState = 2
                 skew++
@@ -1096,15 +1341,14 @@ internal fun collectInjections(
             }
             // [v228 S5] ST WORLDINFO_SCAN_DONE（world-info.js:5149-5175，events.js:98）：
             //   官方注释「after each scan loop」——**每轮扫描结束后发一次**（含最后一轮）。
-            //   载荷形状逐字对齐 :5150-5174（state/new/activated/sortedEntries/recursionDelay/budget/timedEffects）。
-            //   ⚠️ 本地是 fireEvent（单向）：ST 允许监听者改写 args，这里不回读（已在 KDoc 登记）。
+            //   new.all = 组选后、概率检查前的候选列表（found）；new.successful = 最终通过本轮的条目（newOnes）。
             if (sortedEntriesJson != null) worldInfoEventSink?.invoke(
                 TavernWorldInfoEvents.EVENT_SCAN_DONE,
                 TavernWorldInfoEvents.scanDonePayload(
                     loopCount = count,
                     currentState = scanState,
                     nextState = nextScanState,
-                    newAll = accepted,
+                    newAll = found,
                     newSuccessful = newOnes,
                     activatedEntries = activatedEntries,
                     activatedText = activatedEntries.joinToString("\n") { it.content },
@@ -1113,6 +1357,9 @@ internal fun collectInjections(
                     availableLevels = availableLevels.toList(),
                     budget = budget,
                     overflowed = overflowed,
+                    stickyEffects = activeStickyEntries,
+                    cooldownEffects = cooldownEntries,
+                    delayEffects = delayOverrideEntries,
                 ),
             )
             if (nextScanState == -1) break
@@ -1120,12 +1367,6 @@ internal fun collectInjections(
         }
 
         // [取证] 世界书激活结果落日志。
-        //
-        // 用户反馈「不知道世界书有没有真的生效」时，这条日志能直接回答：
-        //   - 最终激活几条、每条的名字/位置/字符数
-        //   - 是否发生预算溢出、概率检查失败多少条
-        // 没有这条，`internalMessages=8` 这种计数无法区分
-        // 「世界书没命中」和「命中了但被预设覆盖」。
         runCatching {
             val summary = activatedEntries.joinToString(", ") { entry ->
                 "${entry.name}[${entry.position.name.lowercase()}/${entry.content.length}ch]"
@@ -1136,15 +1377,12 @@ internal fun collectInjections(
                     "entries=[${summary.take(600)}]",
             )
         }
-        val autoIds = activatedEntries.mapNotNull { it.automationId.trim().takeIf { id -> id.isNotEmpty() } }.distinct()
-        PromptInjectionTransformer.recordActivatedAutomationIds("${assistant.id}:default", autoIds)
-
-        val charName = assistant.tavernData?.nickname?.takeIf { it.isNotBlank() } ?: assistant.name
-        val resolvedUserName = userName.ifBlank { "User" }
-        val wiMacroSub: (String) -> String = { s ->
-            s.replace("{{char}}", charName, ignoreCase = true)
-                .replace("{{user}}", resolvedUserName, ignoreCase = true)
+        if (!isDryRun) {
+            val autoIds = activatedEntries.mapNotNull { it.automationId.trim().takeIf { id -> id.isNotEmpty() } }.distinct()
+            PromptInjectionTransformer.recordActivatedAutomationIds(scopeKey ?: "${assistant.id}:default", autoIds)
         }
+
+        val finalActivatedForEvent = mutableListOf<PromptInjection.RegexInjection>()
         for (entry in activatedEntries) {
             if ("worldInfoBefore" in disabledMarkers && entry.position == InjectionPosition.BEFORE_CHARACTER) {
                 continue
@@ -1159,7 +1397,7 @@ internal fun collectInjections(
                     placement = RegexPlacement.WORLD_INFO,
                     isMarkdown = false,
                     isPrompt = true,
-                    depth = entry.injectDepth,
+                    depth = if (entry.position == InjectionPosition.AT_DEPTH) entry.injectDepth else null,
                     substitute = wiMacroSub,
                 )
             } else {
@@ -1175,8 +1413,54 @@ internal fun collectInjections(
             } else {
                 entry
             }
-            injections.add(formattedEntry)
-            handleStickyCooldown(entry, activeStickyEntries, cooldownEntries)
+            // 对齐上游 world-info.js:5207-5210：经 WORLD_INFO 正则或本身为空的条目不向 prompt 注入空消息，
+            // 但仍保留在 activatedEntries / WORLD_INFO_ACTIVATED 供 timedEffects 与 WI Tracer 追踪。
+            if (formattedContent.isNotEmpty()) {
+                injections.add(formattedEntry)
+            }
+            finalActivatedForEvent.add(formattedEntry)
+        }
+
+        // 对齐上游 world-info.js:5274 `timedEffects.setTimedEffects(allActivatedEntries)`：
+        // dry run 绝不修改 timedEffects 状态。
+        if (!isDryRun) {
+            if (stickyRecords != null && cooldownRecords != null) {
+                applyActivatedTimedEffectRecords(
+                    chatLength = chatLength,
+                    activatedEntries = activatedEntries,
+                    stickyRecords = stickyRecords,
+                    cooldownRecords = cooldownRecords,
+                    legacySticky = activeStickyEntries,
+                    legacyCooldown = cooldownEntries,
+                )
+            } else {
+                // 兼容旧 Map 模式：先推进本轮前已存在的 sticky/cooldown，再登记本轮新激活的条目（避免当轮刚激活就被扣 1）
+                val newlyEnteredCooldownFromSticky = tickLegacySticky(
+                    activeStickyEntries = activeStickyEntries,
+                    cooldownTracker = cooldownEntries,
+                    priorStickyIds = priorLegacyStickyIds,
+                    entriesById = allEntriesById,
+                )
+                tickLegacyCooldowns(
+                    cooldownEntries = cooldownEntries,
+                    priorCooldownIds = priorLegacyCooldownIds - newlyEnteredCooldownFromSticky,
+                )
+                for (entry in activatedEntries) {
+                    handleStickyCooldown(entry, activeStickyEntries, cooldownEntries)
+                }
+            }
+        }
+
+        // 对齐上游 world-info.js:900-903 `WORLD_INFO_ACTIVATED`：
+        // 仅在非 dry-run 且有激活条目时广播，供 JS-Slash-Runner WI Tracer 与 LittleWhiteBox 消费。
+        if (!isDryRun && finalActivatedForEvent.isNotEmpty()) {
+            worldInfoEventSink?.invoke(
+                TavernWorldInfoEvents.EVENT_WORLD_INFO_ACTIVATED,
+                TavernWorldInfoEvents.activatedPayload(
+                    entries = finalActivatedForEvent,
+                    worldByEntryId = worldByEntryId,
+                ),
+            )
         }
     }
 
@@ -1193,91 +1477,252 @@ internal fun collectInjections(
  *
  * 分组跨全部 Lorebook（官方 global/character/chat/persona 世界书共同参与分组）。
  */
+private const val MAX_WORLD_INFO_SCAN_DEPTH = 1000
+
+private fun extractGroupLabels(entry: PromptInjection.RegexInjection): List<String> = buildList {
+    entry.group.split(",").map { it.trim() }.filter { it.isNotEmpty() }.let { addAll(it) }
+    entry.inclusionGroup.split(",").map { it.trim() }.filter { it.isNotEmpty() }.let { addAll(it) }
+}.distinct()
+
 private fun selectGroupWinners(
     newlyTriggered: List<PromptInjection.RegexInjection>,
     triggeredScores: Map<Uuid, Int>,
-    activeStickyEntries: Map<Uuid, Int>,
+    activeStickyIds: Set<Uuid>,
     alreadyActivated: List<PromptInjection.RegexInjection>,
     globalUseGroupScoring: Boolean = false,
 ): List<PromptInjection.RegexInjection> {
     if (newlyTriggered.isEmpty()) return emptyList()
 
-    val grouped = newlyTriggered
-        .filter { it.group.isNotBlank() || it.inclusionGroup.isNotBlank() }
-        .flatMap { entry ->
-            val labels = buildList {
-                if (entry.group.isNotBlank()) add(entry.group)
-                entry.inclusionGroup.split(",").map { it.trim() }.filter { it.isNotEmpty() }.let { addAll(it) }
-            }.distinct()
-            labels.map { label -> label to entry }
+    // 对齐上游 filterByInclusionGroups（world-info.js:5388-5465）：
+    // 使用共享 survivingIds 集合做跨组联动剔除，彻底避免同属多分组的条目被重复激活或在 A 组落选 B 组胜出。
+    val grouped = LinkedHashMap<String, MutableList<PromptInjection.RegexInjection>>()
+    for (entry in newlyTriggered) {
+        val labels = extractGroupLabels(entry)
+        for (label in labels) {
+            grouped.getOrPut(label) { mutableListOf() }.add(entry)
         }
-        .groupBy({ it.first }, { it.second })
-    val ungrouped = newlyTriggered.filter { it.group.isBlank() && it.inclusionGroup.isBlank() }
-    val activated = mutableListOf<PromptInjection.RegexInjection>()
-    activated.addAll(ungrouped)
+    }
+    if (grouped.isEmpty()) return newlyTriggered
 
-    for ((_, entries) in grouped) {
-        // 官方 filterGroupsByTimedEffects：组内粘性条目胜出，非粘性全部移除
-        val stickyEntries = entries.filter { activeStickyEntries.containsKey(it.id) }
+    val survivingIds = newlyTriggered.map { it.id }.toMutableSet()
+    val hasStickyMap = HashMap<String, Boolean>(grouped.size)
+
+    // 1. filterGroupsByTimedEffects：组内存在粘性条目时，仅保留粘性条目并从全局存活集中剔除非粘性条目
+    for ((groupKey, entries) in grouped) {
+        val stickyEntries = entries.filter { it.id in activeStickyIds }
         if (stickyEntries.isNotEmpty()) {
-            activated.addAll(stickyEntries)
+            hasStickyMap[groupKey] = true
+            val stickySet = stickyEntries.map { it.id }.toSet()
+            for (e in entries) {
+                if (e.id !in stickySet) survivingIds.remove(e.id)
+            }
+        } else {
+            hasStickyMap[groupKey] = false
+        }
+    }
+
+    // 2. filterGroupsByScoring：对组内全部成员算分取 maxScore，仅淘汰参与评分且分数低于 maxScore 的条目
+    val isScored = { entry: PromptInjection.RegexInjection -> entry.useGroupScoring || globalUseGroupScoring }
+    for ((groupKey, entries) in grouped) {
+        if (hasStickyMap[groupKey] == true) continue
+        if (!globalUseGroupScoring && entries.none { it.useGroupScoring }) continue
+        val alive = entries.filter { it.id in survivingIds }
+        if (alive.size <= 1) continue
+        val maxScore = alive.maxOf { triggeredScores[it.id] ?: 0 }
+        for (e in alive) {
+            if (isScored(e) && (triggeredScores[e.id] ?: 0) < maxScore) {
+                survivingIds.remove(e.id)
+            }
+        }
+    }
+
+    val alreadyActivatedLabels = alreadyActivated.flatMap(::extractGroupLabels).toSet()
+
+    // 3. 逐组决出唯一胜者（跨轮仅检查当前组键 groupKey 是否已激活）
+    for ((groupKey, entries) in grouped) {
+        if (hasStickyMap[groupKey] == true) continue
+        val alive = entries.filter { it.id in survivingIds }
+        if (alive.isEmpty()) continue
+
+        if (groupKey in alreadyActivatedLabels) {
+            alive.forEach { survivingIds.remove(it.id) }
             continue
         }
+        if (alive.size <= 1) continue
 
-        // 官方：该组标签在本次扫描中已激活过任何条目 → 其余条目全部移除
-        // （官方按 group 标签比对 allActivatedEntries，即使上轮的胜者本轮不再命中也要拦下）
-        val alreadyActivatedLabels = alreadyActivated.flatMap { entry ->
-            buildList {
-                if (entry.group.isNotBlank()) add(entry.group)
-                entry.inclusionGroup.split(",").map { it.trim() }.filter { it.isNotEmpty() }.let { addAll(it) }
-            }.distinct()
-        }.toSet()
-        if (entries.any { entry ->
-                buildList {
-                    if (entry.group.isNotBlank()) add(entry.group)
-                    entry.inclusionGroup.split(",").map { it.trim() }.filter { it.isNotEmpty() }.let { addAll(it) }
-                }.any { it in alreadyActivatedLabels }
-            }
-        ) continue
-
-        // 官方 filterGroupsByScoring：全局 use_group_scoring 与条目开关取或
-        // 先移除“参与评分且分数低于组内最高”的条目（未参与评分的条目保留，随后仍参与 override/加权随机）
-        val isScored = { entry: PromptInjection.RegexInjection -> entry.useGroupScoring || globalUseGroupScoring }
-        val scored = entries.filter(isScored)
-        val survivors = if (scored.isNotEmpty()) {
-            val maxScore = scored.maxOf { triggeredScores[it.id] ?: 0 }
-            entries.filter { !isScored(it) || (triggeredScores[it.id] ?: 0) == maxScore }
+        val overrides = alive.filter { it.groupOverride || it.groupPriority }
+        val winner = if (overrides.isNotEmpty()) {
+            overrides.maxByOrNull { it.priority } ?: overrides.first()
         } else {
-            entries
-        }
-
-        // 官方 groupOverride：在评分幸存者中取 order（优先级）最高的覆盖条目
-        val overrides = survivors.filter { it.groupOverride || it.groupPriority }
-        val finalCandidates = if (overrides.isNotEmpty()) {
-            listOf(overrides.maxByOrNull { it.priority } ?: overrides.first())
-        } else {
-            survivors
-        }
-
-        // 官方：加权随机选 1 条
-        val totalWeight = finalCandidates.sumOf { it.groupWeight.toLong() }
-        val selected = if (totalWeight <= 0) {
-            finalCandidates.firstOrNull()
-        } else {
-            var roll = Random.nextLong(totalWeight)
-            var picked: PromptInjection.RegexInjection? = null
-            for (entry in finalCandidates) {
-                roll -= entry.groupWeight.toLong()
-                if (roll < 0) {
-                    picked = entry
-                    break
+            val totalWeight = alive.sumOf { it.groupWeight.toLong() }
+            if (totalWeight <= 0) {
+                alive.first()
+            } else {
+                var roll = Random.nextLong(totalWeight)
+                var picked: PromptInjection.RegexInjection? = null
+                for (entry in alive) {
+                    roll -= entry.groupWeight.toLong()
+                    if (roll < 0) {
+                        picked = entry
+                        break
+                    }
                 }
+                picked ?: alive.first()
             }
-            picked ?: finalCandidates.first()
         }
-        selected?.let { activated.add(it) }
+        for (e in alive) {
+            if (e.id != winner.id) survivingIds.remove(e.id)
+        }
     }
-    return activated
+
+    return newlyTriggered.filter { it.id in survivingIds }.distinctBy { it.id }
+}
+
+/**
+ * 对齐上游 WorldInfoTimedEffects.checkTimedEffects()（world-info.js:619-688）：
+ * 基于当前非系统消息数 [chatLength] 评估并清理 sticky/cooldown 区间记录。
+ */
+private fun checkTimedEffectRecords(
+    chatLength: Int,
+    allEntriesById: Map<Uuid, PromptInjection.RegexInjection>,
+    stickyRecords: MutableMap<Uuid, TimedEffectRecord>,
+    cooldownRecords: MutableMap<Uuid, TimedEffectRecord>,
+    legacySticky: MutableMap<Uuid, Int>,
+    legacyCooldown: MutableMap<Uuid, Int>,
+    isDryRun: Boolean,
+    outActiveStickyIds: MutableSet<Uuid>,
+    outActiveCooldownIds: MutableSet<Uuid>,
+) {
+    // 兼容旧版快照或 /wi-set-timed-effect 手动设置（存在 legacy int 但尚无 record 时自动锚定到当前 chatLength；
+    // dry-run 模式下只读生效、不修改任何 Map，保证 Preview 与 Live 一致）
+    if (!isDryRun) {
+        for ((id, remaining) in legacySticky) {
+            if (remaining > 0 && id !in stickyRecords) {
+                stickyRecords[id] = TimedEffectRecord(start = chatLength - 1, end = chatLength + remaining, protected = true)
+            }
+        }
+        for ((id, remaining) in legacyCooldown) {
+            if (remaining > 0 && id !in cooldownRecords) {
+                cooldownRecords[id] = TimedEffectRecord(start = chatLength - 1, end = chatLength + remaining, protected = true)
+            }
+        }
+    } else {
+        for ((id, remaining) in legacySticky) {
+            if (remaining > 0 && id !in stickyRecords) outActiveStickyIds.add(id)
+        }
+        for ((id, remaining) in legacyCooldown) {
+            if (remaining > 0 && id !in cooldownRecords) outActiveCooldownIds.add(id)
+        }
+    }
+
+    // 1. 检查 sticky
+    val stickyToRemove = mutableListOf<Uuid>()
+    val endedStickyEntries = mutableListOf<PromptInjection.RegexInjection>()
+    for ((id, rec) in stickyRecords) {
+        if (chatLength <= rec.start && !rec.protected) {
+            // 删楼/回滚/同楼层重生成：撤销效果
+            if (!isDryRun) stickyToRemove.add(id)
+            continue
+        }
+        val entry = allEntriesById[id]
+        if (entry == null) {
+            if (chatLength >= rec.end && !isDryRun) stickyToRemove.add(id)
+            continue
+        }
+        if (entry.sticky <= 0 && !rec.protected) {
+            if (!isDryRun) stickyToRemove.add(id)
+            continue
+        }
+        if (chatLength >= rec.end) {
+            if (!isDryRun) {
+                stickyToRemove.add(id)
+                endedStickyEntries.add(entry)
+            } else if (entry.cooldown > 0) {
+                outActiveCooldownIds.add(entry.id)
+            }
+            continue
+        }
+        outActiveStickyIds.add(id)
+        if (!isDryRun) legacySticky[id] = (rec.end - chatLength).coerceAtLeast(1)
+    }
+    if (!isDryRun) {
+        for (id in stickyToRemove) {
+            stickyRecords.remove(id)
+            legacySticky.remove(id)
+        }
+        // sticky 到期回调：若条目配置了 cooldown，立即进入 protected cooldown 并在当轮生效
+        for (entry in endedStickyEntries) {
+            if (entry.cooldown > 0) {
+                cooldownRecords[entry.id] = TimedEffectRecord(
+                    start = chatLength,
+                    end = chatLength + entry.cooldown,
+                    protected = true,
+                )
+                legacyCooldown[entry.id] = entry.cooldown
+                outActiveCooldownIds.add(entry.id)
+            }
+        }
+    }
+
+    // 2. 检查 cooldown
+    val cooldownToRemove = mutableListOf<Uuid>()
+    for ((id, rec) in cooldownRecords) {
+        if (id in outActiveCooldownIds) continue // 刚由 sticky 到期转入的 protected cooldown，当轮已生效
+        if (chatLength <= rec.start && !rec.protected) {
+            if (!isDryRun) cooldownToRemove.add(id)
+            continue
+        }
+        val entry = allEntriesById[id]
+        if (entry == null) {
+            if (chatLength >= rec.end && !isDryRun) cooldownToRemove.add(id)
+            continue
+        }
+        if (entry.cooldown <= 0 && !rec.protected) {
+            if (!isDryRun) cooldownToRemove.add(id)
+            continue
+        }
+        if (chatLength >= rec.end) {
+            if (!isDryRun) cooldownToRemove.add(id)
+            continue
+        }
+        outActiveCooldownIds.add(id)
+        if (!isDryRun) legacyCooldown[id] = (rec.end - chatLength).coerceAtLeast(1)
+    }
+    if (!isDryRun) {
+        for (id in cooldownToRemove) {
+            cooldownRecords.remove(id)
+            legacyCooldown.remove(id)
+        }
+    }
+}
+
+/** 对齐上游 WorldInfoTimedEffects.setTimedEffects()（world-info.js:710-736） */
+private fun applyActivatedTimedEffectRecords(
+    chatLength: Int,
+    activatedEntries: List<PromptInjection.RegexInjection>,
+    stickyRecords: MutableMap<Uuid, TimedEffectRecord>,
+    cooldownRecords: MutableMap<Uuid, TimedEffectRecord>,
+    legacySticky: MutableMap<Uuid, Int>,
+    legacyCooldown: MutableMap<Uuid, Int>,
+) {
+    for (entry in activatedEntries) {
+        if (entry.sticky > 0 && entry.id !in stickyRecords) {
+            stickyRecords[entry.id] = TimedEffectRecord(
+                start = chatLength,
+                end = chatLength + entry.sticky,
+                protected = false,
+            )
+            legacySticky[entry.id] = entry.sticky
+        }
+        if (entry.cooldown > 0 && entry.id !in cooldownRecords) {
+            cooldownRecords[entry.id] = TimedEffectRecord(
+                start = chatLength,
+                end = chatLength + entry.cooldown,
+                protected = false,
+            )
+            legacyCooldown[entry.id] = entry.cooldown
+        }
+    }
 }
 
 /**
@@ -1288,7 +1733,7 @@ private fun selectGroupWinners(
  */
 internal fun estimateTokens(text: String): Int = estimateTokensHeuristic(text)
 
-/** 处理粘性和冷却状态 */
+/** 处理粘性和冷却状态（兼容旧 Map 模式） */
 private fun handleStickyCooldown(
     entry: PromptInjection.RegexInjection,
     activeStickyEntries: MutableMap<Uuid, Int>,
@@ -1303,29 +1748,40 @@ private fun handleStickyCooldown(
     }
 }
 
-/** 推进粘性计数器：每次调用减1，到0时若条目有cooldown则自动进入冷却 */
-private fun tickSticky(activeStickyEntries: MutableMap<Uuid, Int>, cooldownTracker: MutableMap<Uuid, Int>, entries: List<PromptInjection.RegexInjection>) {
-    val entriesById = entries.associateBy { it.id }
+/** 推进旧 Map 模式粘性计数器：仅扣减扫描前已存在的 sticky，到期时自动转入 cooldown（当轮不再扣减） */
+private fun tickLegacySticky(
+    activeStickyEntries: MutableMap<Uuid, Int>,
+    cooldownTracker: MutableMap<Uuid, Int>,
+    priorStickyIds: Set<Uuid>,
+    entriesById: Map<Uuid, PromptInjection.RegexInjection>,
+): Set<Uuid> {
+    val newlyAddedCooldowns = mutableSetOf<Uuid>()
     val toRemove = mutableListOf<Uuid>()
-    for ((id, remaining) in activeStickyEntries) {
+    for (id in priorStickyIds) {
+        val remaining = activeStickyEntries[id] ?: continue
         if (remaining <= 1) {
             toRemove.add(id)
-            // sticky 到期 → 自动设 cooldown（对齐酒馆）
             val entry = entriesById[id]
             if (entry != null && entry.cooldown > 0) {
                 cooldownTracker[id] = entry.cooldown
+                newlyAddedCooldowns.add(id)
             }
         } else {
             activeStickyEntries[id] = remaining - 1
         }
     }
     toRemove.forEach { activeStickyEntries.remove(it) }
+    return newlyAddedCooldowns
 }
 
-/** 推进冷却计数器：每次调用减1，到0移除 */
-private fun tickCooldowns(cooldownEntries: MutableMap<Uuid, Int>) {
+/** 推进旧 Map 模式冷却计数器：仅扣减扫描前已存在的 cooldown */
+private fun tickLegacyCooldowns(
+    cooldownEntries: MutableMap<Uuid, Int>,
+    priorCooldownIds: Set<Uuid>,
+) {
     val toRemove = mutableListOf<Uuid>()
-    for ((id, remaining) in cooldownEntries) {
+    for (id in priorCooldownIds) {
+        val remaining = cooldownEntries[id] ?: continue
         if (remaining <= 1) {
             toRemove.add(id)
         } else {
@@ -1430,6 +1886,18 @@ internal fun applyInjections(
 
     fun insertBeforeCharBlock() {
         val beforeCharInjections = byPosition[InjectionPosition.BEFORE_CHARACTER]
+        val sentinelIdx = result.indexOfFirst { it.role == MessageRole.SYSTEM && it.toText() == MARKER_SENTINEL_WI_BEFORE }
+        if (sentinelIdx >= 0) {
+            result.removeAt(sentinelIdx)
+            if (!beforeCharInjections.isNullOrEmpty()) {
+                var insertIndex = sentinelIdx
+                createMergedInjectionMessages(beforeCharInjections).forEach { message ->
+                    result.add(insertIndex, message)
+                    insertIndex++
+                }
+            }
+            return
+        }
         if (!beforeCharInjections.isNullOrEmpty()) {
             var insertIndex = resolveMarkerInsertIndex("worldInfoBefore", defaultBeforeChar = true)
             insertIndex = findSafeInsertIndex(result, insertIndex)
@@ -1442,6 +1910,18 @@ internal fun applyInjections(
 
     fun insertAfterCharBlock() {
         val afterCharInjections = byPosition[InjectionPosition.AFTER_CHARACTER]
+        val sentinelIdx = result.indexOfFirst { it.role == MessageRole.SYSTEM && it.toText() == MARKER_SENTINEL_WI_AFTER }
+        if (sentinelIdx >= 0) {
+            result.removeAt(sentinelIdx)
+            if (!afterCharInjections.isNullOrEmpty()) {
+                var insertIndex = sentinelIdx
+                createMergedInjectionMessages(afterCharInjections).forEach { message ->
+                    result.add(insertIndex, message)
+                    insertIndex++
+                }
+            }
+            return
+        }
         if (!afterCharInjections.isNullOrEmpty()) {
             var insertIndex = resolveMarkerInsertIndex("worldInfoAfter", defaultBeforeChar = false)
             insertIndex = findSafeInsertIndex(result, insertIndex)
@@ -1489,16 +1969,21 @@ internal fun applyInjections(
         }
     }
 
-    // 找到主系统提示词消息的索引（自定义重排后角色卡/人设/合成头可能排在 main 前面，优先定位真正的 main 系统消息）
+    // 找到主系统提示词消息的索引（自定义重排后角色卡/人设/PresetSlot/合成头可能排在 main 前面；
+    // 若 main 被禁用导致无真正主系统消息，返回 -1 走下方新建 synthetic SYSTEM 消息分支，绝不误覆其他 SYSTEM 消息）
     val systemIndex = result.indexOfFirst { msg ->
+        msg.annotations.any { a -> a is UIMessageAnnotation.PresetSlot && a.identifier == "main" }
+    }.takeIf { it >= 0 } ?: result.indexOfFirst { msg ->
         msg.role == MessageRole.SYSTEM &&
             !msg.isSynthetic &&
             msg.annotations.none { a ->
-                a is UIMessageAnnotation.CharacterCardData || a is UIMessageAnnotation.ExampleMessage
+                a is UIMessageAnnotation.CharacterCardData ||
+                    a is UIMessageAnnotation.ExampleMessage ||
+                    a is UIMessageAnnotation.PresetSlot
             } &&
             !msg.toText().startsWith("[User Persona]") &&
             !msg.toText().startsWith("[Author's Note]")
-    }.takeIf { it >= 0 } ?: result.indexOfFirst { it.role == MessageRole.SYSTEM }
+    }
 
     // 处理 BEFORE_SYSTEM_PROMPT 和 AFTER_SYSTEM_PROMPT
     if (systemIndex >= 0) {
@@ -1579,7 +2064,6 @@ internal fun applyInjections(
 
     // 计算聊天记录区的尾部边界（默认顺序下等于 result.size；若 chatHistory 被拖到前面则精确锚定在聊天区末尾）
     fun resolveChatEndExclusive(): Int {
-        if (!hasCustomOrder) return result.size
         val lastChatIdx = result.indexOfLast { msg ->
             !msg.isSynthetic &&
                 (msg.role == MessageRole.USER || msg.role == MessageRole.ASSISTANT) &&
@@ -1666,14 +2150,18 @@ internal fun applyInjections(
                 AuthorNotePosition.BEFORE_PROMPT -> 0
                 AuthorNotePosition.IN_PROMPT -> {
                     val mainSysIdx = result.indexOfFirst { msg ->
+                        msg.annotations.any { a -> a is UIMessageAnnotation.PresetSlot && a.identifier == "main" }
+                    }.takeIf { it >= 0 } ?: result.indexOfFirst { msg ->
                         msg.role == MessageRole.SYSTEM &&
                             !msg.isSynthetic &&
                             msg.annotations.none { a ->
-                                a is UIMessageAnnotation.CharacterCardData || a is UIMessageAnnotation.ExampleMessage
+                                a is UIMessageAnnotation.CharacterCardData ||
+                                    a is UIMessageAnnotation.ExampleMessage ||
+                                    a is UIMessageAnnotation.PresetSlot
                             } &&
                             !msg.toText().startsWith("[User Persona]") &&
                             !msg.toText().startsWith("[Author's Note]")
-                    }.takeIf { it >= 0 } ?: result.indexOfFirst { it.role == MessageRole.SYSTEM }
+                    }
                     (mainSysIdx + 1).coerceAtLeast(0)
                 }
                 AuthorNotePosition.IN_CHAT -> {
@@ -1704,7 +2192,7 @@ internal fun applyInjections(
         }
     }
 
-    return result
+    return stripMarkerSentinels(result)
 }
 
 /**

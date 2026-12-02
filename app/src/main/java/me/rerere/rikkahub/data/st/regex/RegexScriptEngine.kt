@@ -1,5 +1,7 @@
 package me.rerere.rikkahub.data.st.regex
 
+import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.UIMessagePart
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -736,7 +738,7 @@ object RegexScriptEngine {
      * 只满足 1+2 而外面没有全文扫描的（例如 `(?<=\s+)foo`）成本有界，不拒绝。
      */
     internal fun isDangerousVariableLookbehind(pattern: String): Boolean {
-        val body = SLASH_FORM.matchEntire(pattern)?.groupValues?.getOrNull(1) ?: pattern
+        val body = parseSlashForm(pattern)?.first ?: pattern
         // 1) 找所有变长后顾，记录区间
         val lookbehindRanges = mutableListOf<IntRange>()
         var i = 0
@@ -806,7 +808,7 @@ object RegexScriptEngine {
 
     internal fun isPotentiallyCatastrophicRegex(pattern: String): Boolean {
         if (pattern.length < 4) return false
-        val body = SLASH_FORM.matchEntire(pattern)?.groupValues?.getOrNull(1) ?: pattern
+        val body = parseSlashForm(pattern)?.first ?: pattern
         val stack = ArrayDeque<Int>()
         var inCharClass = false
         var i = 0
@@ -939,6 +941,25 @@ object RegexScriptEngine {
 
     private val SLASH_FORM = Regex("^/(.*)/([a-zA-Z]*)$", RegexOption.DOT_MATCHES_ALL)
 
+    /** 对齐 ST utils.js:1393 regexFromString 的合法 flag 集合（无重复且仅含合法字母） */
+    private const val VALID_SLASH_FLAG_CHARS = "gmixXsuUAJ"
+
+    internal fun parseSlashForm(pattern: String): Pair<String, String>? {
+        val m = SLASH_FORM.matchEntire(pattern) ?: return null
+        val flags = m.groupValues[2]
+        if (flags.isNotEmpty()) {
+            var seenMask = 0
+            for (c in flags) {
+                val bit = VALID_SLASH_FLAG_CHARS.indexOf(c)
+                if (bit < 0) return null
+                val mask = 1 shl bit
+                if ((seenMask and mask) != 0) return null
+                seenMask = seenMask or mask
+            }
+        }
+        return m.groupValues[1] to flags
+    }
+
     private val THINK_BLOCK_SHIELD_REGEX = Regex(
         "<(think|thinking|thought)\\b[^>]*>[\\s\\S]*?(?:</\\1>|$)",
         RegexOption.IGNORE_CASE,
@@ -958,13 +979,13 @@ object RegexScriptEngine {
     }
 
     private fun compileRegexUncached(pattern: String, flags: String = ""): Regex {
-        val slashForm = SLASH_FORM.matchEntire(pattern)
+        val slashForm = parseSlashForm(pattern)
         if (slashForm == null) {
             val (cleanBody, inlineFlags) = extractInlineRegexFlags(pattern)
             return Regex(hoistLookbehindAnchors(cleanBody), parseRegexOptions(flags + inlineFlags))
         }
-        val (cleanBody, inlineFlags) = extractInlineRegexFlags(slashForm.groupValues[1])
-        val mergedFlags = slashForm.groupValues[2] + flags + inlineFlags
+        val (cleanBody, inlineFlags) = extractInlineRegexFlags(slashForm.first)
+        val mergedFlags = slashForm.second + flags + inlineFlags
         return Regex(hoistLookbehindAnchors(cleanBody), parseRegexOptions(mergedFlags))
     }
 
@@ -1123,9 +1144,9 @@ object RegexScriptEngine {
     }
 
     private fun isGlobalPattern(pattern: String): Boolean {
-        val slashForm = SLASH_FORM.matchEntire(pattern)
+        val slashForm = parseSlashForm(pattern)
             ?: return true
-        return slashForm.groupValues[2].contains('g', ignoreCase = true)
+        return slashForm.second.contains('g', ignoreCase = true)
     }
 
     private val REPLACEMENT_TOKEN = Regex("\\{\\{match\\}\\}|\\$\\$|\\$&|\\$(\\d+)|\\$<([^>]+)>", RegexOption.IGNORE_CASE)
@@ -1137,6 +1158,7 @@ object RegexScriptEngine {
         script: RegexScript,
         rawString: String,
         substitute: (String) -> String = { it },
+        activePlacement: Int? = null,
     ): String {
         if (script.disabled) return rawString
         if (script.findRegex.isEmpty()) return rawString
@@ -1149,9 +1171,7 @@ object RegexScriptEngine {
 
         val pattern = when (script.substituteRegex) {
             SubstituteRegex.RAW -> substitute(script.findRegex)
-            SubstituteRegex.ESCAPED -> Regex("\\{\\{[^{}]*\\}\\}").replace(script.findRegex) { m ->
-                sanitizeRegexMacro(substitute(m.value))
-            }
+            SubstituteRegex.ESCAPED -> substituteAndEscapeRegexMacros(script.findRegex, substitute)
             else -> script.findRegex
         }
         if (normalizedRaw.length >= MIN_CATASTROPHIC_INPUT_LENGTH && isPotentiallyCatastrophicRegexCached(pattern)) {
@@ -1175,7 +1195,8 @@ object RegexScriptEngine {
 
         // 若该脚本并非专门处理 <think>/<thinking>/<thought> 标签，但输入文本中含有未剥离的思维链块，
         // 则先用占位符屏蔽思维链块，防止立绘/CG 等正文正则在思维链内部跨行误匹配。
-        val scriptTargetsThinking = pattern.contains("think", ignoreCase = true) ||
+        val scriptTargetsThinking = activePlacement == RegexPlacement.REASONING ||
+            pattern.contains("think", ignoreCase = true) ||
             pattern.contains("thought", ignoreCase = true) ||
             (RegexPlacement.REASONING in script.placement && script.placement.size == 1)
         val shieldedBlocks = mutableListOf<String>()
@@ -1319,7 +1340,7 @@ object RegexScriptEngine {
         for (script in scripts) {
             val applies = (script.markdownOnly && isMarkdown) ||
                 (script.promptOnly && isPrompt) ||
-                (!script.markdownOnly && !script.promptOnly)
+                (!script.markdownOnly && !script.promptOnly && !isMarkdown && !isPrompt)
             if (!applies) continue
             if (isEdit && !script.runOnEdit) continue
             if (depth != null) {
@@ -1329,9 +1350,76 @@ object RegexScriptEngine {
                 if (max != null && max >= 0 && depth > max) continue
             }
             if (placement !in script.placement) continue
-            finalString = runRegexScript(script, finalString, substitute)
+            finalString = runRegexScript(script, finalString, substitute, activePlacement = placement)
         }
         return finalString
+    }
+
+    /**
+     * 对齐 ST `substituteParamsExtended(findRegex, {}, sanitizeRegexMacro)`：
+     * 扫描顶层平衡 `{{...}}`（支持任意层嵌套宏）及遗留宏 `<USER>`/`<BOT>`/`<CHAR>`，
+     * 整体求值后再做正则元字符转义。
+     */
+    internal fun substituteAndEscapeRegexMacros(
+        findRegex: String,
+        substitute: (String) -> String,
+    ): String {
+        if (!findRegex.contains("{{") && !findRegex.contains('<')) return findRegex
+        val out = StringBuilder(findRegex.length)
+        var i = 0
+        val n = findRegex.length
+        while (i < n) {
+            if (findRegex[i] == '\\' && i + 1 < n) {
+                out.append(findRegex[i]).append(findRegex[i + 1])
+                i += 2
+                continue
+            }
+            if (findRegex[i] == '{' && i + 1 < n && findRegex[i + 1] == '{') {
+                if (i + 2 < n && findRegex[i + 2] == '{') {
+                    out.append('{')
+                    i++
+                    continue
+                }
+                var depth = 1
+                var j = i + 2
+                while (j < n && depth > 0) {
+                    if (findRegex[j] == '\\' && j + 1 < n) {
+                        j += 2
+                    } else if (findRegex[j] == '{' && j + 1 < n && findRegex[j + 1] == '{') {
+                        depth++
+                        j += 2
+                    } else if (findRegex[j] == '}' && j + 1 < n && findRegex[j + 1] == '}') {
+                        depth--
+                        j += 2
+                    } else {
+                        j++
+                    }
+                }
+                if (depth == 0) {
+                    val token = findRegex.substring(i, j)
+                    out.append(sanitizeRegexMacro(substitute(token)))
+                    i = j
+                    continue
+                }
+            }
+            if (findRegex[i] == '<') {
+                val legacyLen = when {
+                    findRegex.regionMatches(i, "<USER>", 0, 6, ignoreCase = true) -> 6
+                    findRegex.regionMatches(i, "<CHAR>", 0, 6, ignoreCase = true) -> 6
+                    findRegex.regionMatches(i, "<BOT>", 0, 5, ignoreCase = true) -> 5
+                    else -> 0
+                }
+                if (legacyLen > 0) {
+                    val token = findRegex.substring(i, i + legacyLen)
+                    out.append(sanitizeRegexMacro(substitute(token)))
+                    i += legacyLen
+                    continue
+                }
+            }
+            out.append(findRegex[i])
+            i++
+        }
+        return out.toString()
     }
 
     fun sanitizeRegexMacro(value: String): String {
@@ -1361,7 +1449,9 @@ fun String.getStRegexed(
     placement: Int,
     isMarkdown: Boolean = false,
     isPrompt: Boolean = false,
+    isEdit: Boolean = false,
     depth: Int? = null,
+    substitute: (String) -> String = { it },
 ): String {
     if (scripts.isEmpty()) return this
     return RegexScriptEngine.getRegexedString(
@@ -1370,6 +1460,66 @@ fun String.getStRegexed(
         placement = placement,
         isMarkdown = isMarkdown,
         isPrompt = isPrompt,
+        isEdit = isEdit,
         depth = depth,
+        substitute = substitute,
     )
+}
+
+/**
+ * 对消息落盘或编辑通道应用非临时 ST 正则（`isMarkdown = false, isPrompt = false`），
+ * 对齐 ST `script.js:5503, 6481, 8150-8166`：
+ * - `USER` 文本 → `USER_INPUT`
+ * - `ASSISTANT` 文本 → `AI_OUTPUT`
+ * - `SYSTEM` 文本 → `SLASH_COMMAND`
+ * - `Reasoning` 片段 → `REASONING`
+ */
+fun applyPersistedStRegexToParts(
+    parts: List<UIMessagePart>,
+    role: MessageRole,
+    scripts: List<RegexScript>,
+    isEdit: Boolean = false,
+    depth: Int? = null,
+    substitute: (String) -> String = { it },
+): List<UIMessagePart> {
+    if (scripts.isEmpty() || parts.isEmpty()) return parts
+    val textPlacement = when (role) {
+        MessageRole.USER -> RegexPlacement.USER_INPUT
+        MessageRole.ASSISTANT -> RegexPlacement.AI_OUTPUT
+        MessageRole.SYSTEM -> RegexPlacement.SLASH_COMMAND
+        else -> null
+    }
+    return parts.map { part ->
+        when (part) {
+            is UIMessagePart.Text -> if (textPlacement != null) {
+                val updated = RegexScriptEngine.getRegexedString(
+                    rawString = part.text,
+                    scripts = scripts,
+                    placement = textPlacement,
+                    isMarkdown = false,
+                    isPrompt = false,
+                    isEdit = isEdit,
+                    depth = depth,
+                    substitute = substitute,
+                )
+                if (updated != part.text) part.copy(text = updated) else part
+            } else {
+                part
+            }
+            is UIMessagePart.Reasoning -> {
+                val updated = RegexScriptEngine.getRegexedString(
+                    rawString = part.reasoning,
+                    scripts = scripts,
+                    placement = RegexPlacement.REASONING,
+                    isMarkdown = false,
+                    isPrompt = false,
+                    isEdit = isEdit,
+                    depth = depth,
+                    substitute = substitute,
+                )
+                if (updated != part.reasoning) part.copy(reasoning = updated) else part
+            }
+            else -> part
+        }
+    }
 }

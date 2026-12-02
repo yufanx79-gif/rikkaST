@@ -878,4 +878,145 @@ class MacroEngineTest {
         assertEquals("", eval(""))
         assertEquals("", eval(null))
     }
+
+    // ==================== Dim 1 对齐回归测试 ====================
+
+    @Test
+    fun `nested scoped trim is deferred to top-level post-processor`() {
+        assertEquals("ab", eval("{{setvar::t}}{{trim}}{{/setvar}}a\n{{getvar::t}}\nb"))
+        assertEquals("hi", eval("{{trim}}  hi  {{/trim}}"))
+        assertEquals("ab", eval("a\n{{if 1}}{{trim}}{{/if}}\nb"))
+    }
+
+    @Test
+    fun `triple braces and invalid macro prefixes still evaluate inner valid macros`() {
+        val env = MacroEnv().apply {
+            names.char = "CharName"
+            names.user = "Alice"
+        }
+        assertEquals("{CharName", eval("{{{char}}", env))
+        assertEquals("CharName}", eval("{{char}}}", env))
+        assertEquals("{CharName}", eval("{{{char}}}", env))
+        assertEquals("{{ && Alice }}", eval("{{ && {{user}} }}", env))
+        assertEquals("Test {{ hehe Alice", eval("Test {{ hehe {{user}}", env))
+    }
+
+    @Test
+    fun `splitByDoubleColon handles escaped backslashes before nested macros`() {
+        val env = MacroEnv().apply { names.user = "Alice" }
+        assertEquals("\\\\Alice|bar", eval("{{setvar::k::\\\\{{user}}}}{{getvar::k}}|bar", env))
+    }
+
+    @Test
+    fun `variable shorthand allows whitespace after prefix rejects trailing tokens on inc dec and warns on non-numeric compare`() {
+        val warnings = mutableListOf<String>()
+        val env = MacroEnv(warn = { warnings += it })
+        assertEquals("5", eval("{{. x = 5}}{{. x}}", env))
+        assertEquals("7", eval("{{\$ g = 7}}{{\$ g}}", env))
+        // ++ / -- with trailing junk is invalid and kept raw (does not mutate)
+        assertEquals("{{.x++ junk}}5", eval("{{.x++ junk}}{{.x}}", env))
+        // Non-numeric comparison returns false and emits warning
+        env.variables.local.set("word", "abc")
+        assertEquals("false", eval("{{.word > 3}}", env))
+        assertTrue("Expected non-numeric comparison warning", warnings.any { it.contains(">") })
+    }
+
+    @Test
+    fun `dynamic macro overrides scoped acceptance and auto-resolves in if condition`() {
+        val env = MacroEnv(
+            dynamicMacros = mapOf(
+                "dynflag" to DynamicMacro.Value("false"),
+                "dynon" to DynamicMacro.Value("1"),
+                "setvar" to DynamicMacro.Value("OVERRIDDEN"),
+            ),
+        )
+        assertEquals("NO", eval("{{if dynflag}}YES{{else}}NO{{/if}}", env))
+        assertEquals("YES", eval("{{if dynon}}YES{{else}}NO{{/if}}", env))
+        // setvar overridden as 0-arg DynamicMacro.Value cannot accept scoped content -> kept raw
+        assertEquals("{{setvar::a}}x{{/setvar}}", eval("{{setvar::a}}x{{/setvar}}", env))
+    }
+
+    @Test
+    fun `banned macro strips surrounding double quotes`() {
+        val env = MacroEnv()
+        assertEquals("", eval("{{banned::\"delve\"}}", env))
+        assertEquals(listOf("delve"), env.system.bannedWords)
+    }
+
+    @Test
+    fun `defaultSystemPrompt aliases and syspromptEnabled gate`() {
+        val disabled = MacroEnv().apply {
+            system.syspromptEnabled = false
+            system.syspromptContent = "SYS_DEFAULT"
+        }
+        assertEquals("", eval("{{defaultSystemPrompt}}", disabled))
+        assertEquals("", eval("{{instructSystem}}", disabled))
+        assertEquals("", eval("{{instructSystemPrompt}}", disabled))
+
+        val enabled = MacroEnv().apply {
+            system.syspromptEnabled = true
+            system.syspromptContent = "SYS_DEFAULT"
+        }
+        assertEquals("SYS_DEFAULT", eval("{{defaultSystemPrompt}}", enabled))
+        assertEquals("SYS_DEFAULT", eval("{{instructSystem}}", enabled))
+        assertEquals("SYS_DEFAULT", eval("{{instructSystemPrompt}}", enabled))
+    }
+
+    @Test
+    fun `time and date multi-locale formatting aligns with moment LT and LL without CLDR narrow no-break space`() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val instant = Instant.parse("2026-09-13T01:30:00Z") // 09:30 in Asia/Shanghai (Sunday)
+
+        fun envFor(locale: Locale) = MacroEnv(
+            clock = Clock.fixed(instant, zone),
+            zone = zone,
+            locale = locale,
+        )
+
+        val enUs = envFor(Locale.US)
+        val enUsTime = eval("{{time}}", enUs)
+        assertEquals("9:30 AM", enUsTime)
+        assertTrue("en-US time must not contain U+202F", !enUsTime.contains('\u202F'))
+        assertEquals("September 13, 2026", eval("{{date}}", enUs))
+        assertEquals(enUsTime, eval("{{datetimeformat::LT}}", enUs))
+        assertEquals(eval("{{date}}", enUs), eval("{{datetimeformat::LL}}", enUs))
+
+        val enGb = envFor(Locale.UK)
+        assertEquals("09:30", eval("{{time}}", enGb))
+        assertEquals("13 September 2026", eval("{{date}}", enGb))
+
+        val zhCn = envFor(Locale.SIMPLIFIED_CHINESE)
+        assertEquals("09:30", eval("{{time}}", zhCn))
+        assertEquals("2026年9月13日", eval("{{date}}", zhCn))
+
+        val jaJp = envFor(Locale.JAPAN)
+        assertEquals("09:30", eval("{{time}}", jaJp))
+        assertEquals("2026年9月13日", eval("{{date}}", jaJp))
+
+        val koKr = envFor(Locale.KOREA)
+        val koTime = eval("{{time}}", koKr)
+        assertEquals("오전 9:30", koTime)
+        assertTrue("ko-KR time must not contain U+202F", !koTime.contains('\u202F'))
+        assertTrue("ko-KR date should contain 2026년 and 13일", eval("{{date}}", koKr).contains("2026년") && eval("{{date}}", koKr).contains("13일"))
+
+        // UTC offset >= 16 treated as minutes (moment().utc().utcOffset(330) = +5:30 -> 07:00 AM)
+        assertEquals("7:00 AM", eval("{{time::UTC+330}}", enUs))
+
+        // Uppercase A vs lowercase a, ordinal Do, epoch X
+        assertEquals("9:30 am", eval("{{datetimeformat::h:mm a}}", enUs))
+        assertEquals("9:30 AM", eval("{{datetimeformat::h:mm A}}", enUs))
+        assertEquals("13th", eval("{{datetimeformat::Do}}", enUs))
+        assertEquals(instant.epochSecond.toString(), eval("{{datetimeformat::X}}", enUs))
+    }
+
+    @Test
+    fun `setvarkey on missing root pads sparse array for positive index and uses object for negative index`() {
+        val env = MacroEnv()
+        eval("{{setvarkey::sparse::2::hit}}", env)
+        assertEquals("hit", eval("{{getvarkey::sparse::2}}", env))
+        assertEquals("", eval("{{getvarkey::sparse::0}}", env))
+
+        eval("{{setvarkey::neg::-1::val}}", env)
+        assertEquals("val", eval("{{getvarkey::neg::-1}}", env))
+    }
 }

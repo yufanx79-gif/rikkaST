@@ -20,6 +20,7 @@ import me.rerere.rikkahub.data.st.macro.MacroRegistry
 import me.rerere.rikkahub.data.st.macro.MacroVarKeyOps
 import me.rerere.rikkahub.data.st.macro.MacroVariableStore
 import me.rerere.rikkahub.data.st.macro.VariableStores
+import me.rerere.rikkahub.data.st.regex.RegexPlacement
 import me.rerere.rikkahub.data.st.regex.RegexScript
 import me.rerere.rikkahub.data.st.regex.RegexScriptEngine
 import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
@@ -272,8 +273,9 @@ internal object StRegexTextCache {
         if (scripts.isEmpty()) return false
         return scripts.any { s ->
             !s.disabled &&
-                (s.placement.isEmpty() || placement in s.placement) &&
-                ((s.minDepth != null && s.minDepth > 0) || s.maxDepth != null)
+                s.markdownOnly &&
+                (placement in s.placement) &&
+                ((s.minDepth != null && s.minDepth > 0) || (s.maxDepth != null && s.maxDepth >= 0))
         }
     }
 
@@ -546,6 +548,40 @@ private fun convertUnhandledPicTagsToHtml(input: String): String {
 }
 
 /**
+ * 兜底剥离残留 `<think>`/`<thinking>`/`<thought>` 块的精确判定：
+ * - `REASONING` 通道绝不剥离；
+ * - 若当前已启用的显示正则（`!disabled && markdownOnly && placement in s.placement`）中
+ *   存在显式匹配 `think`/`thought` 的脚本，保留原文交由卡片/预设正则美化渲染。
+ */
+internal fun shouldStripResidualThinkBlocks(
+    rawInputText: String,
+    scope: AssistantAffectScope,
+    placement: Int,
+    scripts: List<RegexScript>,
+    depth: Int? = null,
+): Boolean {
+    if (scope != AssistantAffectScope.ASSISTANT) return false
+    if (placement == RegexPlacement.REASONING) return false
+    if (!rawInputText.contains("<think", ignoreCase = true) &&
+        !rawInputText.contains("<thought", ignoreCase = true)
+    ) {
+        return false
+    }
+    val hasActiveThinkDisplayScript = scripts.any { s ->
+        if (s.disabled || !s.markdownOnly || (placement !in s.placement)) return@any false
+        if (depth != null) {
+            val min = s.minDepth
+            val max = s.maxDepth
+            if (min != null && min >= -1 && depth < min) return@any false
+            if (max != null && max >= 0 && depth > max) return@any false
+        }
+        s.findRegex.contains("think", ignoreCase = true) ||
+            s.findRegex.contains("thought", ignoreCase = true)
+    }
+    return !hasActiveThinkDisplayScript
+}
+
+/**
  * 纯 Kotlin 侧同步执行助手正则与酒馆 RegexScriptEngine（不阻塞等待 WebView IPC）：
  * 耗时通常 < 2ms，可在首帧直接提供排版后 HTML/Markdown，避免出现「正在应用显示正则与预设排版规则…」等待条。
  */
@@ -559,9 +595,7 @@ internal fun computePureKotlinRegexedText(
     userName: String? = null,
     conversationId: String? = null,
 ): String {
-    val text = if (scope == AssistantAffectScope.ASSISTANT &&
-        (rawInputText.contains("<think", ignoreCase = true) || rawInputText.contains("<thought", ignoreCase = true))
-    ) {
+    val text = if (shouldStripResidualThinkBlocks(rawInputText, scope, placement, scripts, depth)) {
         RESIDUAL_THINK_STRIP_RE.replace(rawInputText, "").trimStart('\r', '\n')
     } else {
         rawInputText
@@ -594,9 +628,7 @@ internal fun computeStRegexedText(
     userName: String? = null,
     conversationId: String? = null,
 ): String {
-    val text = if (scope == AssistantAffectScope.ASSISTANT &&
-        (rawInputText.contains("<think", ignoreCase = true) || rawInputText.contains("<thought", ignoreCase = true))
-    ) {
+    val text = if (shouldStripResidualThinkBlocks(rawInputText, scope, placement, scripts, depth)) {
         RESIDUAL_THINK_STRIP_RE.replace(rawInputText, "").trimStart('\r', '\n')
     } else {
         rawInputText
@@ -661,9 +693,7 @@ internal suspend fun computeStRegexedTextAsync(
     conversationId: String? = null,
 ): String {
     val rawInputText = text
-    val cleanedText = if (scope == AssistantAffectScope.ASSISTANT &&
-        (rawInputText.contains("<think", ignoreCase = true) || rawInputText.contains("<thought", ignoreCase = true))
-    ) {
+    val cleanedText = if (shouldStripResidualThinkBlocks(rawInputText, scope, placement, scripts, depth)) {
         RESIDUAL_THINK_STRIP_RE.replace(rawInputText, "").trimStart('\r', '\n')
     } else {
         rawInputText
@@ -739,7 +769,18 @@ internal fun rememberStRegexedTextWithStatus(
         return StRegexRenderResult(text = text, isComputing = false)
     }
     val lastRenderedHolder = remember(text) { mutableStateOf<String?>(null) }
-    val varVersion = TavernVariableStore.mutationVersion
+    val assistantRegexes = assistant?.regexes
+    val dependsOnVars = remember(text, scripts, assistantRegexes) {
+        val combinedPairs = buildList(scripts.size + (assistantRegexes?.size ?: 0)) {
+            scripts.forEach { add(it.findRegex to it.replaceString) }
+            assistantRegexes?.forEach { if (it.enabled) add(it.findRegex to it.replaceString) }
+        }
+        ChatPerfPolicies.needsVarVersionInRegexCache(
+            text = text,
+            scriptRegexesAndReplaces = combinedPairs,
+        )
+    }
+    val varVersion = if (dependsOnVars) TavernVariableStore.mutationVersion else 0L
     val cacheKey = remember(
         text,
         scripts,
@@ -779,7 +820,7 @@ internal fun rememberStRegexedTextWithStatus(
     }
 
     // 快速通道 1：<= 50KB 且无需等待 WebView MessageFormatter 钩子 → 首帧同步计算并返回，0ms 等待
-    if (!needsWebViewFormatter && text.length <= 50_000) {
+    if (ChatPerfPolicies.shouldRunRegexSync(text.length, needsWebViewFormatter)) {
         val syncResult = remember(cacheKey, text, scripts, assistant, scope, placement, depth, userName, conversationId) {
             computeStRegexedText(text, scripts, assistant, scope, placement, depth, userName, conversationId)
         }
@@ -795,7 +836,7 @@ internal fun rememberStRegexedTextWithStatus(
             StRegexRenderResult(text = it, isComputing = false)
         } ?: lastRenderedHolder.value?.let { prev ->
             StRegexRenderResult(text = prev, isComputing = false)
-        } ?: if (text.length <= 50_000) {
+        } ?: if (ChatPerfPolicies.shouldRunFormatterPreviewSync(text.length, needsWebViewFormatter)) {
             val fastKotlin = computePureKotlinRegexedText(
                 rawInputText = text,
                 scripts = scripts,

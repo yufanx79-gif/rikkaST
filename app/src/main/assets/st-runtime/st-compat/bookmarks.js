@@ -3,22 +3,12 @@
  * ============================================================
  * 对齐 SillyTavern 1.19.0 `public/scripts/bookmarks.js`（740 行）。
  *
- * 真源契约（bookmarks.js:452-472, 300-380）：
+ * 真源契约（bookmarks.js:452-472, 187-301）：
  *  - `branchChat(mesId, {swipeId})` —— 从指定楼层创建分支会话并打开
- *  - `createBranch(mesId, {swipeId})` —— 只创建分支文件，返回文件名
- *  - `createNewBookmark(mesId, {swipeId, title})` —— 书签（带标题的分支）
- *  - `updateBookmarkDisplay()` / `showBookmarksButtons()` / `initBookmarks()` —— UI
- *
- * ## 与 ST 的差异（DIVERGENCE，登记在此）
- * ST 的分支 = 在文件系统里写一个新的 `.jsonl` 聊天文件，再用 `openCharacterChat()` 打开。
- * 我们用的是 Room 数据库里的 `Conversation` 实体，所以：
- *  - `createBranch()` 经宿主桥 `branchConversation(mesId, swipeId, title)` 落一个新会话，
- *    返回新会话 id（当作 ST 的 fileName 用）；
- *  - `branchChat()` 再调 `openConversation(id)` 切过去（宿主侧导航）。
- * 返回值语义保持一致：成功返回字符串 id，失败返回 null。
- *
- * 为什么必须真实现：书签/分支是酒馆的**核心交互**，脚本和扩展会调
- * `branchChat`（如「在这里分叉」按钮）。返回 null 会让调用方以为失败了。
+ *  - `createBranch(mesId, {swipeId})` —— 只创建分支会话，返回新会话 id，并同步 extra.branches
+ *  - `createNewBookmark(mesId, {forceName, title, swipeId})` —— 书签（检查点），优先走 createCheckpoint 并同步 extra.bookmark_link
+ *  - `convertSoloToGroupChat()` —— 预留宿主桥接钩子（未接线时安全提示返回 null）
+ *  - `updateBookmarkDisplay()` / `showBookmarksButtons()` / `initBookmarks()` —— UI no-op
  */
 
 const st = () => (typeof window !== 'undefined' && window.SillyTavern && window.SillyTavern.getContext
@@ -33,6 +23,24 @@ function callBridge(name, ...args) {
     } catch (_e) {
         return undefined;
     }
+}
+
+function parseBridgeId(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+            const parsed = JSON.parse(trimmed);
+            if (parsed && typeof parsed === 'object') {
+                return parsed.ok && parsed.id ? String(parsed.id) : null;
+            }
+            return null;
+        } catch (_e) {
+            return null;
+        }
+    }
+    return trimmed;
 }
 
 function toast(level, msg) {
@@ -50,23 +58,47 @@ function toast(level, msg) {
  * @param {{swipeId?: number|null}} [options]
  * @returns {Promise<string|null>} 新会话 id（对应 ST 的 fileName）
  */
+function resolveValidatedSwipeId(swipeId, targetMsg) {
+    if (swipeId === null || swipeId === undefined) return { ok: true, value: -1 };
+    const parsedSwipe = Number(swipeId);
+    const maxSwipes = Array.isArray(targetMsg?.swipes) ? targetMsg.swipes.length : null;
+    if (!Number.isInteger(parsedSwipe) || parsedSwipe < 0 || (maxSwipes !== null && parsedSwipe >= maxSwipes)) {
+        return { ok: false, value: -1 };
+    }
+    return { ok: true, value: parsedSwipe };
+}
+
 export async function createBranch(mesId, { swipeId = null } = {}) {
     const id = Number(mesId);
-    if (!Number.isFinite(id)) {
+    const ctx = st();
+    const hasChat = Array.isArray(ctx.chat) && ctx.chat.length > 0;
+    if (!Number.isInteger(id) || id < 0 || (hasChat && id >= ctx.chat.length)) {
         toast('warning', '创建分支失败：楼层号无效');
         return null;
     }
-    const raw = callBridge('branchConversation', id, swipeId == null ? -1 : Number(swipeId), '');
-    if (typeof raw !== 'string' || !raw) {
-        // 宿主桥未接线（面板模式 / 老版本）时返回 null，与 ST「创建失败」语义一致
+    const targetMsg = hasChat ? ctx.chat[id] : null;
+    const swipeCheck = resolveValidatedSwipeId(swipeId, targetMsg);
+    if (!swipeCheck.ok) {
+        toast('warning', '创建分支失败：Swipe 下标无效');
         return null;
     }
-    let parsed = null;
-    try { parsed = JSON.parse(raw); } catch (_e) { parsed = null; }
-    if (parsed && typeof parsed === 'object') {
-        return parsed.ok && parsed.id ? String(parsed.id) : null;
-    }
-    return raw;
+    const raw = callBridge('branchConversation', id, swipeCheck.value, '');
+    const branchId = parseBridgeId(raw);
+    if (!branchId) return null;
+
+    try {
+        const ctx = st();
+        const msg = Array.isArray(ctx.chat) ? ctx.chat[id] : null;
+        if (msg && typeof msg === 'object') {
+            if (!msg.extra || typeof msg.extra !== 'object') msg.extra = {};
+            if (!Array.isArray(msg.extra.branches)) msg.extra.branches = [];
+            if (!msg.extra.branches.includes(branchId)) {
+                msg.extra.branches.push(branchId);
+            }
+        }
+    } catch (_e) { /* noop */ }
+
+    return branchId;
 }
 
 /**
@@ -88,48 +120,57 @@ export async function branchChat(mesId, { swipeId = null } = {}) {
 }
 
 /**
- * 创建书签（带标题的分支）。
- *
- * ST 的书签本质就是「带 title 的分支 + 在书签列表里显示」。
+ * 创建书签/检查点（对齐 ST `createNewBookmark(mesId, { forceName })`）。
+ * 优先走宿主 `createCheckpoint(mesId, title)` 保留父子链接；未接线时回落 `branchConversation`。
  *
  * @param {number} mesId
- * @param {{swipeId?: number|null, title?: string}} [options]
+ * @param {{swipeId?: number|null, forceName?: string|null, title?: string}} [options]
  * @returns {Promise<string|null>}
  */
-export async function createNewBookmark(mesId, { swipeId = null, title = '' } = {}) {
+export async function createNewBookmark(mesId, { swipeId = null, forceName = null, title = '' } = {}) {
     const id = Number(mesId);
-    if (!Number.isFinite(id)) return null;
-    const raw = callBridge('branchConversation', id, swipeId == null ? -1 : Number(swipeId), String(title || ''));
-    if (typeof raw !== 'string' || !raw) return null;
-    let parsed = null;
-    try { parsed = JSON.parse(raw); } catch (_e) { parsed = null; }
-    if (parsed && typeof parsed === 'object') return parsed.ok && parsed.id ? String(parsed.id) : null;
-    return raw;
+    const ctx = st();
+    const hasChat = Array.isArray(ctx.chat) && ctx.chat.length > 0;
+    if (!Number.isInteger(id) || id < 0 || (hasChat && id >= ctx.chat.length)) return null;
+    const targetMsg = hasChat ? ctx.chat[id] : null;
+    const swipeCheck = resolveValidatedSwipeId(swipeId, targetMsg);
+    if (!swipeCheck.ok) return null;
+    const effectiveTitle = String(forceName != null ? forceName : (title || ''));
+    let raw = callBridge('createCheckpoint', id, effectiveTitle);
+    if (raw === undefined) {
+        raw = callBridge('branchConversation', id, swipeCheck.value, effectiveTitle);
+    }
+    const checkpointId = parseBridgeId(raw);
+    if (!checkpointId) return null;
+
+    try {
+        const ctx = st();
+        const msg = Array.isArray(ctx.chat) ? ctx.chat[id] : null;
+        if (msg && typeof msg === 'object') {
+            if (!msg.extra || typeof msg.extra !== 'object') msg.extra = {};
+            msg.extra.bookmark_link = checkpointId;
+        }
+    } catch (_e) { /* noop */ }
+
+    return checkpointId;
 }
 
 /**
- * ST `updateBookmarkDisplay()`：刷新楼层上的书签按钮。
- *
- * 我们没有 ST 的 `#chat` DOM 楼层，宿主用 Compose 渲染消息操作栏，
- * 所以这里是 no-op —— 但**必须存在且不抛错**（脚本/扩展会无条件调用）。
+ * ST `updateBookmarkDisplay()`：刷新楼层上的书签按钮（宿主 Compose 渲染，no-op）。
  */
 export function updateBookmarkDisplay() {
-    // no-op by design（见文件头 DIVERGENCE）
+    // no-op by design
 }
 
 /**
- * ST `showBookmarksButtons()`：显示书签栏。
- * 同上，宿主用 Compose 渲染，这里 no-op。
+ * ST `showBookmarksButtons()`：显示书签栏（宿主 Compose 渲染，no-op）。
  */
 export function showBookmarksButtons() {
     // no-op by design
 }
 
 /**
- * ST `initBookmarks()`：初始化（绑定 DOM 事件 + 注册斜杠命令）。
- *
- * 我们无需绑定 DOM，但 ST 的 `initBookmarks` 会注册 `/branch` `/bookmark` 斜杠命令，
- * 那些命令由 Kotlin 的 StSlashExecutor 提供，所以这里也是 no-op。
+ * ST `initBookmarks()`：初始化（斜杠命令由 Kotlin StSlashExecutor 注册，no-op）。
  */
 export function initBookmarks() {
     // no-op by design
@@ -137,11 +178,13 @@ export function initBookmarks() {
 
 /**
  * ST `convertSoloToGroupChat()`：把单聊转成群聊。
- *
- * 宿主有 GroupChat 模型但没有「从现有会话转换」的桥，
- * 返回 null 表示未执行（与 ST 失败路径一致），不抛错。
+ * 预留宿主可选桥接钩子 `RikkaBridge.convertSoloToGroupChat`；未接线时安全提示返回 null。
  */
 export async function convertSoloToGroupChat(..._args) {
+    const raw = callBridge('convertSoloToGroupChat');
+    if (raw !== undefined) {
+        return parseBridgeId(raw);
+    }
     toast('info', '当前版本暂不支持把单聊转为群聊');
     return null;
 }

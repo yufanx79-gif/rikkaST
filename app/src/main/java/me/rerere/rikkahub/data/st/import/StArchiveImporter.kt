@@ -19,6 +19,7 @@ import me.rerere.rikkahub.data.model.PromptInjection
 import me.rerere.rikkahub.data.model.QuickMessage
 import me.rerere.rikkahub.data.st.expressions.SpriteRepository
 import me.rerere.rikkahub.data.st.regex.RegexScript
+import me.rerere.rikkahub.ui.pages.assistant.detail.extractCardQuickReplies
 import me.rerere.rikkahub.ui.pages.assistant.detail.parseCardFromUri
 import java.io.BufferedInputStream
 import java.io.File
@@ -184,8 +185,11 @@ class StArchiveImporter(
                                                 assets = assistant.tavernData?.assets.orEmpty(),
                                             )
                                         }
+                                        val cardQrs = extractCardQuickReplies(assistant)
+                                        newQuickMessages += cardQrs
                                         newAssistants += assistant.copy(
-                                            lorebookIds = assistant.lorebookIds + books.map { it.id }
+                                            lorebookIds = assistant.lorebookIds + books.map { it.id },
+                                            quickMessageIds = assistant.quickMessageIds + cardQrs.map { it.id },
                                         )
                                         newLorebooks += books
                                     }.onFailure {

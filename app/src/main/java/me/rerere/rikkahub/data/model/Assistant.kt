@@ -685,6 +685,7 @@ fun PromptInjection.RegexInjection.isTriggered(
     context: String,
     activeSticky: Boolean = false,
     rollProbability: Boolean = true,
+    substituteKey: (String) -> String = { it },
 ): Boolean {
     if (!enabled) return false
 
@@ -699,7 +700,7 @@ fun PromptInjection.RegexInjection.isTriggered(
 
     // @@exclude_keys 独立排除判定（对普通条目与 constantActive 常驻条目均生效）
     val effectiveExcludeKeys = if (excludeKeys.isNotEmpty()) excludeKeys else parseWorldInfoDecorators(content).excludeKeys
-    if (effectiveExcludeKeys.isNotEmpty() && matchesAnyKey(effectiveExcludeKeys, context)) return false
+    if (effectiveExcludeKeys.isNotEmpty() && matchesAnyKey(effectiveExcludeKeys, context, substituteKey)) return false
 
     // 官方：constant 条目无需关键词即可激活（概率已参与）
     if (constantActive) return true
@@ -707,18 +708,24 @@ fun PromptInjection.RegexInjection.isTriggered(
     // 没有关键词 → 不触发
     if (keywords.isEmpty() && secondaryKeys.isEmpty()) return false
 
+    fun matchResolved(rawKey: String): Boolean {
+        val resolved = substituteKey(rawKey).trim()
+        if (resolved.isEmpty()) return false
+        return keyMatches(resolved, context, useRegex, caseSensitive, matchWholeWords)
+    }
+
     if (selective) {
         // 官方 checkWorldInfo：必须先命中任意主关键词，否则直接跳过
         // （NOT_ANY / NOT_ALL 也必须以主关键词命中为前提，不能因“都没匹配”而触发）
         if (keywords.isEmpty()) return false
-        val anyPrimary = keywords.any { keyMatches(it, context, useRegex, caseSensitive, matchWholeWords) }
+        val anyPrimary = keywords.any(::matchResolved)
         if (!anyPrimary) return false
 
         // 官方：无二级关键词时，命中主关键词即激活（selectiveLogic 不再参与）
         if (secondaryKeys.isEmpty()) return true
 
-        val anySecondary = secondaryKeys.any { keyMatches(it, context, useRegex, caseSensitive, matchWholeWords) }
-        val allSecondary = secondaryKeys.all { keyMatches(it, context, useRegex, caseSensitive, matchWholeWords) }
+        val anySecondary = secondaryKeys.any(::matchResolved)
+        val allSecondary = secondaryKeys.all(::matchResolved)
 
         return when (selectiveLogic) {
             // 官方 AND_ANY：主关键词命中 + 任一二级关键词命中
@@ -735,16 +742,24 @@ fun PromptInjection.RegexInjection.isTriggered(
     } else {
         // 非选择性模式：只检查主关键词
         if (keywords.isEmpty()) return false
-        return keywords.any { keyMatches(it, context, useRegex, caseSensitive, matchWholeWords) }
+        return keywords.any(::matchResolved)
     }
 }
 
 /** 酒馆 use_group_scoring 用：统计匹配到的关键词数（主关键词1条=1分，二级按逻辑计分） */
-fun PromptInjection.RegexInjection.matchedKeyScore(context: String): Int {
+fun PromptInjection.RegexInjection.matchedKeyScore(
+    context: String,
+    substituteKey: (String) -> String = { it },
+): Int {
     if (!enabled) return 0
-    val primaryMatches = keywords.count { keyMatches(it, context, useRegex, caseSensitive, matchWholeWords) }
+    fun matchResolved(rawKey: String): Boolean {
+        val resolved = substituteKey(rawKey).trim()
+        if (resolved.isEmpty()) return false
+        return keyMatches(resolved, context, useRegex, caseSensitive, matchWholeWords)
+    }
+    val primaryMatches = keywords.count(::matchResolved)
     if (!selective) return primaryMatches
-    val secondaryMatches = secondaryKeys.count { keyMatches(it, context, useRegex, caseSensitive, matchWholeWords) }
+    val secondaryMatches = secondaryKeys.count(::matchResolved)
     return when (selectiveLogic) {
         SelectiveLogic.AND_ANY -> primaryMatches + secondaryMatches
         SelectiveLogic.AND_ALL -> if (secondaryKeys.isEmpty() || secondaryMatches == secondaryKeys.size) {
@@ -760,9 +775,13 @@ fun PromptInjection.RegexInjection.matchedKeyScore(context: String): Int {
 internal fun PromptInjection.RegexInjection.matchesAnyKey(
     keys: List<String>,
     context: String,
-): Boolean = keys.any { keyMatches(it, context, useRegex, caseSensitive, matchWholeWords) }
+    substituteKey: (String) -> String = { it },
+): Boolean = keys.any { raw ->
+    val resolved = substituteKey(raw).trim()
+    resolved.isNotEmpty() && keyMatches(resolved, context, useRegex, caseSensitive, matchWholeWords)
+}
 
-/** 单个关键词匹配 */
+/** 单个关键词匹配（对齐 SillyTavern world-info.js:337-366 `matchKeys`） */
 internal fun keyMatches(
     key: String,
     context: String,
@@ -770,6 +789,7 @@ internal fun keyMatches(
     caseSensitive: Boolean,
     matchWholeWords: Boolean,
 ): Boolean {
+    if (key.isEmpty()) return false
     // 官方 matchKeys：先按 parseRegexFromString 识别 /pattern/flags 形式（覆盖所有其他开关）
     val officialRegex = parseRegexFromString(key)
     if (officialRegex != null) {
@@ -779,12 +799,20 @@ internal fun keyMatches(
     return if (useRegex) {
         try {
             val options = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
-            val pattern = if (matchWholeWords) "\\b(?:${key.trim().trim('^', '$')})\\b" else key
+            val pattern = if (matchWholeWords) "(?:^|\\W)(?:${key.trim().trim('^', '$')})(?:$|\\W)" else key
             Regex(pattern, options).containsMatchIn(context)
         } catch (_: Exception) { false }
     } else {
+        if (!matchWholeWords) {
+            return context.contains(key, ignoreCase = !caseSensitive)
+        }
+        // 官方 world-info.js:349-360：多词短语（含空白）退回子串包含；单词使用 (?:^|\W)(escaped)(?:$|\W)
+        val keyWords = key.trim().split(Regex("\\s+"))
+        if (keyWords.size > 1) {
+            return context.contains(key, ignoreCase = !caseSensitive)
+        }
         val options = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
-        val pattern = if (matchWholeWords) "\\b${Regex.escape(key)}\\b" else Regex.escape(key)
+        val pattern = "(?:^|\\W)(${Regex.escape(key)})(?:$|\\W)"
         try {
             Regex(pattern, options).containsMatchIn(context)
         } catch (_: Exception) { false }
@@ -800,6 +828,8 @@ private fun parseRegexFromString(input: String): Regex? {
     val match = Regex("^/([\\w\\W]+?)/([gimsuy]*)$").find(input) ?: return null
     val pattern = match.groupValues[1]
     val flags = match.groupValues[2]
+    // 重复 flags（如 /foo/gg、/foo/ii）在 JS new RegExp 中抛 SyntaxError → 对齐上游返回 null 按普通文本处理
+    if (flags.length != flags.toSet().size) return null
     // 模式里出现未转义斜杠 → 官方视为非法正则，按普通文本处理
     if (Regex("(^|[^\\\\])/").containsMatchIn(pattern)) return null
     val unescaped = pattern.replace("\\/", "/")

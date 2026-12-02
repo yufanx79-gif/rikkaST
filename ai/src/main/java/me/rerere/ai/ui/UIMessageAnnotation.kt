@@ -34,4 +34,11 @@ sealed class UIMessageAnnotation {
         val conversationId: String,
         val name: String,
     ) : UIMessageAnnotation()
+
+    /** 运行时内存标记：标识该合成消息已由 12-Marker slotMap 注入，供下游 PromptInjectionTransformer 精确去重（不落库）。 */
+    @Serializable
+    @SerialName("preset_slot")
+    data class PresetSlot(
+        val identifier: String,
+    ) : UIMessageAnnotation()
 }

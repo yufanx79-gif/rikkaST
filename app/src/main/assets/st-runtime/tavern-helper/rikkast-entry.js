@@ -10965,6 +10965,9 @@ var useCharacterSettingsStore = defineStore("character_setttings", () => {
 		}
 	});
 	const settings = /* @__PURE__ */ ref(getSettings$3(id.value));
+	const { ignoreUpdates } = watchIgnorable(settings, async (new_settings) => {
+		if (id.value !== void 0 && avatar.value !== void 0) await saveSettings$1(id.value, avatar.value, klona(new_settings));
+	}, { deep: true });
 	watch([id, avatar], ([new_id]) => {
 		ignoreUpdates(() => {
 			settings.value = getSettings$3(new_id);
@@ -11030,9 +11033,6 @@ var useCharacterSettingsStore = defineStore("character_setttings", () => {
 			}
 		});
 	}
-	const { ignoreUpdates } = watchIgnorable(settings, async (new_settings) => {
-		if (id.value !== void 0 && avatar.value !== void 0) await saveSettings$1(id.value, avatar.value, klona(new_settings));
-	}, { deep: true });
 	const forceReload = () => {
 		ignoreUpdates(() => {
 			if (id.value !== void 0 && avatar.value !== void 0) settings.value = getSettings$3(id.value);
@@ -11062,17 +11062,17 @@ var useChatSettingsStore = defineStore("chat_settings", () => {
 		if (id.value !== new_chat_id) id.value = new_chat_id;
 	});
 	const settings = /* @__PURE__ */ ref(getSettings$2());
-	watch(id, () => {
-		ignoreUpdates(() => {
-			settings.value = getSettings$2();
-		});
-	});
 	const { ignoreUpdates } = watchIgnorable(settings, (new_settings) => {
 		if (id.value !== void 0) {
 			_.set(chat_metadata, setting_field, klona(new_settings));
 			saveMetadataDebounced();
 		}
 	}, { deep: true });
+	watch(id, () => {
+		ignoreUpdates(() => {
+			settings.value = getSettings$2();
+		});
+	});
 	return {
 		id: /* @__PURE__ */ readonly$1(id),
 		settings
@@ -11150,6 +11150,10 @@ var usePresetSettingsStore = defineStore("preset_settings", () => {
 		}
 	});
 	const settings = /* @__PURE__ */ ref(getSettings(id.value));
+	const { ignoreUpdates } = watchIgnorable(settings, (new_settings) => {
+		saveSettingsToMemoryDebounced(id.value, name.value, klona(new_settings));
+		saveSettingsToFileDebounced(id.value, name.value, klona(new_settings));
+	}, { deep: true });
 	watch([id, name], ([new_id]) => {
 		ignoreUpdates(() => {
 			settings.value = getSettings(new_id);
@@ -11164,10 +11168,6 @@ var usePresetSettingsStore = defineStore("preset_settings", () => {
 		});
 		showExportSummaryToast(t`预设`, collectExportSummaryItems(original_script_trees, script_trees));
 	});
-	const { ignoreUpdates } = watchIgnorable(settings, (new_settings) => {
-		saveSettingsToMemoryDebounced(id.value, name.value, klona(new_settings));
-		saveSettingsToFileDebounced(id.value, name.value, klona(new_settings));
-	}, { deep: true });
 	return {
 		id: /* @__PURE__ */ readonly$1(id),
 		name: /* @__PURE__ */ readonly$1(name),

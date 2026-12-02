@@ -37,7 +37,11 @@ import me.rerere.rikkahub.data.datastore.WebDavConfig
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.StickyHeader
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.data.sync.importer.DeepSeekImportResult
+import me.rerere.rikkahub.data.sync.UpstreamBackupCompat
 import me.rerere.rikkahub.ui.pages.backup.BackupVM
+import me.rerere.rikkahub.ui.pages.backup.components.BackupItemsGrid
+import me.rerere.rikkahub.ui.pages.backup.components.UpstreamExportPreviewDialog
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -56,9 +60,39 @@ fun ImportExportTab(
     var isExporting by remember { mutableStateOf(false) }
     var isRestoring by remember { mutableStateOf(false) }
     var showImportConfirmDialog by remember { mutableStateOf(false) }
+    var deepSeekImportResult by remember { mutableStateOf<DeepSeekImportResult?>(null) }
+    var upstreamPreview by remember { mutableStateOf<UpstreamBackupCompat.UpstreamExportPreview?>(null) }
+    var isExportingUpstream by remember { mutableStateOf(false) }
 
     // 导入类型：local 为本地备份，chatbox 为 Chatbox 导入，cherry 为 Cherry Studio 导入
     var importType by remember { mutableStateOf("local") }
+
+
+    val createUpstreamDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/zip")
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                isExportingUpstream = true
+                try {
+                    val tempFile = vm.exportUpstreamCompatibleBackup()
+                    try {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            FileInputStream(tempFile).use { input -> input.copyTo(out) }
+                        }
+                        toaster.show(message = "已导出上游 RikkaHub 兼容备份包", type = ToastType.Success)
+                    } finally {
+                        tempFile.delete()
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    toaster.show(message = e.message ?: "导出上游兼容备份包失败", type = ToastType.Error)
+                } finally {
+                    isExportingUpstream = false
+                }
+            }
+        }
+    }
 
     // 创建文件保存的launcher
     val createDocumentLauncher = rememberLauncherForActivityResult(
@@ -142,6 +176,10 @@ fun ImportExportTab(
                             }
                         }
 
+                        "deepseek" -> {
+                            deepSeekImportResult = vm.restoreFromDeepSeek(sourceUri)
+                        }
+
                         "cherry" -> {
                             // Cherry Studio导入：处理zip文件
                             val tempFile =
@@ -218,33 +256,52 @@ fun ImportExportTab(
                 item(
                     headlineContent = { Text(stringResource(R.string.backup_page_backup_items)) },
                     supportingContent = {
-                        MultiChoiceSegmentedButtonRow(
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            WebDavConfig.BackupItem.entries.forEachIndexed { index, item ->
-                                SegmentedButton(
-                                    shape = SegmentedButtonDefaults.itemShape(
-                                        index = index,
-                                        count = WebDavConfig.BackupItem.entries.size
-                                    ),
-                                    onCheckedChange = { checked ->
-                                        val newItems = if (checked) {
-                                            selectedBackupItems + item
-                                        } else {
-                                            selectedBackupItems - item
-                                        }
-                                        vm.updateLocalBackupItems(newItems)
-                                    },
-                                    checked = item in selectedBackupItems
-                                ) {
-                                    Text(
-                                        when (item) {
-                                            WebDavConfig.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
-                                            WebDavConfig.BackupItem.FILES -> stringResource(R.string.backup_page_files)
-                                        }
-                                    )
+                        BackupItemsGrid(
+                            items = WebDavConfig.BackupItem.entries,
+                            selectedItems = selectedBackupItems,
+                            labelOf = { item ->
+                                when (item) {
+                                    WebDavConfig.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
+                                    WebDavConfig.BackupItem.FILES -> stringResource(R.string.backup_page_files)
+                                    WebDavConfig.BackupItem.TAVERN_DATA -> "酒馆数据"
+                                    WebDavConfig.BackupItem.TAVERN_EXTENSIONS -> "插件脚本"
                                 }
+                            },
+                            onToggle = { item, checked ->
+                                val newItems = if (checked) {
+                                    selectedBackupItems + item
+                                } else {
+                                    selectedBackupItems - item
+                                }
+                                vm.updateLocalBackupItems(newItems)
+                            },
+                        )
+                    },
+                )
+                item(
+                    onClick = if (!isExportingUpstream) {
+                        {
+                            scope.launch {
+                                runCatching { vm.buildUpstreamExportPreview() }
+                                    .onSuccess { upstreamPreview = it }
+                                    .onFailure {
+                                        toaster.show(message = it.message ?: "生成导出预览失败", type = ToastType.Error)
+                                    }
                             }
+                        }
+                    } else null,
+                    headlineContent = { Text("导出为上游 RikkaHub 备份包") },
+                    supportingContent = {
+                        Text(
+                            if (isExportingUpstream) "正在生成上游 v34 兼容包..."
+                            else "自动剥离酒馆扩展并投影为上游 RikkaHub v3.3.1 可直接导入的备份包（导出前可预览明细）"
+                        )
+                    },
+                    leadingContent = {
+                        if (isExportingUpstream) {
+                            CircularWavyProgressIndicator(modifier = Modifier.size(24.dp))
+                        } else {
+                            Icon(HugeIcons.File01, null)
                         }
                     },
                 )
@@ -348,6 +405,23 @@ fun ImportExportTab(
                 item(
                     onClick = if (!isRestoring) {
                         {
+                            importType = "deepseek"
+                            openDocumentLauncher.launch(arrayOf("application/zip"))
+                        }
+                    } else null,
+                    headlineContent = { Text("DeepSeek") },
+                    supportingContent = { Text(stringResource(R.string.backup_page_import_deepseek_desc)) },
+                    leadingContent = {
+                        if (isRestoring && importType == "deepseek") {
+                            CircularWavyProgressIndicator(modifier = Modifier.size(24.dp))
+                        } else {
+                            Icon(HugeIcons.FileImport, null)
+                        }
+                    },
+                )
+                item(
+                    onClick = if (!isRestoring) {
+                        {
                             importType = "sillytavern"
                             openDocumentLauncher.launch(arrayOf("application/zip"))
                         }
@@ -364,6 +438,44 @@ fun ImportExportTab(
                 )
             }
         }
+    }
+
+
+    deepSeekImportResult?.let { result ->
+        AlertDialog(
+            onDismissRequest = { deepSeekImportResult = null },
+            title = { Text(stringResource(R.string.backup_page_import_deepseek_complete)) },
+            text = {
+                Text(
+                    stringResource(
+                        R.string.backup_page_import_deepseek_summary,
+                        result.importedConversations,
+                        result.skippedExistingConversations,
+                        result.skippedEmptyConversations,
+                        result.missingAttachments,
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { deepSeekImportResult = null }) {
+                    Text(stringResource(R.string.confirm))
+                }
+            },
+        )
+    }
+
+
+    upstreamPreview?.let { preview ->
+        UpstreamExportPreviewDialog(
+            preview = preview,
+            onDismiss = { upstreamPreview = null },
+            onConfirmExport = {
+                upstreamPreview = null
+                val timestamp = LocalDateTime.now()
+                    .format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
+                createUpstreamDocLauncher.launch("rikkahub_upstream_v34_$timestamp.zip")
+            },
+        )
     }
 
     if (showImportConfirmDialog) {

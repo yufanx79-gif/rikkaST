@@ -29,6 +29,13 @@
       color: var(--rikka-fg, #e6e6e6);
       color-scheme: light dark;
     }
+    @media (prefers-color-scheme: light) {
+      body { color: var(--rikka-fg, #1c1b1f); }
+    }
+        html.rikka-quiescent *, html.rikka-quiescent *::before, html.rikka-quiescent *::after {
+            animation-play-state: paused !important;
+            transition: none !important;
+        }
   </style>
 </head>
 <body>

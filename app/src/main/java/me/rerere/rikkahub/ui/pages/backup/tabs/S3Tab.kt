@@ -61,6 +61,7 @@ import me.rerere.rikkahub.data.sync.s3.S3Config
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.pages.backup.BackupVM
+import me.rerere.rikkahub.ui.pages.backup.components.BackupItemsGrid
 import me.rerere.rikkahub.utils.UiState
 import me.rerere.rikkahub.utils.fileSizeToString
 import me.rerere.rikkahub.utils.onError
@@ -208,34 +209,26 @@ fun S3Tab(
                 item(
                     headlineContent = { Text(stringResource(R.string.backup_page_backup_items)) },
                     supportingContent = {
-                        MultiChoiceSegmentedButtonRow(
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            S3Config.BackupItem.entries.forEachIndexed { index, item ->
-                                SegmentedButton(
-                                    shape = SegmentedButtonDefaults.itemShape(
-                                        index = index,
-                                        count = S3Config.BackupItem.entries.size
-                                    ),
-                                    onCheckedChange = { checked ->
-                                        val newItems = if (checked) {
-                                            s3Config.items + item
-                                        } else {
-                                            s3Config.items - item
-                                        }
-                                        updateS3Config(s3Config.copy(items = newItems))
-                                    },
-                                    checked = item in s3Config.items
-                                ) {
-                                    Text(
-                                        when (item) {
-                                            S3Config.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
-                                            S3Config.BackupItem.FILES -> stringResource(R.string.backup_page_files)
-                                        }
-                                    )
+                        BackupItemsGrid(
+                            items = S3Config.BackupItem.entries,
+                            selectedItems = s3Config.items,
+                            labelOf = { item ->
+                                when (item) {
+                                    S3Config.BackupItem.DATABASE -> stringResource(R.string.backup_page_chat_records)
+                                    S3Config.BackupItem.FILES -> stringResource(R.string.backup_page_files)
+                                    S3Config.BackupItem.TAVERN_DATA -> "酒馆数据"
+                                    S3Config.BackupItem.TAVERN_EXTENSIONS -> "插件脚本"
                                 }
-                            }
-                        }
+                            },
+                            onToggle = { item, checked ->
+                                val newItems = if (checked) {
+                                    s3Config.items + item
+                                } else {
+                                    s3Config.items - item
+                                }
+                                updateS3Config(s3Config.copy(items = newItems))
+                            },
+                        )
                     },
                 )
             }

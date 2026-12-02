@@ -192,6 +192,8 @@ data class WebDavConfig(
     enum class BackupItem {
         DATABASE,
         FILES,
+        TAVERN_DATA,
+        TAVERN_EXTENSIONS,
     }
 }
 

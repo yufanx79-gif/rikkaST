@@ -38,22 +38,23 @@ object GroupSpeakerSelector {
     }
 
     /**
-     * NATURAL 模式（对齐酒馆）
+     * NATURAL 模式（对齐酒馆 activateNaturalOrder）
      *
      * 1. 名字匹配 → 提到的入选
      * 2. 按 talkativeness 掷骰子（打乱顺序遍历）
      * 3. 没人入选时从 chatty（talkativeness>0）成员里随机补 1 个
-     * 4. 禁止连续同一个人发言
+     * 4. 非用户输入且未开启自回复时禁止连续同一个人发言（对齐 ST group-chats.js:1246）
      */
     fun pickNatural(
         members: List<Assistant>,
         userInput: String,
         lastSpeakerId: Uuid?,
         allowSelfResponses: Boolean,
+        isUserInput: Boolean = false,
     ): List<Uuid> {
         if (members.isEmpty()) return emptyList()
         val activated = mutableSetOf<Uuid>()
-        val bannedId = if (allowSelfResponses) null else lastSpeakerId
+        val bannedId = if (allowSelfResponses || isUserInput) null else lastSpeakerId
 
         // 1. 名字匹配
         if (userInput.isNotBlank()) {
@@ -128,7 +129,7 @@ object GroupSpeakerSelector {
     ): List<Uuid> {
         return when (strategy) {
             GroupActivationStrategy.NATURAL -> pickNatural(
-                enabledMembers, userInput, lastSpeakerId, allowSelfResponses,
+                enabledMembers, userInput, lastSpeakerId, allowSelfResponses, isUserInput,
             )
             GroupActivationStrategy.LIST -> pickList(enabledMembers)
             GroupActivationStrategy.POOLED -> pickPooled(

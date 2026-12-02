@@ -51,6 +51,7 @@ object StRegexInputTransformer : InputMessageTransformer, KoinComponent {
             StMacroSupport.substitute(text, placeholderCtx, vars, DefaultPlaceholderProvider)
         }
 
+        val realChatDepthByIndex = computeRealChatDepthMap(messages)
         val result = messages.mapIndexed { index, message ->
             // 注入块（作者注释/人设/世界书等）不参与正则，避免二次处理注入内容
             if (message.isInjectedBlock()) return@mapIndexed message
@@ -59,7 +60,7 @@ object StRegexInputTransformer : InputMessageTransformer, KoinComponent {
                 MessageRole.ASSISTANT -> RegexPlacement.AI_OUTPUT
                 else -> null
             } ?: return@mapIndexed message
-            val depth = messages.size - 1 - index
+            val depth = realChatDepthByIndex[index] ?: return@mapIndexed message
             message.copy(
                 parts = message.parts.map { part ->
                     when (part) {
@@ -91,4 +92,22 @@ object StRegexInputTransformer : InputMessageTransformer, KoinComponent {
         vars.flush()
         return result
     }
+}
+
+
+/**
+ * 严格按真实聊天消息（USER / ASSISTANT 且非注入块）倒序计算 0-based depth，
+ * 避免尾部 jailbreak / AT_DEPTH / AFTER_DIALOG 系统注入块把最新一条真实消息的 depth 偏移成 >=1。
+ */
+internal fun computeRealChatDepthMap(messages: List<UIMessage>): Map<Int, Int> {
+    val realIndices = messages.indices.filter { idx ->
+        val m = messages[idx]
+        !m.isInjectedBlock() && (m.role == MessageRole.USER || m.role == MessageRole.ASSISTANT)
+    }
+    val out = HashMap<Int, Int>(realIndices.size)
+    val lastPos = realIndices.lastIndex
+    realIndices.forEachIndexed { pos, msgIdx ->
+        out[msgIdx] = lastPos - pos
+    }
+    return out
 }

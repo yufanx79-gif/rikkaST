@@ -314,7 +314,12 @@ class GenerationLoop(
         }
         return buildList {
             if (mainTextWithMemory.isNotBlank()) {
-                add(UIMessage.system(prompt = mainTextWithMemory))
+                val baseMainMsg = when (activePresetCfg.mainPromptRole) {
+                    MessageRole.USER -> UIMessage.user(prompt = mainTextWithMemory)
+                    MessageRole.ASSISTANT -> UIMessage.assistant(prompt = mainTextWithMemory)
+                    else -> UIMessage.system(prompt = mainTextWithMemory)
+                }
+                add(baseMainMsg.copy(annotations = listOf(me.rerere.ai.ui.UIMessageAnnotation.PresetSlot("main"))))
             }
             // 官方拆分：角色卡字段独立消息（按预设 prompt_order 插槽顺序与启停控制装配 charDescription/charPersonality/scenario）
             if (useOfficialSplit && !conversationOverride) {
@@ -377,7 +382,7 @@ class GenerationLoop(
         TavernRuntimeManager.fireConversationEvent(
             conversationId = conversationId?.toString(),
             name = TavernRuntimeManager.EVENT_GENERATION_STARTED,
-            payloadJson = "{\"args\":[]}",
+            payloadJson = "{\"args\":[\"normal\",{},false]}",
             developerMode = settings.developerMode,
         )
         // [P0 定位埋点] generation_started 之后到 STAGE_6 之间过去是**完全静默**的 700 行。
@@ -580,6 +585,7 @@ class GenerationLoop(
                     settings = settings,
                     conversationId = conversationId,
                     workspaceCwd = workspaceCwd,
+                    conversationModeInjectionIds = conversationModeInjectionIds,
                 )
                 // [v243 BUGFIX B1] 空列表防御：下面两处 last() 在空列表上会抛 NoSuchElementException。
                 // 放宽 StreamChunkHandler.handle() 的 require(messages.isNotEmpty()) 之后，
@@ -1056,6 +1062,10 @@ class GenerationLoop(
             !msg.isHidden || (tools.isNotEmpty() && msg.parts.any { it is UIMessagePart.Tool })
         }
         val limitedChat = visibleMessages.limitContext(assistant.contextMessageLimit)
+        val activePresetCfg = parseActiveStPresetConfig(
+            settings.tavernPresets,
+            enabledPresetGroups(assistant, settings, conversationModeInjectionIds),
+        )
         val transformedMessages = buildList {
             val fallbackSystem = buildString {
                 // ── s10: 使用 SystemPromptAssembler 替代硬编码 ──
@@ -1110,10 +1120,7 @@ class GenerationLoop(
                 append(tool.systemPrompt(model, messages))
             }
             }
-            val activePresetCfg = parseActiveStPresetConfig(
-                settings.tavernPresets,
-                enabledPresetGroups(assistant, settings, conversationModeInjectionIds),
-            )
+
             val mainAndCard = if (prebuiltSystemMessages.isNotEmpty()) {
                 prebuiltSystemMessages
             } else if (fallbackSystem.isNotBlank()) {
@@ -1157,112 +1164,50 @@ class GenerationLoop(
                 startChatMessages
             }
 
-            if (me.rerere.rikkahub.data.st.preview.UnifiedPromptOrderEngine.hasCustomMarkerOrder(activePresetCfg.orderedMarkers)) {
-                val mainOnly = mainAndCard.filter { msg ->
-                    msg.annotations.none { it is me.rerere.ai.ui.UIMessageAnnotation.CharacterCardData }
+            val embeddedBookName = assistant.tavernData?.embeddedBook?.name?.trim().orEmpty()
+            val effectiveLorebookIdsForAssembly = buildSet {
+                addAll(assistant.lorebookIds)
+                settings.lorebooks
+                    .filter { it.enabled && !it.isCharacterBook }
+                    .forEach { add(it.id) }
+                if (embeddedBookName.isNotEmpty()) {
+                    settings.lorebooks
+                        .filter { it.enabled && it.name.trim().equals(embeddedBookName, ignoreCase = true) }
+                        .forEach { add(it.id) }
                 }
-                val useOfficialSplit = assistant.tavernData != null &&
-                    (assistant.contextTemplate.isBlank() ||
-                        assistant.contextTemplate.trim() == me.rerere.rikkahub.data.model.DEFAULT_CONTEXT_TEMPLATE)
-                val conversationOverride =
-                    assistant.allowConversationSystemPrompt && !conversationSystemPrompt.isNullOrBlank()
-                val slotMap = linkedMapOf<String, List<UIMessage>>(
-                    "main" to mainOnly,
-                    "dialogueExamples" to exampleMessages,
-                    "chatHistory" to chatHistoryMessages,
-                )
-                if (useOfficialSplit && !conversationOverride) {
-                    for (cardSlot in listOf("charDescription", "charPersonality", "scenario")) {
-                        if (cardSlot !in activePresetCfg.disabledMarkers) {
-                            val slotMsgs = assistant.assembleCharacterCardMessages(
-                                personalityFormat = activePresetCfg.personalityFormat,
-                                scenarioFormat = activePresetCfg.scenarioFormat,
-                                orderedMarkers = listOf(cardSlot),
-                                disabledMarkers = setOf("charDescription", "charPersonality", "scenario") - cardSlot,
-                            )
-                            if (slotMsgs.isNotEmpty()) {
-                                slotMap[cardSlot] = slotMsgs
-                            }
-                        }
-                    }
-                } else {
-                    val cardOnly = mainAndCard.filter { msg ->
-                        msg.annotations.any { it is me.rerere.ai.ui.UIMessageAnnotation.CharacterCardData }
-                    }
-                    if (cardOnly.isNotEmpty()) {
-                        val cardKey = listOf("charDescription", "charPersonality", "scenario")
-                            .firstOrNull { it !in activePresetCfg.disabledMarkers }
-                            ?: "__charCardFallback"
-                        slotMap[cardKey] = cardOnly
-                    }
+                if (assistant.allowConversationPromptInjection) {
+                    addAll(conversationLorebookIds)
                 }
-                // IN_PROMPT 人设同步纳入统一槽位，使拖动 personaDescription 真正生效
-                val customPersona = settings.personas.find { it.id == settings.activePersonaId }
-                if ("personaDescription" !in activePresetCfg.disabledMarkers &&
-                    customPersona != null && customPersona.enabled && customPersona.description.isNotBlank() &&
-                    customPersona.position == me.rerere.rikkahub.data.model.PersonaInjectionPosition.IN_PROMPT &&
-                    (customPersona.lockedCharacterIds.isEmpty() || assistant.id in customPersona.lockedCharacterIds)
-                ) {
-                    val template = assistant.contextTemplate.ifBlank { me.rerere.rikkahub.data.model.DEFAULT_CONTEXT_TEMPLATE }
-                    val embedded = assistant.tavernData != null && !useOfficialSplit && !conversationOverride &&
-                        template.contains("{{persona}}")
-                    if (!embedded) {
-                        slotMap["personaDescription"] = listOf(UIMessage.system("[User Persona]\n${customPersona.description}"))
-                    }
-                }
-                // main（含工具系统提示词）与 chatHistory（含 startChatMessages）在构造 slotMap 时已处理禁用状态，
-                // 此处不再重复跳过，避免误丢工具提示词或新会话起始指令。
-                addAll(
-                    me.rerere.rikkahub.data.st.preview.UnifiedPromptOrderEngine.assembleSlotsInOrder(
-                        orderedIdentifiers = activePresetCfg.orderedMarkers,
-                        disabledIdentifiers = activePresetCfg.disabledMarkers - setOf("main", "chatHistory"),
-                        slotMessages = slotMap,
-                    )
-                )
-            } else {
-                addAll(mainAndCard)
-                addAll(exampleMessages)
-                addAll(chatHistoryMessages)
             }
-        }.let { base ->
-            val activePresetCfgForPersona = parseActiveStPresetConfig(
-                settings.tavernPresets,
-                enabledPresetGroups(assistant, settings, conversationModeInjectionIds),
+            val hasEmbeddedPhiInLorebook = me.rerere.rikkahub.data.ai.transformers.hasEmbeddedPhiInLorebooks(
+                lorebooks = settings.lorebooks,
+                effectiveLorebookIds = effectiveLorebookIdsForAssembly,
             )
+            val activePersonaForSlot = settings.personas.find { it.id == settings.activePersonaId }
+            addAll(
+                assemblePromptBaseMessages(
+                    assistant = assistant,
+                    activePresetCfg = activePresetCfg,
+                    mainAndCard = mainAndCard,
+                    exampleMessages = exampleMessages,
+                    chatHistoryMessages = chatHistoryMessages,
+                    conversationSystemPrompt = conversationSystemPrompt,
+                    activePersona = activePersonaForSlot,
+                    hasEmbeddedPhiInLorebook = hasEmbeddedPhiInLorebook,
+                    hasActiveLorebooks = settings.lorebooks.any { it.enabled && it.id in effectiveLorebookIdsForAssembly },
+                )
+            )
+        }.let { base ->
             val persona = settings.personas.find { it.id == settings.activePersonaId }
-            if ("personaDescription" !in activePresetCfgForPersona.disabledMarkers &&
+            if ("personaDescription" !in activePresetCfg.disabledMarkers &&
                 persona != null && persona.enabled && persona.description.isNotBlank() &&
                 (persona.lockedCharacterIds.isEmpty() || assistant.id in persona.lockedCharacterIds)
             ) {
                 val personaText = "[User Persona]\n${persona.description}"
                 when (persona.position) {
                     me.rerere.rikkahub.data.model.PersonaInjectionPosition.IN_PROMPT -> {
-                        // 若已由 UnifiedPromptOrderEngine 按自定义 marker 顺序注入，跳过重复注入
-                        if (me.rerere.rikkahub.data.st.preview.UnifiedPromptOrderEngine.hasCustomMarkerOrder(activePresetCfgForPersona.orderedMarkers)) {
-                            base
-                        } else {
-                        // 官方拆分路径（主提示词不含人设）才注入独立 SYSTEM 消息；
-                        // 自定义上下文模板已通过 {{persona}} 嵌入时不重复注入
-                        val template = assistant.contextTemplate.ifBlank { me.rerere.rikkahub.data.model.DEFAULT_CONTEXT_TEMPLATE }
-                        val useOfficialSplit = assistant.tavernData != null &&
-                            (assistant.contextTemplate.isBlank() ||
-                                assistant.contextTemplate.trim() == me.rerere.rikkahub.data.model.DEFAULT_CONTEXT_TEMPLATE)
-                        val conversationOverride =
-                            assistant.allowConversationSystemPrompt && !conversationSystemPrompt.isNullOrBlank()
-                        val embedded = assistant.tavernData != null && !useOfficialSplit && !conversationOverride &&
-                            template.contains("{{persona}}")
-                        if (!embedded) {
-                            // 官方顺序（promptManagerDefaultPromptOrder）：人设位于 before_char 世界书之后、角色卡字段之前
-                            val cardStart = base.indexOfFirst { msg ->
-                                msg.annotations.any { it is me.rerere.ai.ui.UIMessageAnnotation.CharacterCardData }
-                            }
-                            val idx = if (cardStart >= 0) cardStart
-                            else (base.indexOfLast { it.role == MessageRole.SYSTEM } + 1).coerceAtLeast(0)
-                            base.take(idx) + UIMessage.system(personaText) + base.drop(idx)
-                        } else {
-                            base
-                        }
-                        }
+                        // IN_PROMPT 人设已统一由 assemblePromptBaseMessages 纳入 personaDescription 槽位，此处绝不重复注入
+                        base
                     }
 
                     me.rerere.rikkahub.data.model.PersonaInjectionPosition.AT_DEPTH -> {
@@ -1431,8 +1376,10 @@ class GenerationLoop(
         val forcedPostMode = spresetCfg.forcedPostProcessing
             ?.takeIf { spresetCfg.enabled && it.enabled && it.mode.isNotBlank() }
             ?.mode
+        // [P0 终极兜底] 任何旁路路径都不得把内部世界书哨兵发给模型 API 或下游钩子
+        internalMessages = me.rerere.rikkahub.data.ai.transformers.stripMarkerSentinels(internalMessages)
         val effectivePostProcessing = forcedPostMode ?: postPresetCfg.promptPostProcessing
-        if (effectivePostProcessing.isNotBlank() && internalMessages.size > 1) {
+        if (effectivePostProcessing.isNotBlank() && internalMessages.isNotEmpty()) {
             internalMessages = applyPromptPostProcessing(internalMessages, effectivePostProcessing, squashSep)
         }
         // [v211] ST 生成前钩子（CHAT_COMPLETION_SETTINGS_READY）：让扩展（ST-PT 的 EJS 模板 /
@@ -1498,6 +1445,7 @@ class GenerationLoop(
             // [v247] ST `power_user.request_token_probabilities` → 索取 token 概率。
             // ST openai.js:2858 固定用 5（OpenAI 上限）。默认 0 = 不下发，请求形状不变。
             logprobs = if (me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager.requestTokenProbabilities) 5 else 0,
+            advancedSamplers = postPresetCfg.advancedSamplers,
             customHeaders = buildList {
                 addAll(assistant.customHeaders)
                 addAll(model.customHeaders)
@@ -2107,35 +2055,23 @@ internal fun applyPromptPostProcessing(
     separator: String = "\n\n",
 ): List<UIMessage> {
     val norm = mode.trim().lowercase()
-    if (norm.isEmpty() || norm == "none" || messages.size <= 1) return messages
+    if (norm.isEmpty() || norm == "none" || messages.isEmpty()) return messages
     val sep = separator.ifEmpty { "\n\n" }
-    if (norm == "semi" || norm == "semi_tools") {
-        val squashed = squashAdjacentSystemMessages(messages, sep)
-        return squashed.mapIndexed { idx, msg ->
-            if (idx > 0 && msg.role == MessageRole.SYSTEM && msg.getTools().isEmpty()) {
-                msg.copy(role = MessageRole.USER)
-            } else {
-                msg
-            }
-        }
+
+    fun inlineName(msg: UIMessage): UIMessage {
+        val n = msg.name?.trim().orEmpty()
+        if (n.isEmpty() || msg.getTools().isNotEmpty() || !msg.parts.all { it is UIMessagePart.Text }) return msg
+        val text = msg.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+        val prefixed = if (text.startsWith("$n:")) text else "$n: $text"
+        return msg.copy(name = null, parts = listOf(UIMessagePart.Text(prefixed)))
     }
-    val roleConverted = if (norm == "strict" || norm == "strict_tools" || norm == "single") {
-        messages.mapIndexed { idx, msg ->
-            if (idx > 0 && msg.role == MessageRole.SYSTEM && msg.getTools().isEmpty()) {
-                msg.copy(role = MessageRole.USER)
-            } else {
-                msg
-            }
-        }
-    } else {
-        messages
-    }
-    if (norm in setOf("merge", "merge_tools", "strict", "strict_tools", "single")) {
+
+    fun mergeConsecutive(list: List<UIMessage>): List<UIMessage> {
         val merged = mutableListOf<UIMessage>()
-        for (msg in roleConverted) {
+        for (raw in list) {
+            val msg = inlineName(raw)
             val prev = merged.lastOrNull()
             if (prev != null && prev.role == msg.role &&
-                prev.name.isNullOrBlank() && msg.name.isNullOrBlank() &&
                 prev.getTools().isEmpty() && msg.getTools().isEmpty() &&
                 prev.parts.all { it is UIMessagePart.Text } && msg.parts.all { it is UIMessagePart.Text }
             ) {
@@ -2148,6 +2084,53 @@ internal fun applyPromptPostProcessing(
             }
         }
         return merged
+    }
+
+    // single: 对齐 ST prompt-converters.js:872-885，所有纯文本消息统一转为 USER 并合并为单条 USER 消息
+    if (norm == "single") {
+        val allAsUser = messages.map { msg ->
+            val named = inlineName(msg)
+            if (named.getTools().isEmpty() && named.parts.all { it is UIMessagePart.Text }) {
+                named.copy(role = MessageRole.USER)
+            } else {
+                named
+            }
+        }
+        return mergeConsecutive(allAsUser)
+    }
+
+    // semi / semi_tools: 先合并相邻 SYSTEM，非首条 SYSTEM 转 USER，再跑二轮合并相邻同角色
+    if (norm == "semi" || norm == "semi_tools") {
+        val squashed = squashAdjacentSystemMessages(messages, sep)
+        val converted = squashed.mapIndexed { idx, msg ->
+            if (idx > 0 && msg.role == MessageRole.SYSTEM && msg.getTools().isEmpty()) {
+                msg.copy(role = MessageRole.USER)
+            } else {
+                msg
+            }
+        }
+        return mergeConsecutive(converted)
+    }
+
+    // strict / strict_tools: 非首条 SYSTEM 转 USER + 合并相邻同角色 + 首条非 USER 时补占位 USER 消息
+    if (norm == "strict" || norm == "strict_tools") {
+        val converted = messages.mapIndexed { idx, msg ->
+            if (idx > 0 && msg.role == MessageRole.SYSTEM && msg.getTools().isEmpty()) {
+                msg.copy(role = MessageRole.USER)
+            } else {
+                msg
+            }
+        }
+        val merged = mergeConsecutive(converted).toMutableList()
+        val firstNonSystemIdx = merged.indexOfFirst { it.role != MessageRole.SYSTEM }
+        if (firstNonSystemIdx >= 0 && merged[firstNonSystemIdx].role == MessageRole.ASSISTANT) {
+            merged.add(firstNonSystemIdx, UIMessage.user("[Start a new Chat]"))
+        }
+        return merged
+    }
+
+    if (norm == "merge" || norm == "merge_tools") {
+        return mergeConsecutive(messages)
     }
     return messages
 }
@@ -2190,4 +2173,146 @@ private fun List<UIMessage>.withMessageNames(): List<UIMessage> = map { message 
     } else {
         message.copy(parts = listOf(UIMessagePart.Text("$name: ")) + message.parts)
     }
+}
+
+
+/**
+ * 解析 jailbreak 槽位最终正文（对齐 SillyTavern：预设 jailbreak 为空时，若未禁止覆盖且角色卡自带 PHI，仍需入槽）。
+ */
+internal fun resolveJailbreakSlotContent(
+    presetJb: String?,
+    cardPhi: String?,
+    forbidOverrides: Boolean,
+    disabled: Boolean,
+    hasEmbeddedPhiInLorebook: Boolean = false,
+): String? {
+    if (disabled) return null
+    val presetTrimmed = presetJb?.trim().orEmpty()
+    val phiTrimmed = cardPhi?.trim().orEmpty()
+    val resolved = when {
+        !forbidOverrides && phiTrimmed.isNotEmpty() -> {
+            // 若角色书内已启用「历史后续指令」(AFTER_DIALOG)，由 PromptInjectionTransformer 负责展开与注入，避免双发 PHI
+            if (hasEmbeddedPhiInLorebook) {
+                ""
+            } else if (phiTrimmed.contains("{{original}}", ignoreCase = true)) {
+                phiTrimmed.replace(Regex("""\{\{\s*original\s*\}\}""", RegexOption.IGNORE_CASE), presetTrimmed)
+            } else {
+                phiTrimmed
+            }
+        }
+        presetTrimmed.isNotEmpty() -> presetTrimmed
+        else -> ""
+    }
+    return resolved.takeIf { it.isNotBlank() }
+}
+
+/**
+ * 统一 12-Marker 提示词基座组装（消除默认顺序 vs 自定义顺序双轨分叉）。
+ *
+ * - 无论预设是否自定义顺序，均通过 [UnifiedPromptOrderEngine.assembleSlotsInOrder] 组装；
+ * - 对普通非酒馆助手（无 tavernData、无激活 preset、无激活世界书），不注入任何世界书哨兵，严格保持原有消息顺序；
+ * - 为 nsfw / enhanceDefinitions / jailbreak 附加 [UIMessageAnnotation.PresetSlot]，防止宏展开后下游重复注入。
+ */
+internal fun assemblePromptBaseMessages(
+    assistant: Assistant,
+    activePresetCfg: me.rerere.rikkahub.data.export.StActivePresetConfig,
+    mainAndCard: List<UIMessage>,
+    exampleMessages: List<UIMessage>,
+    chatHistoryMessages: List<UIMessage>,
+    conversationSystemPrompt: String? = null,
+    activePersona: me.rerere.rikkahub.data.model.Persona? = null,
+    hasEmbeddedPhiInLorebook: Boolean = false,
+    hasActiveLorebooks: Boolean = false,
+): List<UIMessage> {
+    val mainOnly = mainAndCard.filter { msg ->
+        msg.annotations.none { it is me.rerere.ai.ui.UIMessageAnnotation.CharacterCardData }
+    }
+    val useOfficialSplit = assistant.tavernData != null &&
+        (assistant.contextTemplate.isBlank() ||
+            assistant.contextTemplate.trim() == me.rerere.rikkahub.data.model.DEFAULT_CONTEXT_TEMPLATE)
+    val conversationOverride =
+        assistant.allowConversationSystemPrompt && !conversationSystemPrompt.isNullOrBlank()
+    val shouldEmitWiSentinels = assistant.tavernData != null ||
+        activePresetCfg.orderedMarkers.isNotEmpty() ||
+        hasActiveLorebooks
+
+    val slotMap = linkedMapOf<String, List<UIMessage>>(
+        "main" to mainOnly,
+        "dialogueExamples" to exampleMessages,
+        "chatHistory" to chatHistoryMessages,
+    )
+    if (shouldEmitWiSentinels) {
+        slotMap["worldInfoBefore"] = listOf(UIMessage.system(me.rerere.rikkahub.data.ai.transformers.MARKER_SENTINEL_WI_BEFORE))
+        slotMap["worldInfoAfter"] = listOf(UIMessage.system(me.rerere.rikkahub.data.ai.transformers.MARKER_SENTINEL_WI_AFTER))
+    }
+    fun makePresetSlotMessage(role: MessageRole, text: String, identifier: String): UIMessage {
+        val msg = when (role) {
+            MessageRole.USER -> UIMessage.user(text)
+            MessageRole.ASSISTANT -> UIMessage.assistant(text)
+            else -> UIMessage.system(text)
+        }
+        return msg.copy(
+            isSynthetic = true,
+            annotations = listOf(me.rerere.ai.ui.UIMessageAnnotation.PresetSlot(identifier)),
+        )
+    }
+    if (!activePresetCfg.nsfwIsAtDepth && "nsfw" !in activePresetCfg.disabledMarkers && !activePresetCfg.nsfwPromptContent.isNullOrBlank()) {
+        slotMap["nsfw"] = listOf(makePresetSlotMessage(activePresetCfg.nsfwPromptRole, activePresetCfg.nsfwPromptContent, "nsfw"))
+    }
+    if (!activePresetCfg.enhanceDefinitionsIsAtDepth && "enhanceDefinitions" !in activePresetCfg.disabledMarkers && !activePresetCfg.enhanceDefinitionsContent.isNullOrBlank()) {
+        slotMap["enhanceDefinitions"] = listOf(makePresetSlotMessage(activePresetCfg.enhanceDefinitionsRole, activePresetCfg.enhanceDefinitionsContent, "enhanceDefinitions"))
+    }
+    if (!activePresetCfg.jailbreakIsAtDepth) {
+        resolveJailbreakSlotContent(
+            presetJb = activePresetCfg.jailbreakPromptContent,
+            cardPhi = assistant.tavernData?.postHistoryInstructions,
+            forbidOverrides = activePresetCfg.forbidOverridesJailbreak,
+            disabled = "jailbreak" in activePresetCfg.disabledMarkers,
+            hasEmbeddedPhiInLorebook = hasEmbeddedPhiInLorebook,
+        )?.let { resolvedJb ->
+            slotMap["jailbreak"] = listOf(makePresetSlotMessage(activePresetCfg.jailbreakPromptRole, resolvedJb, "jailbreak"))
+        }
+    }
+    if (useOfficialSplit && !conversationOverride) {
+        for (cardSlot in listOf("charDescription", "charPersonality", "scenario")) {
+            if (cardSlot !in activePresetCfg.disabledMarkers) {
+                val slotMsgs = assistant.assembleCharacterCardMessages(
+                    personalityFormat = activePresetCfg.personalityFormat,
+                    scenarioFormat = activePresetCfg.scenarioFormat,
+                    orderedMarkers = listOf(cardSlot),
+                    disabledMarkers = setOf("charDescription", "charPersonality", "scenario") - cardSlot,
+                )
+                if (slotMsgs.isNotEmpty()) {
+                    slotMap[cardSlot] = slotMsgs
+                }
+            }
+        }
+    } else {
+        val cardOnly = mainAndCard.filter { msg ->
+            msg.annotations.any { it is me.rerere.ai.ui.UIMessageAnnotation.CharacterCardData }
+        }
+        if (cardOnly.isNotEmpty()) {
+            val cardKey = listOf("charDescription", "charPersonality", "scenario")
+                .firstOrNull { it !in activePresetCfg.disabledMarkers }
+                ?: "__charCardFallback"
+            slotMap[cardKey] = cardOnly
+        }
+    }
+    if ("personaDescription" !in activePresetCfg.disabledMarkers &&
+        activePersona != null && activePersona.enabled && activePersona.description.isNotBlank() &&
+        activePersona.position == me.rerere.rikkahub.data.model.PersonaInjectionPosition.IN_PROMPT &&
+        (activePersona.lockedCharacterIds.isEmpty() || assistant.id in activePersona.lockedCharacterIds)
+    ) {
+        val template = assistant.contextTemplate.ifBlank { me.rerere.rikkahub.data.model.DEFAULT_CONTEXT_TEMPLATE }
+        val embedded = assistant.tavernData != null && !useOfficialSplit && !conversationOverride &&
+            template.contains("{{persona}}")
+        if (!embedded) {
+            slotMap["personaDescription"] = listOf(UIMessage.system("[User Persona]\n${activePersona.description}"))
+        }
+    }
+    return me.rerere.rikkahub.data.st.preview.UnifiedPromptOrderEngine.assembleSlotsInOrder(
+        orderedIdentifiers = activePresetCfg.orderedMarkers,
+        disabledIdentifiers = activePresetCfg.disabledMarkers - setOf("main", "chatHistory"),
+        slotMessages = slotMap,
+    )
 }

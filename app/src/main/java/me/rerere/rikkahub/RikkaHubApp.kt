@@ -48,6 +48,7 @@ import me.rerere.rikkahub.utils.CrashHandler
 import me.rerere.rikkahub.utils.DatabaseUtil
 import me.rerere.rikkahub.data.repository.WorkspaceRepository
 import me.rerere.workspace.WorkspaceManager
+import me.rerere.rikkahub.data.remote.ModelsDevUpdater
 import org.koin.android.ext.android.get
 import org.koin.android.ext.koin.androidContext
 import org.koin.android.ext.koin.androidLogger
@@ -64,8 +65,17 @@ const val MEDIA_CREATION_NOTIFICATION_CHANNEL_ID = "media_creation"
 const val MEMORY_DREAM_NOTIFICATION_CHANNEL_ID = "memory_dream"
 
 class RikkaHubApp : Application() {
+    private fun updateModelsDev() {
+        kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO).launch {
+            runCatching { get<ModelsDevUpdater>().start() }
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
+        me.rerere.rikkahub.data.ai.transformers.PromptInjectionTransformer.attachTimedEffectsStore(
+            me.rerere.rikkahub.data.st.runtime.WorldInfoTimedEffectsStore(filesDir)
+        )
         // Restore files and settings before eager Koin singletons or workers can access them.
         try {
             val restored = runBlocking(Dispatchers.IO) {
@@ -84,6 +94,7 @@ class RikkaHubApp : Application() {
             workManagerFactory()
             modules(appModule, viewModelModule, dataSourceModule, repositoryModule)
         }
+        updateModelsDev()
         this.createNotificationChannel()
         // [v246] 酒馆音频桥：JS 侧 playAudio/pauseAudio 需要宿主 ExoPlayer 才能真发声。
         // 必须在 Koin 启动后初始化（播放器要 Context，且按会话隔离实例）。
@@ -177,12 +188,14 @@ class RikkaHubApp : Application() {
         get<AppScope>().launch(Dispatchers.IO) {
             runCatching {
                 TavernVariableStore.ensureInitialized(this@RikkaHubApp)
-                val store = get<SettingsStore>()
-                val settings = store.settingsFlowRaw.first()
-                TavernVariableStore.importLegacy(
-                    legacyGlobal = settings.macroGlobalVariables,
-                    legacyChats = settings.macroChatVariables,
-                )
+                if (!TavernVariableStore.isLegacyImported()) {
+                    val store = get<SettingsStore>()
+                    val settings = store.settingsFlowRaw.first()
+                    TavernVariableStore.importLegacy(
+                        legacyGlobal = settings.macroGlobalVariables,
+                        legacyChats = settings.macroChatVariables,
+                    )
+                }
             }.onFailure {
                 Log.e(TAG, "initTavernRuntime failed", it)
             }

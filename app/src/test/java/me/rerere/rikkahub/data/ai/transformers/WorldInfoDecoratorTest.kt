@@ -333,6 +333,7 @@ class WorldInfoDecoratorTest {
             replaceString = "REGEXED_TOP_{{char}}",
             placement = listOf(me.rerere.rikkahub.data.st.regex.RegexPlacement.WORLD_INFO),
             disabled = false,
+            promptOnly = true,
             substituteRegex = 1,
         )
         val outMsgs = transformMessages(
@@ -494,6 +495,7 @@ class WorldInfoDecoratorTest {
             replaceString = "TOP_LORE_FOR_{{user}}",
             placement = listOf(me.rerere.rikkahub.data.st.regex.RegexPlacement.WORLD_INFO),
             disabled = false,
+            promptOnly = true,
             substituteRegex = 1,
         )
         val activeAnOut = textOf(

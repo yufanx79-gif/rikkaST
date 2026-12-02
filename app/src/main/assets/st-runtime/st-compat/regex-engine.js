@@ -18,8 +18,7 @@
  *    正则总开关由宿主 `Settings.regexScripts` 的启用状态表达
  *  - `RegexProvider.instance.get()` 用本地缓存替代（真源有 LRU 正则编译缓存，
  *    这里用 Map 缓存编译结果，语义等价）
- *  - `substituteParamsExtended` 的第三个参数（sanitizeRegexMacro）不支持，
- *    退化为普通宏替换 —— 该参数只影响极少数用 `{{macro}}` 拼正则的场景
+ *  - `substitute_find_regex.ESCAPED` 已通过平衡宏扫描 + `sanitizeRegexMacro` 对齐真源转义语义
  */
 
 import { substituteParams, substituteParamsExtended } from './script.js';
@@ -64,11 +63,18 @@ const regexCache = new Map();
 function compileRegex(pattern) {
     if (typeof pattern !== 'string' || pattern === '') return null;
     if (regexCache.has(pattern)) return regexCache.get(pattern);
-    // ST 的 `regexFromString` 支持 `/pattern/flags` 形式，这里同样处理
+    // 对齐 ST utils.js:1393 regexFromString 与 Kotlin RegexScriptEngine.parseSlashForm：
+    // 仅当 /pattern/flags 的 flags 为合法且无重复字符集时按斜杠形式拆解，否则按字面正则编译
     let re = null;
-    const m = pattern.match(/^\/([\s\S]*)\/([gimsuy]*)$/);
+    const m = pattern.match(/^\/([\s\S]*)\/([a-zA-Z]*)$/);
+    const validSlashFlags = m && (!m[2] || /^(?!.*?(.).*?\1)[gmixXsuUAJ]+$/.test(m[2]));
     try {
-        re = m ? new RegExp(m[1], m[2]) : new RegExp(pattern, 'g');
+        if (validSlashFlags) {
+            const jsFlags = m[2].split('').filter((c) => 'gimsuy'.includes(c)).join('');
+            re = new RegExp(m[1], jsFlags);
+        } else {
+            re = new RegExp(pattern, 'g');
+        }
     } catch (_e) {
         re = null;
     }
@@ -188,8 +194,7 @@ export function runRegexScript(regexScript, rawString, { characterOverride } = {
             regexString = substituteParamsExtended(regexScript.findRegex);
             break;
         case substitute_find_regex.ESCAPED:
-            // sanitizeRegexMacro 不支持，退化为普通宏替换（见文件头 DIVERGENCE）
-            regexString = substituteParamsExtended(regexScript.findRegex);
+            regexString = substituteAndEscapeRegexMacros(regexScript.findRegex);
             break;
         default:
             break;
@@ -234,4 +239,73 @@ function filterString(rawString, trimStrings, { characterOverride } = {}) {
         finalString = finalString.replaceAll(subTrimString, '');
     }
     return finalString;
+}
+
+function sanitizeRegexMacro(x) {
+    return (x && typeof x === 'string')
+        ? x.replaceAll(/[\n\r\t\v\f\0.^$*+?{}[\]\\/|()]/gs, function (s) {
+            switch (s) {
+                case '\n': return '\\n';
+                case '\r': return '\\r';
+                case '\t': return '\\t';
+                case '\v': return '\\v';
+                case '\f': return '\\f';
+                case '\0': return '\\0';
+                default: return '\\' + s;
+            }
+        })
+        : x;
+}
+
+function substituteAndEscapeRegexMacros(pattern) {
+    if (!pattern || typeof pattern !== 'string') return pattern;
+    const out = [];
+    let i = 0;
+    const n = pattern.length;
+    while (i < n) {
+        if (pattern[i] === '\\' && i + 1 < n) {
+            out.push(pattern[i], pattern[i + 1]);
+            i += 2;
+            continue;
+        }
+        if (pattern[i] === '{' && i + 1 < n && pattern[i + 1] === '{') {
+            if (i + 2 < n && pattern[i + 2] === '{') {
+                out.push('{');
+                i++;
+                continue;
+            }
+            let depth = 1;
+            let j = i + 2;
+            while (j < n && depth > 0) {
+                if (pattern[j] === '\\' && j + 1 < n) {
+                    j += 2;
+                } else if (pattern[j] === '{' && j + 1 < n && pattern[j + 1] === '{') {
+                    depth++;
+                    j += 2;
+                } else if (pattern[j] === '}' && j + 1 < n && pattern[j + 1] === '}') {
+                    depth--;
+                    j += 2;
+                } else {
+                    j++;
+                }
+            }
+            if (depth === 0) {
+                const token = pattern.slice(i, j);
+                out.push(sanitizeRegexMacro(substituteParamsExtended(token)));
+                i = j;
+                continue;
+            }
+        }
+        if (pattern[i] === '<') {
+            const m = /^<(?:USER|BOT|CHAR)>/i.exec(pattern.slice(i));
+            if (m) {
+                out.push(sanitizeRegexMacro(substituteParamsExtended(m[0])));
+                i += m[0].length;
+                continue;
+            }
+        }
+        out.push(pattern[i]);
+        i++;
+    }
+    return out.join('');
 }

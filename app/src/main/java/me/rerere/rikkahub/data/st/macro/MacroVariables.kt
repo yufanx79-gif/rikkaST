@@ -169,7 +169,7 @@ internal object JsNumberNormalizer {
  */
 internal object MacroVarKeyOps {
     private fun decodeNode(node: JsonElement?): String? = when (node) {
-        null -> null
+        null, is JsonNull -> null
         is JsonPrimitive -> node.content
         else -> node.toString()
     }
@@ -202,8 +202,12 @@ internal object MacroVarKeyOps {
                 if (numKey != null) {
                     val list = root.toMutableList()
                     val idx = numKey.toInt()
-                    if (idx in 0 until list.size) list[idx] = newPrimitive
-                    else if (idx == list.size) list.add(newPrimitive)
+                    if (idx in 0 until list.size) {
+                        list[idx] = newPrimitive
+                    } else if (idx >= list.size && idx < 10_000) {
+                        while (list.size < idx) list.add(JsonNull)
+                        list.add(newPrimitive)
+                    }
                     JsonArray(list).toString()
                 } else {
                     val m = LinkedHashMap<String, JsonElement>()
@@ -212,13 +216,15 @@ internal object MacroVarKeyOps {
                     JsonObject(m).toString()
                 }
             }
-            is JsonNull -> {
-                if (numKey != null) JsonArray(mutableListOf(newPrimitive)).toString()
-                else JsonObject(linkedMapOf(key to newPrimitive)).toString()
-            }
-            null -> {
-                if (numKey != null) JsonArray(mutableListOf(newPrimitive)).toString()
-                else JsonObject(linkedMapOf(key to newPrimitive)).toString()
+            is JsonNull, null -> {
+                if (numKey != null && numKey in 0L until 10_000L) {
+                    val idx = numKey.toInt()
+                    val list = MutableList<JsonElement>(idx) { JsonNull }
+                    list.add(newPrimitive)
+                    JsonArray(list).toString()
+                } else {
+                    JsonObject(linkedMapOf(key to newPrimitive)).toString()
+                }
             }
             else -> rootRaw ?: ""
         }

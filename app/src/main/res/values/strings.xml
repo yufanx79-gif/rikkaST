@@ -5,7 +5,7 @@
   <string name="about_page_system">System</string>
   <string name="about_page_title">About</string>
   <string name="about_page_version">Version</string>
-  <string name="about_page_website">Website</string>
+  <string name="about_page_website">RikkaHub Website</string>
   <string name="add">Add</string>
   <string name="app_name">rikkaST</string>
   <string name="asr_button_content_description">Speech Recognition</string>
@@ -2538,4 +2538,11 @@
   <string name="gallery_page_delete_confirm">Delete</string>
   <string name="gallery_page_cancel">Cancel</string>
   <string name="gallery_page_close">Close</string>
+    <string name="backup_page_import_deepseek_missing_attachment">[Attachment missing from the export or unable to be imported: %1$s]</string>
+    <string name="backup_page_import_deepseek_read_error">Unable to read the DeepSeek export file</string>
+    <string name="backup_page_import_deepseek_desc">Import only the current branch of each chat, including reasoning and attachments, from a DeepSeek export ZIP into the current assistant. Existing conversations are skipped.</string>
+    <string name="backup_page_import_deepseek_complete">DeepSeek import complete</string>
+    <string name="backup_page_import_deepseek_summary">Conversations imported: %1$d\nExisting conversations skipped: %2$d\nEmpty conversations skipped: %3$d\nAttachments missing from the export or unable to be imported: %4$d. Their file names have been kept as placeholders.</string>
+    <string name="setting_display_page_enable_rich_text_engine_title">Rich Text Engine</string>
+    <string name="setting_display_page_enable_rich_text_engine_desc">Use the BetterText rich text engine for smoother Markdown, LaTeX, and code rendering. Off by default to avoid conflicts with Tavern HTML panels or custom regex styles.</string>
 </resources>

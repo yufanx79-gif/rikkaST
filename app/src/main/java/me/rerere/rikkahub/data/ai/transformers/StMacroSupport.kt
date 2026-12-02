@@ -94,7 +94,10 @@ internal object StMacroSupport {
                 char = charName,
                 group = groupName,
                 groupNotMuted = groupName,
-                notChar = userName,
+                notChar = if (groupName.contains(",")) {
+                    (groupName.split(",").map { it.trim() }.filter { it.isNotEmpty() && !it.equals(charName, ignoreCase = true) } + userName)
+                        .distinct().joinToString(", ")
+                } else userName,
             ),
             character = MacroEnv.CharacterInfo(
                 charPrompt = tav?.systemPrompt ?: "",
@@ -120,6 +123,8 @@ internal object StMacroSupport {
                 // [v234 S1] systemPrompt 宏数据源：宿主助手系统提示词充当 ST sysprompt
                 syspromptEnabled = ctx.assistant.systemPrompt.isNotBlank(),
                 syspromptContent = ctx.assistant.systemPrompt,
+                lastInContextMessageId = if (buildChat(ctx).isNotEmpty()) 0 else null,
+                pickRerollSeed = vars.get("__pick_reroll_seed", ctx.conversationId?.toString() ?: LOCAL_SCOPE_FALLBACK)?.takeIf { it.isNotBlank() },
             ),
             // [v234 S1] instruct* 系宏数据源（对齐 ST Advanced Formatting → Instruct Mode）
             instruct = MacroEnv.InstructInfo(
@@ -153,9 +158,9 @@ internal object StMacroSupport {
             dynamicMacros = buildDynamicMacros(provider, ctx),
             // 世界书 outlet 快照（本次生成流程由 PromptInjectionTransformer 发布）
             outlets = WorldInfoOutlets.snapshot(ctx.conversationId?.toString()),
-            originalFn = {
-                lastRealMessage(ctx.messages, MessageRole.USER)?.let(::macroTextOf) ?: ""
-            },
+            // 对齐 ST env-macros.js:187：{{original}} 仅在 system_prompt / post_history_instructions 显式覆盖预设时展开，
+            // 非覆盖上下文下不得误返回最后一条用户消息。
+            originalFn = { "" },
             locale = Locale.getDefault(),
         )
     }

@@ -50,7 +50,7 @@ class RegexEndToEndTest {
           "placement": [5],
           "disabled": false,
           "markdownOnly": false,
-          "promptOnly": false
+          "promptOnly": true
         }
       ]
     }
@@ -82,7 +82,7 @@ class RegexEndToEndTest {
             rawString = "用户说：今天天气不错",
             scripts = scripts(),
             placement = RegexPlacement.USER_INPUT,
-            isPrompt = true,
+            isPrompt = false,
         )
         // ST 语义：replaceString 里的 \/ 是正则字面量的转义斜杠，引擎按字面还原为 \/
         assertTrue("placement=1 必须命中前缀标记", out.startsWith("【TC_USER_HIT】"))
@@ -96,7 +96,7 @@ class RegexEndToEndTest {
             rawString = "【TC_AI_RAW】这段会被改写【/TC_AI_RAW】",
             scripts = scripts(),
             placement = RegexPlacement.AI_OUTPUT,
-            isPrompt = true,
+            isPrompt = false,
         )
         assertTrue("placement=2 的 AI 输出正则必须命中", out.contains("TC_AI_REPLACED"))
         assertTrue("原文标记不应残留", !out.contains("TC_AI_RAW"));
@@ -125,7 +125,7 @@ class RegexEndToEndTest {
             rawString = "用户说：你好",
             scripts = scripts(),
             placement = RegexPlacement.AI_OUTPUT,
-            isPrompt = true,
+            isPrompt = false,
         )
         assertEquals("placement=1 的正则不得作用于 AI 输出通道", "用户说：你好", aiChannel)
 
@@ -149,7 +149,7 @@ class RegexEndToEndTest {
             rawString = "用户说：你好",
             scripts = disabled,
             placement = RegexPlacement.USER_INPUT,
-            isPrompt = true,
+            isPrompt = false,
         )
         assertEquals("禁用的正则不得生效", "用户说：你好", out)
     }

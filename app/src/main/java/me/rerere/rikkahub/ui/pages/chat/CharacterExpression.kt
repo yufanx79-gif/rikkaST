@@ -62,7 +62,11 @@ fun CharacterExpressionHost(vm: ChatVM, setting: Settings, conversation: Convers
 
             // Quick Reply v2 AI 回复完成钩子（executeOnAi）与世界书条目激活联动触发（automationId）
             val autoIds = me.rerere.rikkahub.data.ai.transformers.PromptInjectionTransformer
-                .getLastActivatedAutomationIds("${assistant.id}:default")
+                .getLastActivatedAutomationIds("${assistant.id}:${conv.id}")
+                .ifEmpty {
+                    me.rerere.rikkahub.data.ai.transformers.PromptInjectionTransformer
+                        .getLastActivatedAutomationIds("${assistant.id}:default")
+                }
             val aiQrs = selectAutoTriggeredQuickReplies(s.quickMessages, "ai", autoIds)
             if (aiQrs.isNotEmpty()) {
                 withContext(Dispatchers.Default) {

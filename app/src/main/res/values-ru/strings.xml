@@ -1674,4 +1674,9 @@
   <string name="setting_provider_page_grok_disclaimer">Использует вашу подписку SuperGrok, выполняя вход так же, как в Grok CLI. Экспериментально: xAI может в любое время изменить или ограничить эту функцию.</string>
   <string name="setting_provider_page_device_code_hint">Подтвердите этот код в браузере</string>
   <string name="setting_provider_page_device_code_reopen">Нажмите, чтобы снова открыть страницу</string>
+    <string name="backup_page_import_deepseek_missing_attachment">[Вложение отсутствует в экспорте или его не удалось импортировать: %1$s]</string>
+    <string name="backup_page_import_deepseek_read_error">Не удалось прочитать файл экспорта DeepSeek</string>
+    <string name="backup_page_import_deepseek_desc">Импортировать только текущую ветку каждого чата, включая рассуждения и вложения, из ZIP-экспорта DeepSeek в текущий ассистент. Существующие беседы пропускаются.</string>
+    <string name="backup_page_import_deepseek_complete">Импорт из DeepSeek завершён</string>
+    <string name="backup_page_import_deepseek_summary">Импортировано бесед: %1$d\nПропущено существующих бесед: %2$d\nПропущено пустых бесед: %3$d\nВложений, отсутствующих в экспорте или не импортированных: %4$d. Их имена файлов сохранены как заполнители.</string>
 </resources>

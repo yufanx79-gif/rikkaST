@@ -302,6 +302,59 @@ export const substitute_find_regex = {
     ESCAPED: 2,
 };
 
+function substituteAndEscapeRegexMacros(pattern) {
+    if (!pattern || typeof pattern !== 'string') return pattern;
+    const out = [];
+    let i = 0;
+    const n = pattern.length;
+    while (i < n) {
+        if (pattern[i] === '\\' && i + 1 < n) {
+            out.push(pattern[i], pattern[i + 1]);
+            i += 2;
+            continue;
+        }
+        if (pattern[i] === '{' && i + 1 < n && pattern[i + 1] === '{') {
+            if (i + 2 < n && pattern[i + 2] === '{') {
+                out.push('{');
+                i++;
+                continue;
+            }
+            let depth = 1;
+            let j = i + 2;
+            while (j < n && depth > 0) {
+                if (pattern[j] === '\\' && j + 1 < n) {
+                    j += 2;
+                } else if (pattern[j] === '{' && j + 1 < n && pattern[j + 1] === '{') {
+                    depth++;
+                    j += 2;
+                } else if (pattern[j] === '}' && j + 1 < n && pattern[j + 1] === '}') {
+                    depth--;
+                    j += 2;
+                } else {
+                    j++;
+                }
+            }
+            if (depth === 0) {
+                const token = pattern.slice(i, j);
+                out.push(sanitizeRegexMacro(substituteParamsExtended(token)));
+                i = j;
+                continue;
+            }
+        }
+        if (pattern[i] === '<') {
+            const m = /^<(?:USER|BOT|CHAR)>/i.exec(pattern.slice(i));
+            if (m) {
+                out.push(sanitizeRegexMacro(substituteParamsExtended(m[0])));
+                i += m[0].length;
+                continue;
+            }
+        }
+        out.push(pattern[i]);
+        i++;
+    }
+    return out.join('');
+}
+
 function sanitizeRegexMacro(x) {
     return (x && typeof x === 'string') ?
         x.replaceAll(/[\n\r\t\v\f\0.^$*+?{}[\]\\/|()]/gs, function (s) {
@@ -354,7 +407,7 @@ export function getRegexedString(rawString, placement, { characterOverride, isMa
             // Script applies to Generate and input is Generate
             (script.promptOnly && isPrompt) ||
             // Script applies to all cases when neither "only"s are true, but there's no need to do it when `isMarkdown`, the as source (chat history) should already be changed beforehand
-            (!script.markdownOnly && !script.promptOnly)
+            (!script.markdownOnly && !script.promptOnly && !isMarkdown && !isPrompt)
         ) {
             if (isEdit && !script.runOnEdit) {
                 console.debug(`getRegexedString: Skipping script ${script.scriptName} because it does not run on edit`);
@@ -405,7 +458,7 @@ export function runRegexScript(regexScript, rawString, { characterOverride } = {
             case substitute_find_regex.RAW:
                 return substituteParamsExtended(regexScript.findRegex);
             case substitute_find_regex.ESCAPED:
-                return substituteParamsExtended(regexScript.findRegex, {}, sanitizeRegexMacro);
+                return substituteAndEscapeRegexMacros(regexScript.findRegex);
             default:
                 console.warn(`runRegexScript: Unknown substituteRegex value ${regexScript.substituteRegex}. Using raw regex.`);
                 return regexScript.findRegex;

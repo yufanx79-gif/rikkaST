@@ -66,6 +66,7 @@ class ChatTurnContext(
     val workspaceCwd: String?,
     val memories: List<MemoryFile>,
     val tools: List<Tool>,
+    val conversationModeInjectionIds: Set<Uuid> = emptySet(),
 )
 
 /** 把会话变成发给模型的请求：系统提示词、上下文裁剪、输入输出转换都在这里 */
@@ -117,6 +118,7 @@ class ChatRequestFactory(
                 workspaceCwd = conversation.workspaceCwd,
                 conversationModeInjectionIds = conversation.modeInjectionIds,
             ),
+            conversationModeInjectionIds = conversation.modeInjectionIds,
         )
     }
 
@@ -155,7 +157,16 @@ class ChatRequestFactory(
                 message.transformNewParts(newPartsFrom) {
                     it.transforms(outputTransformers, context, turn.model, turn.assistant, turn.settings)
                         .visualTransforms(outputTransformers, context, turn.model, turn.assistant, turn.settings)
-                        .onGenerationFinish(outputTransformers, context, turn.model, turn.assistant, turn.settings)
+                        .onGenerationFinish(
+                            transformers = outputTransformers,
+                            context = context,
+                            model = turn.model,
+                            assistant = turn.assistant,
+                            settings = turn.settings,
+                            conversationId = turn.conversationId,
+                            workspaceCwd = turn.workspaceCwd,
+                            conversationModeInjectionIds = turn.conversationModeInjectionIds,
+                        )
                 }
         }
         return request to hooks

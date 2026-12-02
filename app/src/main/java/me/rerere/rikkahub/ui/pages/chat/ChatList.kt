@@ -1,5 +1,9 @@
 package me.rerere.rikkahub.ui.pages.chat
 
+import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.hazeSource
+import me.rerere.rikkahub.ui.components.ai.ChatBlurPolicy
+
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Tick01
 import me.rerere.hugeicons.stroke.ArrowDown01
@@ -60,6 +64,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -90,9 +95,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceAtLeast
 import androidx.compose.ui.zIndex
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import me.rerere.ai.ui.UIMessage
+import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.getAssistantById
@@ -124,6 +131,8 @@ fun ChatList(
     processingStatus: String? = null,
     previewMode: Boolean,
     settings: Settings,
+    hazeState: HazeState? = null,
+    isMemoryCritical: Boolean = false,
     errors: List<ChatError> = emptyList(),
     onDismissError: (Uuid) -> Unit = {},
     onClearAllErrors: () -> Unit = {},
@@ -157,6 +166,8 @@ fun ChatList(
                 innerPadding = innerPadding,
                 conversation = conversation,
                 settings = settings,
+                hazeState = hazeState,
+                isMemoryCritical = isMemoryCritical,
                 onJumpToMessage = onJumpToMessage,
                 animatedVisibilityScope = this@AnimatedContent,
             )
@@ -168,6 +179,8 @@ fun ChatList(
                 loading = loading,
                 processingStatus = processingStatus,
                 settings = settings,
+                hazeState = hazeState,
+                isMemoryCritical = isMemoryCritical,
                 errors = errors,
                 onDismissError = onDismissError,
                 onClearAllErrors = onClearAllErrors,
@@ -195,44 +208,22 @@ fun ChatList(
 
 // 顶部渐隐：消息滚到标题栏下面时逐渐透明，从状态栏一直淡出到标题栏下沿之外，保证标题可读。
 // 让内容自己变透明而不是盖一层背景色，背景图和动态渐变背景才不会被盖住。
-private fun Modifier.topFadingEdge(
-    height: Dp,
-    hasCustomBackground: Boolean,
-    backgroundColor: Color,
-): Modifier = if (hasCustomBackground) {
-    this
-        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-        .drawWithCache {
-            val fadeHeight = height.toPx()
-            val brush = Brush.verticalGradient(
-                0f to Color.Transparent,
-                0.6f to Color.Black.copy(alpha = 0.15f),
-                1f to Color.Black,
-                startY = 0f,
-                endY = fadeHeight,
-            )
-            onDrawWithContent {
-                drawContent()
-                drawRect(brush, size = Size(size.width, fadeHeight), blendMode = BlendMode.DstIn)
-            }
-        }
-} else {
-    // 纯色背景改用顶部渐变遮罩，避免整屏 LazyColumn 每帧走 CompositingStrategy.Offscreen 离屏 FBO
-    this.drawWithCache {
+internal fun Modifier.topFadingEdge(height: Dp): Modifier = this
+    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    .drawWithCache {
         val fadeHeight = height.toPx()
         val brush = Brush.verticalGradient(
-            0f to backgroundColor,
-            0.6f to backgroundColor.copy(alpha = 0.85f),
-            1f to Color.Transparent,
+            0f to Color.Transparent,
+            0.6f to Color.Black.copy(alpha = 0.15f),
+            1f to Color.Black,
             startY = 0f,
             endY = fadeHeight,
         )
         onDrawWithContent {
             drawContent()
-            drawRect(brush, size = Size(size.width, fadeHeight))
+            drawRect(brush, size = Size(size.width, fadeHeight), blendMode = BlendMode.DstIn)
         }
     }
-}
 
 @Composable
 private fun BoxScope.ChatScrollStateObserverAndJumper(
@@ -270,6 +261,8 @@ private fun ChatListNormal(
     loading: Boolean,
     processingStatus: String? = null,
     settings: Settings,
+    hazeState: HazeState? = null,
+    isMemoryCritical: Boolean = false,
     errors: List<ChatError>,
     onDismissError: (Uuid) -> Unit,
     onClearAllErrors: () -> Unit,
@@ -434,13 +427,40 @@ private fun ChatListNormal(
         //  - 只在**消息条数增加**时考虑跟随，不再订阅滚动帧；
         //  - 跟随的前提是「用户本来就停在底部」（用户手动上滑则不跟）；
         //  - 用户手动上滑后设置 sticky 标志，本次生成期间不再打扰，直到他滚回底部。
+        var userDisengagedFollow by remember(conversationUpdated.id) { mutableStateOf(false) }
+        LaunchedEffect(state.isScrollInProgress) {
+            if (!state.isScrollInProgress) {
+                userDisengagedFollow = state.canScrollForward && !state.isCloseToBottom()
+            }
+        }
+        val streamingTailSignature = remember(conversationUpdated.messageNodes, loadingState) {
+            if (!loadingState) 0
+            else conversationUpdated.messageNodes.lastOrNull()?.currentMessage?.parts?.sumOf { part ->
+                when (part) {
+                    is UIMessagePart.Text -> part.text.length
+                    is UIMessagePart.Reasoning -> part.reasoning.length
+                    else -> 1
+                }
+            } ?: 0
+        }
         if (settings.displaySetting.enableAutoScroll) {
-            // 只在「条数变化」时求值，避免滚动帧驱动
-            LaunchedEffect(conversationUpdated.messageNodes.size) {
-                if (!loadingState) return@LaunchedEffect
-                // 用户手动上滑过 → 本次不打扰
-                if (!state.isCloseToBottom()) return@LaunchedEffect
-                state.scrollToBottomSafely(conversationUpdated.messageNodes.lastIndex.coerceAtLeast(0))
+            LaunchedEffect(conversationUpdated.messageNodes.size, streamingTailSignature) {
+                userDisengagedFollow = ChatAutoScrollPolicy.resolveDisengagedAfterStateCheck(
+                    wasDisengaged = userDisengagedFollow,
+                    isScrollInProgress = state.isScrollInProgress,
+                    canScrollForward = state.canScrollForward,
+                    isCloseToBottom = state.isCloseToBottom(),
+                )
+                if (!ChatAutoScrollPolicy.shouldFollowStreaming(
+                        enableAutoScroll = settings.displaySetting.enableAutoScroll,
+                        isLoading = loadingState,
+                        userDisengagedFollow = userDisengagedFollow,
+                    )
+                ) return@LaunchedEffect
+                delay(80L)
+                if (!userDisengagedFollow && !state.isScrollInProgress) {
+                    state.scrollToBottomAligned(conversationUpdated.messageNodes.lastIndex.coerceAtLeast(0))
+                }
             }
         }
 
@@ -469,10 +489,13 @@ private fun ChatListNormal(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier
                     .fillMaxSize()
-                    .topFadingEdge(
-                        height = innerPadding.calculateTopPadding() + 24.dp,
-                        hasCustomBackground = hasCustomBackground,
-                        backgroundColor = backgroundColor,
+                    .topFadingEdge(innerPadding.calculateTopPadding() + 24.dp)
+                    .then(
+                        if (hazeState != null && ChatBlurPolicy.shouldAttachDualHazeSources(settings.displaySetting.enableBlurEffect, isMemoryCritical)) {
+                            Modifier.hazeSource(state = hazeState, zIndex = 1f)
+                        } else {
+                            Modifier
+                        }
                     ),
             ) {
             itemsIndexed(
@@ -498,6 +521,7 @@ private fun ChatListNormal(
                             model = node.currentMessage.modelId?.let(modelById::get)
                                 ?: node.currentMessage.snapshotModel(),
                             assistant = assistant,
+                            extraModeInjectionIds = conversation.modeInjectionIds,
                             loading = loading && index == lastMessageIndex,
                             onRegenerate = {
                                 onRegenerate(node.currentMessage)
@@ -776,6 +800,8 @@ private fun ChatListPreview(
     innerPadding: PaddingValues,
     conversation: Conversation,
     settings: Settings,
+    hazeState: HazeState? = null,
+    isMemoryCritical: Boolean = false,
     animatedVisibilityScope: AnimatedVisibilityScope,
     onJumpToMessage: (Int) -> Unit
 ) {
@@ -794,7 +820,14 @@ private fun ChatListPreview(
     Column(
         modifier = Modifier
             .padding(top = innerPadding.calculateTopPadding())
-            .fillMaxSize(),
+            .fillMaxSize()
+            .then(
+                if (hazeState != null && ChatBlurPolicy.shouldAttachDualHazeSources(settings.displaySetting.enableBlurEffect, isMemoryCritical)) {
+                    Modifier.hazeSource(state = hazeState, zIndex = 1f)
+                } else {
+                    Modifier
+                }
+            ),
     ) {
         // 搜索框
         OutlinedTextField(
@@ -1045,48 +1078,30 @@ private fun BoxScope.MessageJumper(
  */
 suspend fun LazyListState.scrollToBottomAligned(lastIndex: Int) {
     if (lastIndex < 0) return
+    // 等一帧确保新插入消息与尾部 5dp 哨兵 ScrollBottomKey 已完成 Compose 测量，
+    // 避免 onPersisted 早于布局测量时误判 !canScrollForward && !canScrollBackward。
+    withFrameNanos { }
     val layout = layoutInfo
     if (layout.totalItemsCount <= 0) return
-    // 内容不足一屏（没有任何可滚动空间）→ 保持不动。
-    // 这一步必须有：否则 scrollToItem 会把本来全部可见的内容顶到屏幕上方，
-    // 形成「只有开场白时跳到最上面」。
     if (!canScrollForward && !canScrollBackward) return
-    // [P0 修复 · 2026-11-19] 原来传 `scrollToItem(lastIndex, viewportHeight)`。
-    //
-    // 那个 offset 的语义是「目标项顶边相对视口顶边**再往下**偏移多少像素」，
-    // 传一个视口高度等于要求「最后一项的顶边放到视口底部之外」。
-    // List 会 clamp 到最大滚动量，结果取决于最后一项有多高：
-    //   - 最后一项很高（≥ 视口）→ clamp 后碰巧贴底，看起来是对的；
-    //   - 最后一项很矮（只有一两行）→ clamp 后滚到 maxScroll，此时**视口顶部
-    //     会出现一大堆历史消息**，用户观感就是「跳到上面去了」。
-    // 这正是用户反馈的「在第二层发消息，却跳到第一层 / 开场白」。
-    //
-    // 正确做法：`scrollToItem(lastIndex)`（不带 offset）就是「让这一项尽量贴底」——
-    // 它内部会 clamp 到 maxScroll，效果等价于「滚到最底部」，且与最后一项高度无关。
-    // 这也正是微信 / Telegram 的行为：发消息后停在最底部，不跳到别处。
-    // [确定性写法] 完全不用 scrollOffset 参数 —— 它的含义是
-    // 「第一项顶部滚出视口多少像素」，正负语义反直觉，本文件此前正是因为
-    // 传了 `viewport`（= 让最后一项滚出视口一整屏）才跳位置的。
-    //
-    // 分两步，每步都只用语义明确的值：
-    // 1. scrollToItem(lastIndex)：把最后一项带进视口。
-    //    列表会 clamp 到最大滚动量，所以短消息时这一步就已经到底了。
-    // 2. 若最后一项比视口高（长开场白 / 流式输出中的长回复），第 1 步只会
-    //    让它顶部对齐视口顶部，用户看到的是这条消息的开头而不是结尾。
-    //    此时 `canScrollForward` 仍为 true，继续 scrollBy 一个视口高度，
-    //    直到不能继续向前滚 = 真正到底。
-    runCatching {
-        scrollToItem(lastIndex)
+    val targetIndex = ChatAutoScrollPolicy.resolveBottomTargetIndex(
+        totalItemsCount = layout.totalItemsCount,
+        fallbackLastIndex = lastIndex,
+    )
+    try {
+        scrollToItem(targetIndex)
         val viewportPx = (layoutInfo.viewportEndOffset - layoutInfo.viewportStartOffset).toFloat()
         if (viewportPx > 0f) {
-            // guard 防死循环：正常最多 2-3 次就到底
             var guard = 0
             while (canScrollForward && guard < 8) {
                 scrollBy(viewportPx)
                 guard++
             }
         }
-    }.onFailure {
-        runCatching { scrollToItem(lastIndex) }
+    } catch (e: CancellationException) {
+        // 绝不吞掉协程取消，防止并发滚底被取消后回退为裸 scrollToItem(lastIndex) 强行拉回消息顶部！
+        throw e
+    } catch (_: Throwable) {
+        // 列表布局变更等非取消异常忽略，避免把视图顶回消息开头
     }
 }

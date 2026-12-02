@@ -17,6 +17,7 @@ internal class PendingRestore(
     private val root: File,
     private val databaseFile: File,
     private val filesDir: File,
+    private val externalSkillsDir: File? = null,
 ) {
     private val pending get() = File(root, "pending")
 
@@ -126,6 +127,8 @@ internal class PendingRestore(
                 }
                 File(databaseFile.parentFile, name)
             }
+            path.startsWith("files/skills/") && externalSkillsDir != null ->
+                resolveInside(externalSkillsDir, path.removePrefix("files/skills/"))
             path.startsWith("files/") -> resolveInside(filesDir, path.removePrefix("files/"))
             else -> error("Invalid restore path: $path")
         }
@@ -156,10 +159,37 @@ internal class PendingRestore(
             move(temporary, file)
         }
 
-        private fun move(source: File, target: File) {
+        internal fun move(source: File, target: File) {
             val parent = requireNotNull(target.parentFile)
             check(parent.isDirectory || parent.mkdirs()) { "Cannot create restore directory" }
-            Files.move(source.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            try {
+                Files.move(source.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                copyThenAtomicSwap(source, target, parent)
+            }
+        }
+
+        internal fun copyThenAtomicSwap(source: File, target: File, parent: File) {
+            if (source.isDirectory) {
+                if (target.exists()) target.deleteRecursively()
+                source.copyRecursively(target, overwrite = true)
+                source.deleteRecursively()
+                return
+            }
+            val tmp = File(parent, "${target.name}.${UUID.randomUUID()}.xpart.tmp")
+            try {
+                source.inputStream().use { input ->
+                    FileOutputStream(tmp).use { output ->
+                        input.copyTo(output)
+                        output.fd.sync()
+                    }
+                }
+                Files.move(tmp.toPath(), target.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+                source.delete()
+            } catch (e: Exception) {
+                tmp.delete()
+                throw e
+            }
         }
     }
 }

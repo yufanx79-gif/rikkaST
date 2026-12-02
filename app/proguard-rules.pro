@@ -5,3 +5,13 @@
 -dontwarn java.beans.**
 -keep class org.yaml.snakeyaml.** { *; }
 -dontwarn org.yaml.snakeyaml.**
+
+# Protect all WebView @JavascriptInterface bridge methods from R8 stripping/renaming
+-keepattributes *Annotation*
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
+# ONNX Runtime JNI classes (local offline embedding)
+-keep class ai.onnxruntime.** { *; }
+-dontwarn ai.onnxruntime.**

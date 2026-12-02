@@ -1305,6 +1305,7 @@ data class DisplaySetting(
     val sendOnEnter: Boolean = false,
     val enableAutoScroll: Boolean = true,
     val enableLatexRendering: Boolean = false,
+    val enableRichTextEngine: Boolean = false,
     val enableBlurEffect: Boolean = true,
 
     /**
@@ -1330,7 +1331,12 @@ data class DisplaySetting(
     val italicsColor: String = "",
     val autoEmbedOnImport: Boolean = true,
     val embeddingEnabled: Boolean = true,
+    val embeddingEngineMode: EmbeddingEngineMode = EmbeddingEngineMode.AUTO,
+    val activeLocalEmbeddingModelId: String = "bge-small-zh-v1.5-int8",
+    val localEmbeddingCustomUrl: String = "",
     val voiceModeListenWhileReplying: Boolean = false,
+    /** webview面板呈现方案：true = 单条助手消息多面板合并到 1 个共享 WebView 宿主（默认开）；false = 原独立多 WebView 方案。 */
+    val enableSharedMessageWebViewHost: Boolean = true,
     val enableWebViewPerfReduction: Boolean = false,
     val webViewPerfMode: WebViewPerfMode = WebViewPerfMode.HIBERNATE_POOL,
     /** 0 = 自动按设备内存分级（<=6GB:4, 8GB:8, >=12GB:16）；1..16 = 手动覆盖活跃 WebView 上限。 */
@@ -1356,3 +1362,13 @@ data class KbInjectionSettings(
     val useQueryRewrite: Boolean = true,
     val enableDedup: Boolean = true,
 )
+
+@Serializable
+enum class EmbeddingEngineMode {
+    /** 自动：已安装本地 ONNX 模型时优先本地离线计算，否则回退到已配置的云端 Embedding API */
+    AUTO,
+    /** 仅本地离线 ONNX 模型，不调用云端 Embedding API */
+    LOCAL_ONLY,
+    /** 仅使用云端 Embedding API */
+    REMOTE_ONLY,
+}

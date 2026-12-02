@@ -38,7 +38,7 @@ class PromptPreviewFeatureRegressionGuardTest {
     @Test
     fun `GenerationLoop 必须接入 UnifiedPromptOrderEngine 实现 12 marker 自由重排`() {
         val s = src("app/src/main/java/me/rerere/rikkahub/data/ai/GenerationLoop.kt")
-        assertTrue(s.contains("UnifiedPromptOrderEngine.hasCustomMarkerOrder"))
+        assertTrue(s.contains("assemblePromptBaseMessages("))
         assertTrue(s.contains("UnifiedPromptOrderEngine.assembleSlotsInOrder"))
     }
 }

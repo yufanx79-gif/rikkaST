@@ -251,6 +251,7 @@ class ChatCompletionsAPI(
             if (isModelAllowTemperature(params.model)) {
                 if (params.temperature != null) put("temperature", params.temperature)
                 if (params.topP != null) put("top_p", params.topP)
+                applyAdvancedSamplersToRequestBody(this, params.advancedSamplers)
             }
             if (params.maxTokens != null) put("max_tokens", params.maxTokens)
 
@@ -856,5 +857,50 @@ class ChatCompletionsAPI(
         val gonnaSend = filter { it is UIMessagePart.Text || it is UIMessagePart.Image }.size
         val texts = filter { it is UIMessagePart.Text }.size
         return gonnaSend == texts && texts == 1
+    }
+}
+
+/**
+ * 将 SillyTavern 高级采样器参数按需写入 OpenAI 兼容请求体：
+ * 仅在对应采样器显式启用（非默认值）时下发，避免污染严格校验的商用 API 请求体。
+ */
+fun applyAdvancedSamplersToRequestBody(
+    builder: kotlinx.serialization.json.JsonObjectBuilder,
+    samplers: me.rerere.ai.provider.AdvancedSamplers?,
+) {
+    if (samplers == null) return
+    val clean = samplers.sanitized()
+    if (!clean.hasAnyActive()) return
+    with(builder) {
+        if (clean.dryMultiplier > 0f) {
+            put("dry_multiplier", clean.dryMultiplier)
+            put("dry_base", clean.dryBase)
+            put("dry_allowed_length", clean.dryAllowedLength)
+            if (clean.dryPenaltyLastN != 0) put("dry_penalty_last_n", clean.dryPenaltyLastN)
+            if (clean.drySequenceBreakers.isNotEmpty()) {
+                put("dry_sequence_breakers", kotlinx.serialization.json.buildJsonArray {
+                    clean.drySequenceBreakers.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                })
+            }
+        }
+        if (clean.xtcProbability > 0f) {
+            put("xtc_threshold", clean.xtcThreshold)
+            put("xtc_probability", clean.xtcProbability)
+        }
+        if (clean.mirostatMode in 1..2) {
+            put("mirostat_mode", clean.mirostatMode)
+            put("mirostat_tau", clean.mirostatTau)
+            put("mirostat_eta", clean.mirostatEta)
+        }
+        if (clean.dynatemp) {
+            put("dynatemp", true)
+            put("min_temp", clean.minTemp)
+            put("max_temp", clean.maxTemp)
+            put("dynatemp_exponent", clean.dynatempExponent)
+        }
+        if (clean.smoothingFactor > 0f) {
+            put("smoothing_factor", clean.smoothingFactor)
+            put("smoothing_curve", clean.smoothingCurve)
+        }
     }
 }
