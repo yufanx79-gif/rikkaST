@@ -94,8 +94,12 @@ private val INLINE_LATEX_REGEX = Regex("\\\\\\((.+?)\\\\\\)")
 private val BLOCK_LATEX_REGEX = Regex("\\\\\\[(.+?)\\\\\\]", RegexOption.DOT_MATCHES_ALL)
 private val CODE_BLOCK_REGEX = Regex("```[\\s\\S]*?```|`[^`\\n]*`", RegexOption.DOT_MATCHES_ALL)
 
-private val jsoupDocumentCache = object : LruCache<String, Document>(2 * 1024 * 1024) {
-    override fun sizeOf(key: String, value: Document): Int = key.length.coerceAtLeast(1)
+private val jsoupDocumentCache = object : LruCache<String, Document>(8 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: Document): Int = (key.length * 48).coerceAtLeast(1024)
+}
+
+internal fun clearJsoupDocumentCache() {
+    jsoupDocumentCache.evictAll()
 }
 
 internal val QUOTE_REGEX = Regex(
@@ -138,12 +142,13 @@ fun MarkdownNew(
     modifier: Modifier = Modifier,
     style: TextStyle = LocalTextStyle.current,
     onClickCitation: (String) -> Unit = {},
+    loading: Boolean = false,
 ) {
     var document by remember {
         mutableStateOf(
             jsoupDocumentCache.get(content) ?: if (content.length <= 2048) {
                 val parsed = runCatching { Jsoup.parse(generateMarkdownHtml(content)) }.getOrElse { Jsoup.parse("") }
-                jsoupDocumentCache.put(content, parsed)
+                if (!loading && content.length <= 160 * 1024) jsoupDocumentCache.put(content, parsed)
                 parsed
             } else {
                 null
@@ -152,14 +157,20 @@ fun MarkdownNew(
     }
 
     val updatedContent by rememberUpdatedState(content)
+    val updatedLoading by rememberUpdatedState(loading)
     LaunchedEffect(Unit) {
-        snapshotFlow { updatedContent }
+        snapshotFlow { updatedContent to updatedLoading }
             .distinctUntilChanged()
-            .mapLatest { raw ->
+            .mapLatest { (raw, isStreaming) ->
+                if (isStreaming) {
+                    kotlinx.coroutines.delay(me.rerere.rikkahub.ui.components.message.ChatPerfPolicies.STREAMING_MARKDOWN_THROTTLE_MS)
+                }
                 jsoupDocumentCache.get(raw)?.let { return@mapLatest it }
                 val generatedHtml = generateMarkdownHtml(raw)
                 val parsed = runCatching { Jsoup.parse(generatedHtml) }.getOrElse { Jsoup.parse("") }
-                jsoupDocumentCache.put(raw, parsed)
+                if (!isStreaming && raw.length <= 160 * 1024) {
+                    jsoupDocumentCache.put(raw, parsed)
+                }
                 parsed
             }
             .catch { it.printStackTrace() }

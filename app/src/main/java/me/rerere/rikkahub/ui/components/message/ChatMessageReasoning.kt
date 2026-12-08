@@ -185,29 +185,34 @@ private fun ReasoningContent(
                 }
             }
     ) {
-        val reasoningContent = @Composable {
-            MarkdownBlock(
-                content = rememberStRegexedText(
-                    text = reasoning.reasoning,
-                    scripts = stRegexScripts,
-                    assistant = assistant,
-                    scope = AssistantAffectScope.ASSISTANT,
-                    placement = RegexPlacement.REASONING,
-                    depth = depth,
-                    userName = activeUserName,
-                    conversationId = TavernRuntimeManager.activeConversationId,
-                ),
-                style = reasoningTextStyle,
-                modifier = Modifier.fillMaxSize(),
-            )
-        }
-        // 流式生成期间不启用 SelectionContainer，避免 selectable 列表并发修改导致的
-        // ConcurrentModificationException（详见 ChatMessage.kt 文本块同样处理）。
+        // 流式思考期间不跑正则、不建 Markdown AST/Jsoup DOM，仅轻量展示末尾纯文本，
+        // 彻底杜绝思考模型流式输出导致的内存暴涨与掉帧；思考结束后再一次性正则+排版。
         if (loading) {
-            reasoningContent()
+            val tailPreview = remember(reasoning.reasoning) {
+                val raw = reasoning.reasoning
+                if (raw.length <= 1200) raw else "…" + raw.takeLast(1200)
+            }
+            Text(
+                text = tailPreview,
+                style = reasoningTextStyle,
+                modifier = Modifier.fillMaxWidth(),
+            )
         } else {
             SelectionContainer {
-                reasoningContent()
+                MarkdownBlock(
+                    content = rememberStRegexedText(
+                        text = reasoning.reasoning,
+                        scripts = stRegexScripts,
+                        assistant = assistant,
+                        scope = AssistantAffectScope.ASSISTANT,
+                        placement = RegexPlacement.REASONING,
+                        depth = depth,
+                        userName = activeUserName,
+                        conversationId = TavernRuntimeManager.activeConversationId,
+                    ),
+                    style = reasoningTextStyle,
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
     }

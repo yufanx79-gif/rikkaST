@@ -153,8 +153,42 @@ class RikkaHubApp : Application() {
         incrementLaunchCount()
         // Init tavern runtime variables (ST/JSR/MVU)
         initTavernRuntime()
+        // 方案二（开关开启时）：冷启动审计 Android 17 MemoryLimiter:AnonSwap / LMK 退出指纹
+        get<AppScope>().launch(Dispatchers.IO) {
+            runCatching {
+                val ds = get<SettingsStore>().settingsFlowRaw.first().displaySetting
+                me.rerere.rikkahub.ui.components.message.WarmWebViewPool.enabled = ds.enableWebViewWarmPool
+                if (ds.enableWebViewWarmPool) {
+                    me.rerere.rikkahub.ui.components.message.Android17MemoryGuard.auditExitReasons(this@RikkaHubApp)
+                }
+            }
+        }
 
         // Composer.setDiagnosticStackTraceMode(ComposeStackTraceMode.Auto)
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_MODERATE) {
+            me.rerere.rikkahub.ui.components.message.PanelSnapshotStore.clearMemory()
+            me.rerere.rikkahub.ui.components.message.WarmWebViewPool.drain()
+        }
+        if (level >= TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_UI_HIDDEN) {
+            me.rerere.rikkahub.ui.components.message.StRegexTextCache.clear()
+            me.rerere.rikkahub.ui.components.richtext.clearMarkdownParseCache()
+            me.rerere.rikkahub.ui.components.richtext.clearJsoupDocumentCache()
+            me.rerere.rikkahub.ui.components.message.DetachedPanelWebViewCache.clearAll()
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        me.rerere.rikkahub.ui.components.message.PanelSnapshotStore.clearMemory()
+        me.rerere.rikkahub.ui.components.message.WarmWebViewPool.drain()
+        me.rerere.rikkahub.ui.components.message.DetachedPanelWebViewCache.clearAll()
+        me.rerere.rikkahub.ui.components.message.StRegexTextCache.clear()
+        me.rerere.rikkahub.ui.components.richtext.clearMarkdownParseCache()
+        me.rerere.rikkahub.ui.components.richtext.clearJsoupDocumentCache()
     }
 
     private fun resumeMediaCreations() {

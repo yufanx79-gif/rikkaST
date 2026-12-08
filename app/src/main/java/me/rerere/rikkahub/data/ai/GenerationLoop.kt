@@ -1548,7 +1548,33 @@ class GenerationLoop(
 
                 while (true) {
                     val streamChunkHandler = StreamChunkHandler(model)
+                    val deltaBatcher = StreamDeltaBatcher(flushIntervalMs = 50L)
                     var attemptMessages = responseBaseMessages
+                    var rawChunkCount = 0
+                    var firstChunkLogged = false
+                    suspend fun applyCoalescedChunk(coalesced: me.rerere.ai.ui.StreamChunk) {
+                        if (retryCount > 0) {
+                            processingStatus.value = null
+                        }
+                        attemptMessages = streamChunkHandler.handle(attemptMessages, coalesced)
+                        onUpdateMessages(attemptMessages)
+                        // [v234 I1] ST STREAM_TOKEN_RECEIVED（script.js:3901）：载荷 = 累积全文（this.result 语义）。
+                        // 逐 token 类事件先量化再放量（红线 6）：developerMode 守卫 + ~150ms 节流。
+                        if (settings.developerMode && coalesced is me.rerere.ai.ui.StreamChunk.TextDelta) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastStreamTokenEmitAt >= 150) {
+                                lastStreamTokenEmitAt = now
+                                val accText = attemptMessages.lastOrNull()?.parts
+                                    ?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text } ?: ""
+                                TavernRuntimeManager.fireConversationEvent(
+                                    conversationId = conversationId?.toString(),
+                                    name = TavernRuntimeManager.EVENT_STREAM_TOKEN_RECEIVED,
+                                    payloadJson = org.json.JSONObject.quote(accText),
+                                    developerMode = settings.developerMode,
+                                )
+                            }
+                        }
+                    }
                     try {
                         SpresetCompat.processStream(
                             providerImpl.streamText(
@@ -1559,26 +1585,16 @@ class GenerationLoop(
                             spresetCfg,
                         ).collect { chunk ->
                             try {
-                                if (retryCount > 0) {
-                                    processingStatus.value = null
+                                rawChunkCount++
+                                if (!firstChunkLogged) {
+                                    firstChunkLogged = true
+                                    TavernRuntimeManager.appendLog(
+                                        "info",
+                                        "[stream] first-chunk type=${chunk::class.simpleName} model=${model.modelId}",
+                                    )
                                 }
-                                attemptMessages = streamChunkHandler.handle(attemptMessages, chunk)
-                                onUpdateMessages(attemptMessages)
-                                // [v234 I1] ST STREAM_TOKEN_RECEIVED（script.js:3901）：载荷 = 累积全文（this.result 语义）。
-                                // 逐 token 类事件先量化再放量（红线 6）：developerMode 守卫 + ~150ms 节流。
-                                if (settings.developerMode && chunk is me.rerere.ai.ui.StreamChunk.TextDelta) {
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastStreamTokenEmitAt >= 150) {
-                                        lastStreamTokenEmitAt = now
-                                        val accText = attemptMessages.lastOrNull()?.parts
-                                            ?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text } ?: ""
-                                        TavernRuntimeManager.fireConversationEvent(
-                                            conversationId = conversationId?.toString(),
-                                            name = TavernRuntimeManager.EVENT_STREAM_TOKEN_RECEIVED,
-                                            payloadJson = org.json.JSONObject.quote(accText),
-                                            developerMode = settings.developerMode,
-                                        )
-                                    }
+                                deltaBatcher.offer(chunk) { coalesced ->
+                                    applyCoalescedChunk(coalesced)
                                 }
                             } catch (error: CancellationException) {
                                 throw error
@@ -1587,6 +1603,17 @@ class GenerationLoop(
                                 throw StreamChunkHandlingException(error)
                             }
                         }
+                        deltaBatcher.flush { coalesced ->
+                            applyCoalescedChunk(coalesced)
+                        }
+                        val finalTextLen = attemptMessages.lastOrNull()?.parts
+                            ?.filterIsInstance<UIMessagePart.Text>()?.sumOf { it.text.length } ?: 0
+                        val finalReasonLen = attemptMessages.lastOrNull()?.parts
+                            ?.filterIsInstance<UIMessagePart.Reasoning>()?.sumOf { it.reasoning.length } ?: 0
+                        TavernRuntimeManager.appendLog(
+                            "info",
+                            "[stream] done rawChunks=$rawChunkCount textLen=$finalTextLen reasoningLen=$finalReasonLen",
+                        )
                         messages = runCatching {
                             SpresetCompat.finalizeAssistantOutput(
                                 messages = attemptMessages,
@@ -1597,6 +1624,10 @@ class GenerationLoop(
                         onUpdateMessages(messages)
                         break
                     } catch (error: Throwable) {
+                        TavernRuntimeManager.appendLog(
+                            "error",
+                            "[stream] error rawChunks=$rawChunkCount type=${error::class.simpleName} msg=${error.message}",
+                        )
                         if (error is StreamChunkHandlingException) {
                             throw error.cause ?: error
                         }

@@ -57,7 +57,9 @@ import kotlin.time.Clock
 class StreamChunkHandler(private val model: Model? = null) {
     // Map 的值是对应 part 在当前助手消息 parts 列表中的下标。
     private val textPartIndexes = mutableMapOf<String, Int>()
+    private val textBuffers = mutableMapOf<String, StringBuilder>()
     private val reasoningPartIndexes = mutableMapOf<String, Int>()
+    private val reasoningBuffers = mutableMapOf<String, StringBuilder>()
     private val imagePartIndexes = mutableMapOf<String, Int>()
     private val serverToolInputBuffers = mutableMapOf<String, StringBuilder>()
 
@@ -75,7 +77,10 @@ class StreamChunkHandler(private val model: Model? = null) {
             messages
         }
         val updatedMessage = append(targetMessages.last(), chunk)
-        return targetMessages.dropLast(1) + updatedMessage
+        return ArrayList<UIMessage>(targetMessages.size).apply {
+            addAll(targetMessages)
+            set(lastIndex, updatedMessage)
+        }
     }
 
     private fun append(message: UIMessage, chunk: StreamChunk): UIMessage = with(message) {
@@ -84,6 +89,7 @@ class StreamChunkHandler(private val model: Model? = null) {
                 if (chunk.id in textPartIndexes) {
                     this
                 } else {
+                    textBuffers[chunk.id] = StringBuilder()
                     copy(parts = parts + UIMessagePart.Text("", chunk.metadata)).also {
                         textPartIndexes[chunk.id] = parts.size
                     }
@@ -93,16 +99,20 @@ class StreamChunkHandler(private val model: Model? = null) {
                 val index = textPartIndexes[chunk.id]
                 // 容忍 Provider 未发送 Start：首次收到 Delta 时直接创建对应 part。
                 if (index == null || parts.getOrNull(index) !is UIMessagePart.Text) {
-                    copy(parts = parts + UIMessagePart.Text(chunk.text, chunk.metadata)).also {
+                    val buf = StringBuilder(chunk.text)
+                    textBuffers[chunk.id] = buf
+                    copy(parts = parts + UIMessagePart.Text(buf.toString(), chunk.metadata)).also {
                         textPartIndexes[chunk.id] = parts.size
                     }
                 } else {
                     copy(parts = parts.toMutableList().apply {
                         val text = get(index) as UIMessagePart.Text
+                        val buf = textBuffers.getOrPut(chunk.id) { StringBuilder(text.text) }
+                        buf.append(chunk.text)
                         set(
                             index,
                             text.copy(
-                                text = text.text + chunk.text,
+                                text = buf.toString(),
                                 metadata = chunk.metadata ?: text.metadata,
                             )
                         )
@@ -110,11 +120,15 @@ class StreamChunkHandler(private val model: Model? = null) {
                 }
             }
 
-            is StreamChunk.TextEnd -> this.also { textPartIndexes.remove(chunk.id) }
+            is StreamChunk.TextEnd -> this.also {
+                textPartIndexes.remove(chunk.id)
+                textBuffers.remove(chunk.id)
+            }
             is StreamChunk.ReasoningStart -> {
                 if (chunk.id in reasoningPartIndexes) {
                     this
                 } else {
+                    reasoningBuffers[chunk.id] = StringBuilder()
                     copy(parts = parts + UIMessagePart.Reasoning(
                         reasoning = "",
                         createdAt = Clock.System.now(),
@@ -128,8 +142,10 @@ class StreamChunkHandler(private val model: Model? = null) {
             is StreamChunk.ReasoningDelta -> {
                 val index = reasoningPartIndexes[chunk.id]
                 if (index == null || parts.getOrNull(index) !is UIMessagePart.Reasoning) {
+                    val buf = StringBuilder(chunk.text)
+                    reasoningBuffers[chunk.id] = buf
                     copy(parts = parts + UIMessagePart.Reasoning(
-                        reasoning = chunk.text,
+                        reasoning = buf.toString(),
                         createdAt = Clock.System.now(),
                         finishedAt = null,
                         metadata = chunk.metadata,
@@ -138,8 +154,10 @@ class StreamChunkHandler(private val model: Model? = null) {
                 } else {
                     copy(parts = parts.toMutableList().apply {
                         val reasoning = get(index) as UIMessagePart.Reasoning
+                        val buf = reasoningBuffers.getOrPut(chunk.id) { StringBuilder(reasoning.reasoning) }
+                        buf.append(chunk.text)
                         set(index, reasoning.copy(
-                            reasoning = reasoning.reasoning + chunk.text,
+                            reasoning = buf.toString(),
                             metadata = chunk.metadata ?: reasoning.metadata,
                             reasoningType = chunk.reasoningType,
                         ))
@@ -148,6 +166,7 @@ class StreamChunkHandler(private val model: Model? = null) {
             }
 
             is StreamChunk.ReasoningEnd -> {
+                reasoningBuffers.remove(chunk.id)
                 val index = reasoningPartIndexes.remove(chunk.id)
                 if (index == null || parts.getOrNull(index) !is UIMessagePart.Reasoning) {
                     this

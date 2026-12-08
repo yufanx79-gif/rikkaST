@@ -197,19 +197,37 @@ class ChatCompletionsAPI(
                 println("[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response")
 
                 val bodyRaw = response?.body?.stringSafe()
+                var handledNonStreamSuccess = false
                 try {
                     if (!bodyRaw.isNullOrBlank()) {
                         val bodyElement = Json.parseToJsonElement(bodyRaw)
-                        println(bodyElement)
-                        exception = bodyElement.parseErrorDetail()
-                        Log.i(TAG, "onFailure: $exception")
+                        if (response?.isSuccessful == true &&
+                            bodyElement is JsonObject &&
+                            bodyElement["choices"] != null &&
+                            bodyElement["error"] == null
+                        ) {
+                            // 兼容抗截断等上游反代：对 stream=true 请求返回 200 OK + application/json 完整整包
+                            Log.i(TAG, "onFailure: received 200 JSON non-stream reply, decoding directly")
+                            val decoded = decoder.accept(SseEvent(id = null, event = null, data = bodyRaw))
+                            sendChunks(decoded.chunks)
+                            sendChunks(decoder.onClosed())
+                            handledNonStreamSuccess = true
+                        } else {
+                            println(bodyElement)
+                            exception = bodyElement.parseErrorDetail()
+                            Log.i(TAG, "onFailure: $exception")
+                        }
                     }
                 } catch (e: Throwable) {
                     Log.w(TAG, "onFailure: failed to parse from $bodyRaw")
                     e.printStackTrace()
                     exception = e
                 } finally {
-                    close(exception)
+                    if (handledNonStreamSuccess) {
+                        close()
+                    } else {
+                        close(exception)
+                    }
                 }
             }
 

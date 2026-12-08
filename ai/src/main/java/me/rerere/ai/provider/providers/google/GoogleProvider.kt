@@ -310,17 +310,30 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 t?.printStackTrace()
                 println("[onFailure] 发生错误: ${t?.message}")
 
+                var handledNonStreamSuccess = false
                 try {
                     if (t == null && response != null) {
                         val bodyStr = response.body.stringSafe()
                         if (!bodyStr.isNullOrEmpty()) {
                             val bodyElement = json.parseToJsonElement(bodyStr)
-                            println(bodyElement)
-                            if (bodyElement is JsonObject) {
-                                exception = Exception(
-                                    bodyElement["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
-                                        ?: "unknown"
-                                )
+                            if (response.isSuccessful &&
+                                bodyElement is JsonObject &&
+                                bodyElement["candidates"] != null &&
+                                bodyElement["error"] == null
+                            ) {
+                                Log.i(TAG, "onFailure: received 200 JSON non-stream Gemini reply, decoding directly")
+                                val decoded = decoder.accept(SseEvent(id = null, event = null, data = bodyStr))
+                                sendChunks(decoded.chunks)
+                                sendChunks(decoder.onClosed())
+                                handledNonStreamSuccess = true
+                            } else {
+                                println(bodyElement)
+                                if (bodyElement is JsonObject) {
+                                    exception = Exception(
+                                        bodyElement["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
+                                            ?: "unknown"
+                                    )
+                                }
                             }
                         } else {
                             exception = Exception("Unknown error: ${response.code}")
@@ -330,7 +343,11 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                     e.printStackTrace()
                     exception = e
                 } finally {
-                    close(exception ?: Exception("Stream failed"))
+                    if (handledNonStreamSuccess) {
+                        close()
+                    } else {
+                        close(exception ?: Exception("Stream failed"))
+                    }
                 }
             }
 

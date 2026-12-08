@@ -249,7 +249,8 @@ internal fun extractQuickPlainPreview(rawText: String): String {
  *   彻底杜绝每次点击发送时全会话所有楼层缓存集体失效、所有内嵌 WebView 面板被瞬间销毁并二次重建引发的卡死与崩溃。
  */
 internal object StRegexTextCache {
-    private const val MAX_ENTRIES = 256
+    private const val MAX_ENTRIES = 64
+    internal const val MAX_TOTAL_CHARS = 2 * 1024 * 1024 // ~4 MB UTF-16 budget
 
     data class CacheKey(
         val textHash: Int,
@@ -268,6 +269,9 @@ internal object StRegexTextCache {
     )
 
     private val map = java.util.LinkedHashMap<CacheKey, Pair<String, String>>(32, 0.75f, true)
+    private var totalChars: Int = 0
+
+    internal fun currentTotalChars(): Int = synchronized(map) { totalChars }
 
     fun scriptsUseDepthFilter(scripts: List<RegexScript>, placement: Int): Boolean {
         if (scripts.isEmpty()) return false
@@ -315,20 +319,29 @@ internal object StRegexTextCache {
     }
 
     fun put(key: CacheKey, rawText: String, rendered: String) {
+        val entryChars = rawText.length + rendered.length
+        if (entryChars > MAX_TOTAL_CHARS / 2) return
         synchronized(map) {
-            map[key] = rawText to rendered
-            while (map.size > MAX_ENTRIES) {
-                val it = map.keys.iterator()
+            val prev = map.put(key, rawText to rendered)
+            if (prev != null) {
+                totalChars -= (prev.first.length + prev.second.length)
+            }
+            totalChars += entryChars
+            while (map.size > MAX_ENTRIES || totalChars > MAX_TOTAL_CHARS) {
+                val it = map.entries.iterator()
                 if (!it.hasNext()) break
-                it.next()
+                val eldest = it.next()
+                totalChars -= (eldest.value.first.length + eldest.value.second.length)
                 it.remove()
             }
+            if (totalChars < 0) totalChars = 0
         }
     }
 
     fun clear() {
         synchronized(map) {
             map.clear()
+            totalChars = 0
         }
     }
 }
@@ -627,6 +640,7 @@ internal fun computeStRegexedText(
     depth: Int? = null,
     userName: String? = null,
     conversationId: String? = null,
+    writeCache: Boolean = true,
 ): String {
     val text = if (shouldStripResidualThinkBlocks(rawInputText, scope, placement, scripts, depth)) {
         RESIDUAL_THINK_STRIP_RE.replace(rawInputText, "").trimStart('\r', '\n')
@@ -672,7 +686,7 @@ internal fun computeStRegexedText(
         regexed
     }
     val rendered = postProcessAssistantRenderedText(afterFormatter, assistant, scripts, scope)
-    StRegexTextCache.put(cacheKey, text, rendered)
+    if (writeCache) StRegexTextCache.put(cacheKey, text, rendered)
     return rendered
 }
 
@@ -691,6 +705,7 @@ internal suspend fun computeStRegexedTextAsync(
     depth: Int? = null,
     userName: String? = null,
     conversationId: String? = null,
+    writeCache: Boolean = true,
 ): String {
     val rawInputText = text
     val cleanedText = if (shouldStripResidualThinkBlocks(rawInputText, scope, placement, scripts, depth)) {
@@ -737,7 +752,7 @@ internal suspend fun computeStRegexedTextAsync(
         regexed
     }
     val rendered = postProcessAssistantRenderedText(afterFormatter, assistant, scripts, scope)
-    StRegexTextCache.put(cacheKey, cleanedText, rendered)
+    if (writeCache) StRegexTextCache.put(cacheKey, cleanedText, rendered)
     return rendered
 }
 
@@ -760,6 +775,7 @@ internal fun rememberStRegexedTextWithStatus(
     depth: Int? = null,
     userName: String? = null,
     conversationId: String? = null,
+    loading: Boolean = false,
 ): StRegexRenderResult {
     val formatterVersion by TavernRuntimeManager.messageFormatterVersionFlow.collectAsState()
     val hasFormatterHooks = TavernRuntimeManager.hasMessageFormatterHooks
@@ -820,7 +836,7 @@ internal fun rememberStRegexedTextWithStatus(
     }
 
     // 快速通道 1：<= 50KB 且无需等待 WebView MessageFormatter 钩子 → 首帧同步计算并返回，0ms 等待
-    if (ChatPerfPolicies.shouldRunRegexSync(text.length, needsWebViewFormatter)) {
+    if (ChatPerfPolicies.shouldRunRegexSync(text.length, needsWebViewFormatter, loading = loading)) {
         val syncResult = remember(cacheKey, text, scripts, assistant, scope, placement, depth, userName, conversationId) {
             computeStRegexedText(text, scripts, assistant, scope, placement, depth, userName, conversationId)
         }
@@ -872,7 +888,11 @@ internal fun rememberStRegexedTextWithStatus(
         initialValue = initialPreview,
         cacheKey,
         text,
+        loading,
     ) {
+        if (loading) {
+            kotlinx.coroutines.delay(ChatPerfPolicies.STREAMING_REGEX_THROTTLE_MS)
+        }
         val hit = StRegexTextCache.get(cacheKey, text)
         value = if (hit != null) {
             lastRenderedHolder.value = hit
@@ -888,6 +908,7 @@ internal fun rememberStRegexedTextWithStatus(
                     depth = depth,
                     userName = userName,
                     conversationId = conversationId,
+                    writeCache = !loading,
                 )
             }
             lastRenderedHolder.value = computed

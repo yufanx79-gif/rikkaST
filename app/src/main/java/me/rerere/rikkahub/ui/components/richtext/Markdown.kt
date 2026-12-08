@@ -232,17 +232,23 @@ private fun ASTNode.containsHtml(): Boolean {
     return children.any { it.containsHtml() }
 }
 
-private val markdownParseCache = object : LruCache<String, MarkdownParseResult>(2 * 1024 * 1024) {
-    override fun sizeOf(key: String, value: MarkdownParseResult): Int = key.length.coerceAtLeast(1)
+private val markdownParseCache = object : LruCache<String, MarkdownParseResult>(12 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: MarkdownParseResult): Int = (key.length * 32).coerceAtLeast(1024)
+}
+
+internal fun clearMarkdownParseCache() {
+    markdownParseCache.evictAll()
 }
 private val LocalMarkdownQuoteColor = staticCompositionLocalOf<Color?> { null }
 
-private fun parseMarkdown(content: String): MarkdownParseResult {
+private fun parseMarkdown(content: String, writeCache: Boolean = true): MarkdownParseResult {
     markdownParseCache.get(content)?.let { return it }
     val preprocessed = preProcess(content)
     val astTree = parser.buildMarkdownTreeFromString(preprocessed)
     val result = MarkdownParseResult(preprocessed, astTree, astTree.containsHtml())
-    markdownParseCache.put(content, result)
+    if (writeCache && content.length <= 256 * 1024) {
+        markdownParseCache.put(content, result)
+    }
     return result
 }
 
@@ -303,7 +309,8 @@ fun MarkdownBlock(
     content: String,
     modifier: Modifier = Modifier,
     style: TextStyle = LocalTextStyle.current,
-    onClickCitation: (String) -> Unit = {}
+    onClickCitation: (String) -> Unit = {},
+    loading: Boolean = false,
 ) {
     val settings = LocalSettings.current.displaySetting
     if (settings.enableRichTextEngine) {
@@ -327,7 +334,7 @@ fun MarkdownBlock(
     var (data, setData) = remember {
         val cached = markdownParseCache.get(content)
         val initial = if (me.rerere.rikkahub.ui.components.message.ChatPerfPolicies.shouldParseMarkdownSync(content.length, cached != null)) {
-            cached ?: parseMarkdown(content)
+            cached ?: parseMarkdown(content, writeCache = !loading)
         } else {
             MarkdownParseResult("", parser.buildMarkdownTreeFromString(""), false)
         }
@@ -337,10 +344,16 @@ fun MarkdownBlock(
     // 监听内容变化，重新解析AST树
     // 这里在后台线程解析AST树, 防止频繁更新的时候掉帧
     val updatedContent by rememberUpdatedState(content)
+    val updatedLoading by rememberUpdatedState(loading)
     LaunchedEffect(Unit) {
-        snapshotFlow { updatedContent }
+        snapshotFlow { updatedContent to updatedLoading }
             .distinctUntilChanged()
-            .mapLatest { parseMarkdown(it) }
+            .mapLatest { (raw, isStreaming) ->
+                if (isStreaming) {
+                    kotlinx.coroutines.delay(me.rerere.rikkahub.ui.components.message.ChatPerfPolicies.STREAMING_MARKDOWN_THROTTLE_MS)
+                }
+                parseMarkdown(raw, writeCache = !isStreaming)
+            }
             .catch { exception -> exception.printStackTrace() }
             .flowOn(Dispatchers.Default)
             .collect { setData(it) }
@@ -355,6 +368,7 @@ fun MarkdownBlock(
             modifier = modifier,
             style = style,
             onClickCitation = onClickCitation,
+            loading = loading,
         )
     } else {
         CompositionLocalProvider(LocalMarkdownQuoteColor provides quoteComposeColor) {

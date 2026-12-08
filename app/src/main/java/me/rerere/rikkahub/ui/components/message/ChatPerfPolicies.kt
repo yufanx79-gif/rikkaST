@@ -9,12 +9,17 @@ internal object ChatPerfPolicies {
     const val SYNC_MARKDOWN_CHAR_LIMIT = 2048
     const val SYNC_REGEX_CHAR_LIMIT = 4000
     const val PANEL_HEIGHT_DEADZONE_DP = 2
+    const val STREAMING_REGEX_THROTTLE_MS = 250L
+    const val STREAMING_MARKDOWN_THROTTLE_MS = 160L
 
     fun shouldParseMarkdownSync(contentLength: Int, isCached: Boolean): Boolean =
         isCached || contentLength <= SYNC_MARKDOWN_CHAR_LIMIT
 
-    fun shouldRunRegexSync(textLength: Int, needsWebViewFormatter: Boolean): Boolean =
-        !needsWebViewFormatter && textLength <= SYNC_REGEX_CHAR_LIMIT
+    fun shouldRunRegexSync(
+        textLength: Int,
+        needsWebViewFormatter: Boolean,
+        loading: Boolean = false,
+    ): Boolean = !loading && !needsWebViewFormatter && textLength <= SYNC_REGEX_CHAR_LIMIT
 
     /** 快速通道 2：仅当确实需要 WebView Formatter 钩子且文本 <= 4KB 时才同步预跑纯 Kotlin 正则。 */
     fun shouldRunFormatterPreviewSync(textLength: Int, needsWebViewFormatter: Boolean): Boolean =

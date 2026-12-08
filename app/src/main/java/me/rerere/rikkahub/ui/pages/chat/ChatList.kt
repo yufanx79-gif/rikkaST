@@ -477,6 +477,12 @@ private fun ChatListNormal(
             currentAssistant.background != null
         val backgroundColor = MaterialTheme.colorScheme.background
 
+        val assistantRecencyRanks = remember(conversation.messageNodes) {
+            me.rerere.rikkahub.ui.components.message.PanelKeepAlivePolicy.computeAssistantRecencyRanks(
+                conversation.messageNodes.map { it.currentMessage.role },
+            )
+        }
+
         ChatFontProvider(displaySetting = settings.displaySetting) {
             LazyColumn(
                 state = state,
@@ -560,6 +566,9 @@ private fun ChatListNormal(
                             onToolApproval = onToolApproval,
                             onToolAnswer = onToolAnswer,
                             lastMessage = index == lastMessageIndex,
+                            isHistoricalFloor = !me.rerere.rikkahub.ui.components.message.PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(
+                                assistantRecencyRanks.getOrElse(index) { -1 },
+                            ),
                             messageDepth = (lastMessageIndex - index).coerceAtLeast(0),
                             messageIndex = index,
                         )

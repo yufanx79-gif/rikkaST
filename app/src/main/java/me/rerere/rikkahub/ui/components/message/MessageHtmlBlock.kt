@@ -5,6 +5,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.Context
+import android.content.MutableContextWrapper
+import android.view.ViewTreeObserver
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -32,6 +34,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -42,6 +45,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -425,187 +429,6 @@ fun splitMixedMessagePieces(content: String): List<MixedContentPiece> {
     )
 }
 
-private val SHARED_HOST_STYLE_BLOCK_RE = Regex("<style\\b[^>]*>([\\s\\S]*?)</style>", RegexOption.IGNORE_CASE)
-private val SHARED_HOST_FULL_DOC_RE = Regex("^\\s*(?:<!doctype\\s+html\\b[^>]*>\\s*)?<html\\b", RegexOption.IGNORE_CASE)
-private val SHARED_HOST_BODY_RE = Regex("<body\\b[^>]*>([\\s\\S]*?)</body>", RegexOption.IGNORE_CASE)
-private val SHARED_HOST_HEAD_RE = Regex("<head\\b[^>]*>([\\s\\S]*?)</head>", RegexOption.IGNORE_CASE)
-private val SHARED_HOST_LINK_STYLE_RE = Regex("<link\\b[^>]*rel\\s*=\\s*[\"']?stylesheet[\"']?[^>]*>", RegexOption.IGNORE_CASE)
-private val SHARED_HOST_ROOT_SELECTOR_RE = Regex("""(^|[{},\s])(html|body)(?=[\s,{:.\[#])""", RegexOption.IGNORE_CASE)
-
-/** 将被提升到共享宿主顶部的子面板 CSS 中的裸 html/body 选择器限定到 .rikka-shared-slot，防止暗色面板污染普通正文颜色。 */
-internal fun scopeHoistedPanelCss(css: String): String {
-    if (css.isBlank()) return css
-    return SHARED_HOST_ROOT_SELECTOR_RE.replace(css) { m ->
-        "${m.groupValues[1]}.rikka-shared-slot"
-    }
-}
-private val MD_IMAGE_RE = Regex("!\\[([^\\]]*)\\]\\(([^)\\s]+)\\)")
-private val MD_INLINE_CODE_RE = Regex("`([^`]+)`")
-private val MD_BOLD_RE = Regex("\\*\\*([^*]+)\\*\\*")
-private val MD_ITALIC_RE = Regex("(?<!\\*)\\*([^*\\n]+)\\*(?!\\*)")
-
-private fun escapeHtmlForSharedHost(raw: String): String = buildString(raw.length) {
-    for (ch in raw) {
-        when (ch) {
-            '&' -> append("&amp;")
-            '<' -> append("&lt;")
-            '>' -> append("&gt;")
-            '"' -> append("&quot;")
-            else -> append(ch)
-        }
-    }
-}
-
-private fun formatMarkdownInlineForHost(line: String): String {
-    var s = escapeHtmlForSharedHost(line)
-    s = MD_IMAGE_RE.replace(s) { m ->
-        val alt = m.groupValues[1]
-        val url = m.groupValues[2]
-        if (url.startsWith("http://", true) || url.startsWith("https://", true) || url.startsWith("data:image/", true) || url.startsWith("/")) {
-            "<img src=\"$url\" alt=\"$alt\" loading=\"lazy\" />"
-        } else {
-            m.value
-        }
-    }
-    s = MD_INLINE_CODE_RE.replace(s) { m -> "<code>${m.groupValues[1]}</code>" }
-    s = MD_BOLD_RE.replace(s) { m -> "<strong>${m.groupValues[1]}</strong>" }
-    s = MD_ITALIC_RE.replace(s) { m -> "<em>${m.groupValues[1]}</em>" }
-    return s
-}
-
-internal fun markdownPieceToHostHtml(md: String): String {
-    val trimmed = md.trim()
-    if (trimmed.isEmpty()) return ""
-    val paragraphs = trimmed.split(Regex("\\n\\s*\\n"))
-    return buildString {
-        append("<div class=\"rikka-shared-md\">")
-        for (para in paragraphs) {
-            val lines = para.lines().map { it.trimEnd() }.filter { it.isNotEmpty() }
-            if (lines.isEmpty()) continue
-            val first = lines.first().trimStart()
-            when {
-                first.startsWith("### ") && lines.size == 1 ->
-                    append("<h3>").append(formatMarkdownInlineForHost(first.removePrefix("### "))).append("</h3>")
-                first.startsWith("## ") && lines.size == 1 ->
-                    append("<h2>").append(formatMarkdownInlineForHost(first.removePrefix("## "))).append("</h2>")
-                first.startsWith("# ") && lines.size == 1 ->
-                    append("<h1>").append(formatMarkdownInlineForHost(first.removePrefix("# "))).append("</h1>")
-                lines.all { it.trimStart().startsWith(">") } -> {
-                    append("<blockquote>")
-                    lines.forEachIndexed { idx, l ->
-                        if (idx > 0) append("<br/>")
-                        append(formatMarkdownInlineForHost(l.trimStart().removePrefix(">").trimStart()))
-                    }
-                    append("</blockquote>")
-                }
-                else -> {
-                    append("<p>")
-                    lines.forEachIndexed { idx, l ->
-                        if (idx > 0) append("<br/>")
-                        append(formatMarkdownInlineForHost(l))
-                    }
-                    append("</p>")
-                }
-            }
-        }
-        append("</div>")
-    }
-}
-
-/**
- * 单消息共享 WebView 宿主聚合器：
- * - 当一条消息只含 0 或 1 个 HtmlPanel 时，原样返回，保持单面板消息零变动；
- * - 当一条消息含 2+ 个 HtmlPanel（如 20+ 个对话美化卡片，或文字+图片+交互面板混排）时，
- *   合并为单一共享宿主 HtmlPanel，按原始顺序排布所有槽位，并对完全重复的 `<style>` 块去重，
- *   将 N 个独立 WebView 坍缩为 1 个 WebView 实例。
- */
-internal fun coalesceMultiPanelPieces(pieces: List<MixedContentPiece>): List<MixedContentPiece> {
-    val panelCount = pieces.count { it is MixedContentPiece.HtmlPanel }
-    if (panelCount < 2) return pieces
-
-    val seenStyles = LinkedHashSet<String>()
-    val hoistedStyles = mutableListOf<String>()
-    val hoistedLinks = LinkedHashSet<String>()
-    val slotsHtml = mutableListOf<String>()
-    var firstTitle: String? = null
-    var slotIdx = 0
-
-    for (piece in pieces) {
-        when (piece) {
-            is MixedContentPiece.MarkdownBody -> {
-                val mdHtml = markdownPieceToHostHtml(piece.text)
-                if (mdHtml.isNotEmpty()) {
-                    slotsHtml += mdHtml
-                }
-            }
-            is MixedContentPiece.HtmlPanel -> {
-                if (firstTitle == null && piece.panelTitle.isNotBlank()) {
-                    firstTitle = piece.panelTitle
-                }
-                var fragment = piece.html
-                if (SHARED_HOST_FULL_DOC_RE.containsMatchIn(fragment)) {
-                    val head = SHARED_HOST_HEAD_RE.find(fragment)?.groupValues?.getOrNull(1).orEmpty()
-                    SHARED_HOST_LINK_STYLE_RE.findAll(head).forEach { hoistedLinks += it.value }
-                    SHARED_HOST_STYLE_BLOCK_RE.findAll(head).forEach { m ->
-                        val css = m.groupValues[1].trim()
-                        if (css.isNotEmpty() && seenStyles.add(css)) {
-                            hoistedStyles += "<style>${scopeHoistedPanelCss(css)}</style>"
-                        }
-                    }
-                    fragment = SHARED_HOST_BODY_RE.find(fragment)?.groupValues?.getOrNull(1)?.trim() ?: fragment
-                }
-                fragment = SHARED_HOST_STYLE_BLOCK_RE.replace(fragment) { m ->
-                    val css = m.groupValues[1].trim()
-                    if (css.isNotEmpty() && seenStyles.add(css)) {
-                        hoistedStyles += "<style>${scopeHoistedPanelCss(css)}</style>"
-                    }
-                    ""
-                }.trim()
-                if (fragment.isNotEmpty()) {
-                    slotsHtml += "<section class=\"rikka-shared-slot\" data-slot-index=\"${slotIdx++}\">$fragment</section>"
-                }
-            }
-        }
-    }
-
-    if (slotsHtml.isEmpty()) return pieces
-
-    val baseCss = "<style data-rikka-shared-host=\"1\">" +
-        ".rikka-shared-host{display:flex;flex-direction:column;gap:8px;width:100%;}" +
-        ".rikka-shared-slot{width:100%;}" +
-        ".rikka-shared-md{font-size:15px;line-height:1.65;word-break:break-word;color:var(--rikka-fg,#1c1b1f)!important;}" +
-        ".rikka-shared-md p,.rikka-shared-md h1,.rikka-shared-md h2,.rikka-shared-md h3,.rikka-shared-md blockquote,.rikka-shared-md code,.rikka-shared-md strong,.rikka-shared-md em{color:var(--rikka-fg,#1c1b1f)!important;}" +
-        ".rikka-shared-md p{margin:0 0 8px 0;}" +
-        ".rikka-shared-md p:last-child{margin-bottom:0;}" +
-        ".rikka-shared-md img{max-width:100%;height:auto;border-radius:8px;display:block;margin:6px 0;}" +
-        ".rikka-shared-md code{padding:1px 4px;border-radius:4px;background:rgba(127,127,127,0.16);font-family:monospace;font-size:0.92em;}" +
-        ".rikka-shared-md blockquote{margin:6px 0;padding:4px 10px;border-left:3px solid rgba(127,127,127,0.45);opacity:0.9;}" +
-        "</style>"
-
-    val mergedHtml = buildString {
-        append(baseCss)
-        hoistedLinks.forEach { append(it) }
-        hoistedStyles.forEach { append(it) }
-        append("<div class=\"rikka-shared-host\" data-panel-count=\"$panelCount\">")
-        slotsHtml.forEach { append(it) }
-        append("</div>")
-    }
-
-    val title = if (firstTitle != null) {
-        "$firstTitle（共 $panelCount 项）"
-    } else {
-        "交互面板（共 $panelCount 项）"
-    }
-
-    return listOf(
-        MixedContentPiece.HtmlPanel(
-            html = mergedHtml,
-            panelTitle = title,
-            subIndex = 0,
-        )
-    )
-}
-
 /**
  * 面板分步加载阶段状态（驱动 `PanelLoadingPlaceholderCard` 显示明确进度文案）。
  */
@@ -976,6 +799,8 @@ internal object ActivePanelWebViewPool {
     private val lock = Any()
     private val lruKeys = java.util.LinkedHashSet<String>()
     private val priorities = HashMap<String, PanelPoolPriority>()
+    private val staticYieldFlags = HashMap<String, Boolean>()
+    private val renderProcessEpochDedup = RenderProcessEpochDeduplicator()
     private val _activeKeysFlow = MutableStateFlow<Set<String>>(emptySet())
     val activeKeysFlow: StateFlow<Set<String>> = _activeKeysFlow.asStateFlow()
     private var peakActiveCount: Int = 0
@@ -994,6 +819,10 @@ internal object ActivePanelWebViewPool {
     }
 
     fun recordRenderProcessGone(key: String?, didCrash: Boolean, priority: Int) {
+        val isNewEpoch = renderProcessEpochDedup.tryBeginEpoch()
+        if (isNewEpoch && !didCrash) {
+            Android17MemoryGuard.markTransientLowMemoryDowngrade()
+        }
         val snapshot = synchronized(lock) {
             renderProcessGoneCount++
             PoolStats(lruKeys.size, peakActiveCount, evictionCount, renderProcessGoneCount, lastLimit)
@@ -1012,6 +841,7 @@ internal object ActivePanelWebViewPool {
         key: String,
         maxActive: Int = MAX_ACTIVE_PANEL_WEBVIEWS,
         priority: PanelPoolPriority = PanelPoolPriority.BACKGROUND,
+        staticYield: Boolean = false,
     ) {
         val limit = maxActive.coerceIn(1, HARD_MAX_ACTIVE_WEBVIEWS)
         synchronized(lock) {
@@ -1019,25 +849,36 @@ internal object ActivePanelWebViewPool {
             lruKeys.remove(key)
             lruKeys.add(key)
             priorities[key] = priority
+            staticYieldFlags[key] = staticYield
             while (lruKeys.size > limit) {
                 val hardExceeded = lruKeys.size > HARD_MAX_ACTIVE_WEBVIEWS
                 var victim: String? = null
                 var victimRank = Int.MAX_VALUE
+                var victimStaticYield = false
                 for (candidate in lruKeys) {
                     if (candidate == key) continue
                     val p = priorities[candidate] ?: PanelPoolPriority.BACKGROUND
-                    // 正常超限时跳过正在交互/最新楼/屏幕内可见的受保护面板；仅在突破硬上限 16 时强制回收最低优先级非交互面板
-                    if (!hardExceeded && p.rank >= PanelPoolPriority.VISIBLE.rank) continue
+                    val isStatic = staticYieldFlags[candidate] == true
+                    // 正常超限时跳过正在交互/最新楼/屏幕内可见的非静态受保护面板；静态无脚本块在饱和时允许优先让位
+                    if (!hardExceeded && p.rank >= PanelPoolPriority.VISIBLE.rank && !isStatic) continue
                     if (hardExceeded && p == PanelPoolPriority.INTERACTING) continue
-                    if (p.rank < victimRank) {
+                    val betterVictim = when {
+                        victim == null -> true
+                        p.rank < victimRank -> true
+                        p.rank == victimRank && isStatic && !victimStaticYield -> true
+                        else -> false
+                    }
+                    if (betterVictim) {
                         victimRank = p.rank
+                        victimStaticYield = isStatic
                         victim = candidate
-                        if (victimRank == PanelPoolPriority.BACKGROUND.rank) break
+                        if (victimRank == PanelPoolPriority.BACKGROUND.rank && victimStaticYield) break
                     }
                 }
                 if (victim == null) break
                 lruKeys.remove(victim)
                 val evictedPriority = priorities.remove(victim) ?: PanelPoolPriority.BACKGROUND
+                staticYieldFlags.remove(victim)
                 evictionCount++
                 DetachedPanelWebViewCache.evictAndDestroy(victim)
                 runCatching {
@@ -1087,6 +928,7 @@ internal object ActivePanelWebViewPool {
     fun release(key: String) {
         synchronized(lock) {
             priorities.remove(key)
+            staticYieldFlags.remove(key)
             if (lruKeys.remove(key)) {
                 _activeKeysFlow.value = lruKeys.toSet()
             }
@@ -1099,6 +941,8 @@ internal object ActivePanelWebViewPool {
         synchronized(lock) {
             lruKeys.clear()
             priorities.clear()
+            staticYieldFlags.clear()
+            renderProcessEpochDedup.reset()
             _activeKeysFlow.value = emptySet()
         }
         DetachedPanelWebViewCache.clearAll()
@@ -1144,6 +988,7 @@ internal object DetachedPanelWebViewCache {
         val mountState: PanelMountState,
         val snapshotKey: String? = null,
         val appContext: Context? = null,
+        val contextWrapper: MutableContextWrapper? = null,
     )
 
     private val lock = Any()
@@ -1164,7 +1009,7 @@ internal object DetachedPanelWebViewCache {
         }
     }
 
-    fun takeContainer(key: String): CachedPanelEntry? = synchronized(lock) {
+    fun takeContainer(key: String, activityContext: Context? = null): CachedPanelEntry? = synchronized(lock) {
         // 取走即移出离屏池：容器从此归调用方的组合所有，不再参与离屏 LRU 淘汰。
         // 原先用 map[key] 取出后条目仍留在池里，别的面板 park 触发淘汰时，
         // 可能把"屏幕上正在显示"的 WebView release() 掉，UI 就会永远转圈。
@@ -1175,8 +1020,20 @@ internal object DetachedPanelWebViewCache {
         runCatching {
             (entry.container.parent as? ViewGroup)?.removeView(entry.container)
         }
-        // 与 parkContainer 的 onPause() 配对恢复该面板自身的渲染与动画/rAF。
-        runCatching { entry.mountState.webView?.onResume() }
+        if (activityContext != null) {
+            runCatching { entry.contextWrapper?.baseContext = activityContext }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                entry.mountState.webView?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
+            }
+        }
+        // 与 parkContainer 的 onPause() 配对恢复该面板自身的渲染与动画/rAF，并触发重排重绘防空白帧。
+        runCatching {
+            entry.mountState.webView?.onResume()
+            entry.mountState.webView?.invalidate()
+            entry.container.requestLayout()
+        }
         runCatching {
             entry.mountState.webView?.evaluateJavascript(
                 "try{if(window.__rikkaResumeOffscreen)window.__rikkaResumeOffscreen();if(window.__rikkaPanelAwaitSettled)window.__rikkaPanelAwaitSettled();}catch(e){}",
@@ -1192,12 +1049,20 @@ internal object DetachedPanelWebViewCache {
         mountState: PanelMountState,
         snapshotKey: String? = null,
         appContext: Context? = null,
+        contextWrapper: MutableContextWrapper? = null,
     ) {
         if (mountState.isDisposed || mountState.webView == null) return
         val evictedList = mutableListOf<CachedPanelEntry>()
         synchronized(lock) {
             runCatching {
                 (container.parent as? ViewGroup)?.removeView(container)
+            }
+            // 离屏复归 applicationContext，彻底杜绝全局缓存持有 Activity 引用泄漏
+            runCatching {
+                val safeAppCtx = appContext?.applicationContext ?: contextWrapper?.applicationContext
+                if (safeAppCtx != null) {
+                    contextWrapper?.baseContext = safeAppCtx
+                }
             }
             val previous = map.put(
                 key,
@@ -1207,6 +1072,7 @@ internal object DetachedPanelWebViewCache {
                     mountState = mountState,
                     snapshotKey = snapshotKey,
                     appContext = appContext,
+                    contextWrapper = contextWrapper,
                 ),
             )
             if (previous != null && previous.container !== container) {
@@ -1230,6 +1096,11 @@ internal object DetachedPanelWebViewCache {
                     )
                 }
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    mountState.webView?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
+                }
+            }
             runCatching { mountState.webView?.onPause() }
             while (map.size > effectiveMaxDetached()) {
                 val it = map.entries.iterator()
@@ -1242,6 +1113,7 @@ internal object DetachedPanelWebViewCache {
             }
         }
         evictedList.forEach { old ->
+            ActivePanelWebViewPool.release(old.key)
             runCatching {
                 (old.container.parent as? ViewGroup)?.removeView(old.container)
                 old.mountState.releaseAfterDehydrate(old.appContext, old.snapshotKey)
@@ -1268,6 +1140,9 @@ internal object DetachedPanelWebViewCache {
             all
         }
         if (removedList.isEmpty()) return
+        removedList.forEach { removed ->
+            ActivePanelWebViewPool.release(removed.key)
+        }
         Handler(Looper.getMainLooper()).post {
             removedList.forEach { removed ->
                 runCatching {
@@ -1653,7 +1528,7 @@ internal object PanelClassificationCache {
  *  - 超过此高度的面板本来就已经启用内部滚动（`isCappedScrollable = true`），
  *    多给的那部分高度用户根本看不到，纯属浪费。
  */
-internal const val MAX_PANEL_TEXTURE_PX = 2048
+internal const val MAX_PANEL_TEXTURE_PX = 3600
 
 /** 无上限模式下的防整数溢出护栏（dp）：允许超长面板完整展开且点击后自由加长，不截断内部滚动。 */
 internal const val UNBOUNDED_PANEL_MAX_HEIGHT_DP = 100_000
@@ -1795,23 +1670,41 @@ fun MessageHtmlBlock(
         displaySetting.enableWebViewOffscreenPause,
         displaySetting.enableWebViewScrollDefer,
         displaySetting.enableWebViewImageDownsample,
+        displaySetting.enableWebViewWarmPool,
     ) {
         DetachedPanelWebViewCache.offscreenPauseEnabled = displaySetting.enableWebViewOffscreenPause
         TavernPanelLoadScheduler.scrollDeferEnabled = displaySetting.enableWebViewScrollDefer
         TavernResourceRoute.downsampleLargeImages = displaySetting.enableWebViewImageDownsample
+        WarmWebViewPool.enabled = displaySetting.enableWebViewWarmPool
+        if (!displaySetting.enableWebViewWarmPool) {
+            WarmWebViewPool.drain()
+        }
     }
     val useBoundedWebViewPool = true
     val useHibernatePool = perfEnabled && perfMode == WebViewPerfMode.HIBERNATE_POOL
     val useLiveQuiescent = !perfEnabled || perfMode == WebViewPerfMode.LIVE_QUIESCENT
     val useHistoricalSnapshot = perfEnabled && perfMode == WebViewPerfMode.HISTORICAL_SNAPSHOT_IMAGE
     val totalMemBytes = remember(context) { ActivePanelWebViewPool.detectDeviceTotalMemBytes(context) }
-    val maxActivePoolSize = remember(totalMemBytes, perfEnabled, perfMode, displaySetting.webViewMaxActiveOverride) {
-        ActivePanelWebViewPool.resolveEffectiveMaxActive(
+    val maxActivePoolSize = remember(
+        totalMemBytes,
+        perfEnabled,
+        perfMode,
+        displaySetting.webViewMaxActiveOverride,
+        displaySetting.enableWebViewWarmPool,
+    ) {
+        val baseCap = ActivePanelWebViewPool.resolveEffectiveMaxActive(
             totalMemBytes = totalMemBytes,
             perfEnabled = perfEnabled,
             perfMode = perfMode,
             userOverride = displaySetting.webViewMaxActiveOverride,
         )
+        if (displaySetting.webViewMaxActiveOverride <= 0 &&
+            (displaySetting.enableWebViewWarmPool || Android17MemoryGuard.isBudgetDowngraded)
+        ) {
+            Android17MemoryGuard.applyLowMemoryScale(baseCap, Android17MemoryGuard.isBudgetDowngraded)
+        } else {
+            baseCap
+        }
     }
     // 离屏保活上限跟随内存分级：至少 3，最多 6，且不超过活跃池本身。
     // 否则滑出屏幕的面板会被立刻挤出，滚回来只能看到"已自动休眠"。
@@ -2043,7 +1936,7 @@ fun MessageHtmlBlock(
 
     val shouldPreferSnapshot = hasUsableSnapshot && (
         contentSnapshotUsable ||
-            (panelClass == PanelClass.STATIC) ||
+            (panelClass == PanelClass.STATIC && isHistoricalFloor) ||
             (panelClass == PanelClass.ANIMATED && isHistoricalFloor && !userWokenUp) ||
             (useHistoricalSnapshot && isHistoricalFloor) ||
             canFreezeInteractiveHistorical ||
@@ -2147,6 +2040,7 @@ fun MessageHtmlBlock(
                 key = effectiveQueueKey,
                 maxActive = maxActivePoolSize,
                 priority = basePoolPriority,
+                staticYield = (panelClass == PanelClass.STATIC),
             )
         }
         slotGranted = true
@@ -2161,11 +2055,17 @@ fun MessageHtmlBlock(
         }
     }
 
-    DisposableEffect(effectiveQueueKey, useBoundedWebViewPool) {
+    DisposableEffect(effectiveQueueKey, useBoundedWebViewPool, isHistoricalFloor) {
         onDispose {
             TavernPanelLoadScheduler.cancel(effectiveQueueKey)
             if (useBoundedWebViewPool) {
-                ActivePanelWebViewPool.release(effectiveQueueKey)
+                if (!isHistoricalFloor && !mountState.isDisposed) {
+                    // 最近 ≤5 条助手消息保活窗口内：滑出视口不移出活跃池，仅降级为 ADJACENT_OFFSCREEN，
+                    // 与 DetachedPanelWebViewCache 统一受全局上限 K 约束，彻底根治双池分裂。
+                    ActivePanelWebViewPool.updatePriority(effectiveQueueKey, PanelPoolPriority.ADJACENT_OFFSCREEN)
+                } else {
+                    ActivePanelWebViewPool.release(effectiveQueueKey)
+                }
             }
         }
     }
@@ -2247,7 +2147,8 @@ fun MessageHtmlBlock(
         }
     }
 
-    if (localCrashCount > MAX_PANEL_CRASH_REBUILDS) {
+    val isQuarantined = PanelCrashQuarantine.isQuarantined(effectiveQueueKey)
+    if (isQuarantined || localCrashCount > MAX_PANEL_CRASH_REBUILDS) {
         Column(
             modifier = modifier
                 .fillMaxWidth()
@@ -2255,11 +2156,20 @@ fun MessageHtmlBlock(
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             Text(
-                text = "面板「$panelTitle」渲染器连续异常退出（已自动重试 $MAX_PANEL_CRASH_REBUILDS 次）",
+                text = if (isQuarantined) {
+                    "面板「$panelTitle」在 60 秒内连续触发渲染器崩溃，已自动熔断隔离以保护当前对话"
+                } else {
+                    "面板「$panelTitle」渲染器连续异常退出（已自动重试 $MAX_PANEL_CRASH_REBUILDS 次）"
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
-            TextButton(onClick = { localCrashCount = 0 }) {
+            TextButton(
+                onClick = {
+                    PanelCrashQuarantine.clearQuarantine(effectiveQueueKey)
+                    localCrashCount = 0
+                },
+            ) {
                 Text("手动重新加载面板")
             }
         }
@@ -2449,15 +2359,62 @@ fun MessageHtmlBlock(
 
         if (slotGranted && !isHibernated) {
             key(effectiveQueueKey) {
-                AndroidView(
+                var reattachMaskVisible by remember(effectiveQueueKey) { mutableStateOf(false) }
+                val reattachMaskSnapshot = (snapshotEntry?.takeIf { it.ready }) ?: contentSnapshot?.takeIf { it.ready }
+                val slotHeightDp = if (isPanelVisiblyReady) {
+                    boundedHeightDp.coerceAtLeast(1)
+                } else {
+                    1
+                }
+                val detachAndParkContainer: (FrameLayout) -> Unit = { container ->
+                    val ownerState = (container as? PanelScrollBridge)?.ownerState ?: mountState
+                    val freezeKey = if (isInteractiveClass) snapshotCompositeKey else null
+                    val appCtx = context.applicationContext
+                    TavernPanelLoadScheduler.markDone(effectiveQueueKey)
+                    if (useBoundedWebViewPool && !isInActivePool) {
+                        DetachedPanelWebViewCache.evictAndDestroy(effectiveQueueKey)
+                        ownerState.releaseAfterDehydrate(appCtx, freezeKey)
+                    } else if (ownerState.mounted && !ownerState.isDisposed) {
+                        if (freezeKey != null) {
+                            runCatching {
+                                ownerState.webView?.evaluateJavascript(
+                                    "window.__rikkaDehydratePanel?window.__rikkaDehydratePanel():''"
+                                ) { raw ->
+                                    if (!raw.isNullOrBlank() && raw != "null" && raw != "\"\"") {
+                                        panelDehydrateScope.launch {
+                                            PanelFrozenStateStore.parseDehydratePayload(raw)?.let { (stateJson, exportedHtml) ->
+                                                PanelFrozenStateStore.save(appCtx, freezeKey, stateJson, exportedHtml)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        DetachedPanelWebViewCache.parkContainer(
+                            key = effectiveQueueKey,
+                            container = container,
+                            mountState = ownerState,
+                            snapshotKey = freezeKey,
+                            appContext = appCtx,
+                            contextWrapper = ownerState.contextWrapper,
+                        )
+                    } else {
+                        ownerState.release()
+                    }
+                }
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (isPanelVisiblyReady) boundedHeightDp.dp else 0.dp),
+                        .height(slotHeightDp.dp)
+                        .clip(RectangleShape),
+                ) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
                         TavernRuntimeManager.ensureContext(ctx)
                         TavernRuntimeManager.ensureStarted(ctx)
                         // 优先从离屏保活池取回已渲染好的容器，杜绝切换页面或切换方案时重新创建 WebView
-                        val cachedEntry = DetachedPanelWebViewCache.takeContainer(effectiveQueueKey)
+                        val cachedEntry = DetachedPanelWebViewCache.takeContainer(effectiveQueueKey, ctx)
                         if (cachedEntry != null) {
                             // ① 先认领：容器里的 PanelBridge 绑定的是 cachedEntry.mountState，
                             //    组合必须观察同一个实例，否则永远看不到 mounted / renderReady。
@@ -2469,6 +2426,29 @@ fun MessageHtmlBlock(
                                         "cached=${System.identityHashCode(cachedEntry.mountState)}",
                                 )
                                 mountStateRef = cachedEntry.mountState
+                            }
+                            // 瞬时快照掩蔽：吸收 Detach->Attach 1~3 帧 GPU 瓦片重建短闪（OnDraw + 80ms 超时竞态淡出）
+                            if (reattachMaskSnapshot != null) {
+                                reattachMaskVisible = true
+                                val dismissed = AtomicBoolean(false)
+                                val dismissMask = {
+                                    if (dismissed.compareAndSet(false, true)) {
+                                        handler.post { reattachMaskVisible = false }
+                                    }
+                                }
+                                val wvForDraw = cachedEntry.mountState.webView
+                                if (wvForDraw != null) {
+                                    val listener = object : ViewTreeObserver.OnDrawListener {
+                                        override fun onDraw() {
+                                            dismissMask()
+                                            handler.post {
+                                                runCatching { wvForDraw.viewTreeObserver.removeOnDrawListener(this) }
+                                            }
+                                        }
+                                    }
+                                    runCatching { wvForDraw.viewTreeObserver.addOnDrawListener(listener) }
+                                }
+                                handler.postDelayed({ dismissMask() }, 80L)
                             }
                             val frozenForCached = frozenExportHtml
                             if (frozenForCached != null) {
@@ -2497,7 +2477,12 @@ fun MessageHtmlBlock(
                         }
 
                         val rendererGoneHandled = AtomicBoolean(false)
-                        val webView = WebView(ctx).apply {
+                        val warmAcquired = WarmWebViewPool.acquireOrCreate(ctx)
+                        mountState.contextWrapper = warmAcquired.contextWrapper
+                        val webView = warmAcquired.webView.apply {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                runCatching { setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true) }
+                            }
                             setBackgroundColor(Color.TRANSPARENT)
                             settings.javaScriptEnabled = true
                             settings.domStorageEnabled = true
@@ -2660,6 +2645,9 @@ fun MessageHtmlBlock(
                                         detail?.rendererPriorityAtExit() ?: -1
                                     } else -1
                                     ActivePanelWebViewPool.recordRenderProcessGone(messageKey, didCrash, priority)
+                                    if (didCrash) {
+                                        PanelCrashQuarantine.recordCrash(effectiveQueueKey)
+                                    }
                                     DetachedPanelWebViewCache.evictAndDestroy(effectiveQueueKey)
                                     mountState.onRendererGone()
                                     TavernPanelLoadScheduler.markDone(effectiveQueueKey)
@@ -2754,6 +2742,9 @@ fun MessageHtmlBlock(
                             mountState.entryFile = entryFile
                             loadUrl(TavernRuntimeManager.BASE_URL + entryFile)
                         }
+                        if (displaySetting.enableWebViewWarmPool) {
+                            WarmWebViewPool.scheduleWarmUp(ctx)
+                        }
                         PanelScrollBridge(ctx).apply {
                             // 这个容器里的 WebView 真正归属哪份 PanelMountState（onRelease 要用）
                             ownerState = mountState
@@ -2811,45 +2802,22 @@ fun MessageHtmlBlock(
                             mountState.submit(html, foregroundHex, messageKey, screenHeightDp)
                         }
                     },
+                    // 严禁传非空 onReset：factory 直接返回 PanelScrollBridge 而非外层固定槽位，
+                    // 若传 onReset 会触发 Compose 复用已掏空的 AndroidViewHolder 且不再调 factory，
+                    // 导致滚回屏幕时面板彻底空白（真机日志已定位）。只留 onRelease 确保滚回必走 factory -> takeContainer。
                     onRelease = { container ->
-                        // 容器真正的归属状态：组合里的 mountState 可能是一个从未挂过 WebView 的占位实例，
-                        // 用它判断会把"其实已经挂载好"的容器当成未挂载，直接丢弃。
-                        val ownerState = (container as? PanelScrollBridge)?.ownerState ?: mountState
-                        val freezeKey = if (isInteractiveClass) snapshotCompositeKey else null
-                        val appCtx = context.applicationContext
-                        TavernPanelLoadScheduler.markDone(effectiveQueueKey)
-                        if (useBoundedWebViewPool && !isInActivePool) {
-                            // 16-slot 驱逐：先异步脱水落盘（带 250ms 主线程超时护栏），再安全销毁 WebView，消除竞态
-                            DetachedPanelWebViewCache.evictAndDestroy(effectiveQueueKey)
-                            ownerState.releaseAfterDehydrate(appCtx, freezeKey)
-                        } else if (ownerState.mounted && !ownerState.isDisposed) {
-                            if (freezeKey != null) {
-                                runCatching {
-                                    ownerState.webView?.evaluateJavascript(
-                                        "window.__rikkaDehydratePanel?window.__rikkaDehydratePanel():''"
-                                    ) { raw ->
-                                        if (!raw.isNullOrBlank() && raw != "null" && raw != "\"\"") {
-                                            panelDehydrateScope.launch {
-                                                PanelFrozenStateStore.parseDehydratePayload(raw)?.let { (stateJson, exportedHtml) ->
-                                                    PanelFrozenStateStore.save(appCtx, freezeKey, stateJson, exportedHtml)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            DetachedPanelWebViewCache.parkContainer(
-                                key = effectiveQueueKey,
-                                container = container,
-                                mountState = ownerState,
-                                snapshotKey = freezeKey,
-                                appContext = appCtx,
-                            )
-                        } else {
-                            ownerState.release()
-                        }
+                        detachAndParkContainer(container)
                     },
                 )
+                if (reattachMaskVisible && reattachMaskSnapshot != null && isPanelVisiblyReady) {
+                    Image(
+                        bitmap = reattachMaskSnapshot.imageBitmap,
+                        contentDescription = null,
+                        contentScale = ContentScale.FillWidth,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                }
                 // 只有真正需要时才显示底部状态行：加载中 / 超时 / 出错。
                 // 面板健康（renderReady 且无错误）时不显示任何按钮，避免"明明已渲染完却挂着重载"的误判。
                 // 只有「确实还在加载」或「确实超时」才显示状态行。
@@ -3018,6 +2986,7 @@ internal fun StTextContent(
                     MarkdownBlock(
                         content = preview,
                         onClickCitation = onClickCitation,
+                        loading = true,
                     )
                 } else {
                     PanelStreamingPlaceholderCard(panelTitle = extractPanelDisplayName(content, 0))
@@ -3025,15 +2994,11 @@ internal fun StTextContent(
             }
             return
         }
-        MarkdownBlock(content = content, modifier = modifier, onClickCitation = onClickCitation)
+        MarkdownBlock(content = content, modifier = modifier, onClickCitation = onClickCitation, loading = true)
         return
     }
     if (panelCandidate) {
-        val useSharedMessageHost = LocalSettings.current.displaySetting.enableSharedMessageWebViewHost
-        val pieces = remember(html, useSharedMessageHost) {
-            val raw = splitMixedMessagePieces(html)
-            if (useSharedMessageHost) coalesceMultiPanelPieces(raw) else raw
-        }
+        val pieces = remember(html) { splitMixedMessagePieces(html) }
         Column(
             modifier = modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -3098,6 +3063,10 @@ internal object PanelSnapshotStore {
     private const val MAX_SNAPSHOT_WIDTH = 1080
     private const val MAX_SNAPSHOT_HEIGHT = 3072
     private val memoryMap = java.util.LinkedHashMap<String, SnapshotEntry>(16, 0.75f, true)
+
+    fun clearMemory() {
+        synchronized(memoryMap) { memoryMap.clear() }
+    }
 
     fun memoryCount(): Int = synchronized(memoryMap) { memoryMap.size }
 
@@ -3729,6 +3698,7 @@ internal enum class PanelUpdateAction {
 /** 面板挂载状态（WebView 页面就绪后注入 HTML；`mountedHtml` 使用 Compose `mutableStateOf` 响应式状态）。 */
 internal class PanelMountState {
     @Volatile var entryFile: String = "panel.html"
+    @Volatile var contextWrapper: MutableContextWrapper? = null
     // ── 宿主回调：由"当前存活的组合"通过 DisposableEffect 注册 ──
     @Volatile var heightSink: ((Int) -> Unit)? = null
     @Volatile var heightGetter: (() -> Int)? = null

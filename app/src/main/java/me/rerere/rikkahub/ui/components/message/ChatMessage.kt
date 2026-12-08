@@ -135,6 +135,7 @@ fun ChatMessage(
     assistant: Assistant? = null,
     extraModeInjectionIds: Set<Uuid> = emptySet(),
     lastMessage: Boolean = false,
+    isHistoricalFloor: Boolean? = null,
     messageDepth: Int? = null,
     messageIndex: Int = 0,
     onFork: () -> Unit,
@@ -211,7 +212,7 @@ fun ChatMessage(
                 onToolAnswer = onToolAnswer,
                 onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
                 messageDepth = messageDepth ?: if (lastMessage) 0 else null,
-                isHistoricalFloor = !lastMessage,
+                isHistoricalFloor = isHistoricalFloor ?: !lastMessage,
             )
 
             message.translation?.let { translation ->
@@ -448,7 +449,9 @@ private fun MessagePartsBlock(
 
             is MessagePartBlock.ContentBlock -> key(block.index) {
                 when (val part = block.part) {
-                    is UIMessagePart.Text -> {
+                    is UIMessagePart.Text -> if (shouldBufferAssistantStreaming(role, loading)) {
+                        StreamingReceiveContainerCard(rawText = part.text)
+                    } else {
                         // [v222 R4/R6] 只改「气泡容器层」：样式三选一（默认/毛玻璃/纯色）+ 磨砂玻璃 +
                         // 助手气泡贴合内容 + 分段多气泡。
                         // 红线：不碰 StTextContent / MessageHtmlBlock 内部渲染、尺寸换算与滚动行为
@@ -462,10 +465,14 @@ private fun MessagePartsBlock(
                         // 本文件不再自行算 useStyledBubble（两处判据曾不一致 -> 真机缺陷）。
                         // R6-②：分段显示为多个气泡。只在「数据 -> 气泡」边界拆，
                         // 且**面板消息（HTML）永不参与拆分**（用与 StTextContent 同一个判据）。
+                        val partIsRawHtmlPanel = remember(part.text) {
+                            shouldRenderAsHtmlPanel(part.text)
+                        }
                         val segments = if (
+                            !loading &&
                             role == MessageRole.ASSISTANT &&
                             msgStyle.splitSegmentsAsBubbles &&
-                            !shouldRenderAsHtmlPanel(part.text)
+                            !partIsRawHtmlPanel
                         ) {
                             splitAssistantSegments(part.text)
                         } else {
@@ -499,6 +506,7 @@ private fun MessagePartsBlock(
                                         depth = messageDepth,
                                         userName = activeUserName,
                                         conversationId = TavernRuntimeManager.activeConversationId,
+                                        loading = loading,
                                     )
                                     val segRendered = regexResult.text
                                     val segIsPanelHtml = remember(segRendered) {
@@ -877,6 +885,82 @@ private fun MessagePartsBlock(
                 }
             ) {
                 Text(stringResource(R.string.citations_count, annotations.size))
+            }
+        }
+    }
+}
+
+
+internal fun shouldBufferAssistantStreaming(role: MessageRole, loading: Boolean): Boolean =
+    role == MessageRole.ASSISTANT && loading
+
+internal fun formatStreamingBufferPreview(rawText: String, maxPreviewChars: Int = 4000): String {
+    if (rawText.length <= maxPreviewChars) return rawText
+    return "…（前略 ${rawText.length - maxPreviewChars} 字）\n" + rawText.takeLast(maxPreviewChars)
+}
+
+@Composable
+private fun StreamingReceiveContainerCard(
+    rawText: String,
+    modifier: Modifier = Modifier,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val statusText = if (rawText.isEmpty()) {
+        "正在等待回复进入容器…"
+    } else {
+        "正在接收回复到容器中…（已接收 ${rawText.length} 字）"
+    }
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(14.dp),
+                    strokeWidth = 1.8.dp,
+                )
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (rawText.isNotEmpty()) {
+                    TextButton(
+                        onClick = { expanded = !expanded },
+                    ) {
+                        Text(
+                            text = if (expanded) "收起原文" else "查看原文",
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                }
+            }
+            if (expanded && rawText.isNotEmpty()) {
+                val preview = remember(rawText) { formatStreamingBufferPreview(rawText) }
+                Text(
+                    text = preview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp),
+                )
             }
         }
     }

@@ -58,6 +58,7 @@ internal object SpresetStreamEngine {
         var textStarted = false
         var textEnded = false
         var finishSeen = false
+        var lastOutputEvalMs = 0L
         val toolCalls = LinkedHashMap<String, MutableToolCall>()
         val cachedToolChunks = mutableListOf<StreamChunk>()
 
@@ -187,6 +188,11 @@ internal object SpresetStreamEngine {
                         is StreamChunk.TextDelta -> {
                             if (outputRuntimeOk) {
                                 rawBuffer.append(chunk.text)
+                                val nowMs = System.nanoTime() / 1_000_000L
+                                if (lastOutputEvalMs != 0L && nowMs - lastOutputEvalMs < 200L) {
+                                    return@collect
+                                }
+                                lastOutputEvalMs = nowMs
                                 val argsJson = buildJsonObject {
                                     put("buffer", rawBuffer.toString())
                                     put("final", false)

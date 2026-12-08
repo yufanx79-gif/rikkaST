@@ -90,29 +90,6 @@ fun WebViewPerfReductionCard(
         title = { Text("WebView 渲染与性能降低设置") },
     ) {
         item(
-            headlineContent = { Text("webview面板呈现方案") },
-            supportingContent = {
-                Text(
-                    if (displaySetting.enableSharedMessageWebViewHost) {
-                        "已开启：将单条助手消息内的多面板合并至 1 个共享 WebView 宿主（受 2048px 安全高度保护防屏闪，超长自动内部滚动）。"
-                    } else {
-                        "已关闭：使用原有方案，每个 HTML 面板独立创建 WebView 渲染（受 2048px 安全高度保护防屏闪）。"
-                    }
-                )
-            },
-            trailingContent = {
-                Switch(
-                    checked = displaySetting.enableSharedMessageWebViewHost,
-                    onCheckedChange = { enabled ->
-                        onUpdateDisplaySetting(
-                            displaySetting.copy(enableSharedMessageWebViewHost = enabled)
-                        )
-                    },
-                )
-            },
-        )
-
-        item(
             headlineContent = { Text("性能降低开关") },
             supportingContent = {
                 Text("基础安全预算（首屏懒加载、活跃 WebView 数量上限、离屏暂停、快照内存上限）始终生效；这里选择历史楼层的额外降载方案。")
@@ -206,6 +183,26 @@ fun WebViewPerfReductionCard(
                     onCheckedChange = { enabled ->
                         onUpdateDisplaySetting(displaySetting.copy(enableWebViewImageDownsample = enabled))
                         me.rerere.rikkahub.data.st.runtime.TavernResourceRoute.downsampleLargeImages = enabled
+                    },
+                )
+            },
+        )
+
+        item(
+            headlineContent = { Text("WebView 温池预热与 A17 内存护栏（实验）") },
+            supportingContent = {
+                Text("开启后预热 1–2 个纯净空载 WebView 加速第 6 条起历史面板点击唤醒，并在检测到系统内存限额强杀后自动下调活体上限 30%；关闭时零常驻底噪。")
+            },
+            trailingContent = {
+                Switch(
+                    checked = displaySetting.enableWebViewWarmPool,
+                    onCheckedChange = { enabled ->
+                        onUpdateDisplaySetting(displaySetting.copy(enableWebViewWarmPool = enabled))
+                        me.rerere.rikkahub.ui.components.message.WarmWebViewPool.enabled = enabled
+                        if (!enabled) {
+                            me.rerere.rikkahub.ui.components.message.WarmWebViewPool.drain()
+                            me.rerere.rikkahub.ui.components.message.Android17MemoryGuard.resetDowngrade()
+                        }
                     },
                 )
             },

@@ -983,6 +983,11 @@ fun GroupChatPage(groupId: String) {
                         Text(speaker.name, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
                     }
                 }
+                val groupAssistantRanks = remember(messageNodes) {
+                    me.rerere.rikkahub.ui.components.message.PanelKeepAlivePolicy.computeAssistantRecencyRanks(
+                        messageNodes.map { it.currentMessage.role },
+                    )
+                }
                 ChatMessage(
                     node = node,
                     assistant = speaker ?: members.firstOrNull(),
@@ -990,6 +995,9 @@ fun GroupChatPage(groupId: String) {
                     model = null,
                     loading = (isGenerating || queueStatus.contains("正在")) && index >= messageNodes.lastIndex - 2,
                     lastMessage = index == messageNodes.lastIndex,
+                    isHistoricalFloor = !me.rerere.rikkahub.ui.components.message.PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(
+                        groupAssistantRanks.getOrElse(index) { -1 },
+                    ),
                     messageDepth = (messageNodes.lastIndex - index).coerceAtLeast(0),
                     onRegenerate = {
                         val target = node.messages[node.selectIndex]

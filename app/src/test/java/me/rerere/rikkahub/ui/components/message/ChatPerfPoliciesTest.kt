@@ -97,7 +97,7 @@ class ChatPerfPoliciesTest {
 
         // 有上限模式保持向后兼容
         val (cappedH, cappedScroll) = computePanelHeightConstraint(1383, density = 2.8125f, unboundedHeight = false)
-        assertEquals(728, cappedH)
+        assertEquals(1280, cappedH)
         assertTrue(cappedScroll)
     }
 

@@ -1335,8 +1335,6 @@ data class DisplaySetting(
     val activeLocalEmbeddingModelId: String = "bge-small-zh-v1.5-int8",
     val localEmbeddingCustomUrl: String = "",
     val voiceModeListenWhileReplying: Boolean = false,
-    /** webview面板呈现方案：true = 单条助手消息多面板合并到 1 个共享 WebView 宿主（默认开）；false = 原独立多 WebView 方案。 */
-    val enableSharedMessageWebViewHost: Boolean = true,
     val enableWebViewPerfReduction: Boolean = false,
     val webViewPerfMode: WebViewPerfMode = WebViewPerfMode.HIBERNATE_POOL,
     /** 0 = 自动按设备内存分级（<=6GB:4, 8GB:8, >=12GB:16）；1..16 = 手动覆盖活跃 WebView 上限。 */
@@ -1349,6 +1347,8 @@ data class DisplaySetting(
     val enableWebViewGpuReduction: Boolean = false,
     /** 阶段 6.4：大图降采样（限制超大静态立绘解码宽度，默认关闭）。 */
     val enableWebViewImageDownsample: Boolean = false,
+    /** 方案二（实验）：纯净 WebView 预热温池（1~2 个空壳）与 Android 17 内存退出自适应降档，默认关闭。 */
+    val enableWebViewWarmPool: Boolean = false,
     val resourceNetworkMode: ResourceFetchMode = ResourceFetchMode.AUTO,
 )
 
