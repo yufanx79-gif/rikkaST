@@ -1,0 +1,3372 @@
+From 54733d7ba87d4adf91d6d2fce67c19b49b0e4467 Mon Sep 17 00:00:00 2001
+From: yufanx79-gif <290942438+yufanx79-gif@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 04:30:01 +0000
+Subject: [PATCH] =?UTF-8?q?feat(webview):=20=E5=A4=9A=E7=8B=AC=E7=AB=8B=20?=
+ =?UTF-8?q?WebView=20=E9=9D=A2=E6=9D=BF=205=20=E6=A5=BC=E5=8F=8C=E7=BA=A6?=
+ =?UTF-8?q?=E6=9D=9F=E4=BF=9D=E6=B4=BB=E3=80=813600px=20=E8=87=AA=E7=84=B6?=
+ =?UTF-8?q?=E5=B1=95=E5=BC=80=E3=80=81=E6=B5=81=E5=BC=8F=E9=98=B2=E7=88=86?=
+ =?UTF-8?q?=E4=B8=8E=E6=8A=97=E6=88=AA=E6=96=AD=20200=20JSON=20=E5=85=BC?=
+ =?UTF-8?q?=E5=AE=B9?=
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+---
+ .../providers/google/GoogleProvider.kt        |  31 +-
+ .../providers/openai/ChatCompletionsAPI.kt    |  26 +-
+ .../me/rerere/ai/ui/StreamChunkHandler.kt     |  31 +-
+ .../java/me/rerere/rikkahub/RikkaHubApp.kt    |  34 +
+ .../rerere/rikkahub/data/ai/GenerationLoop.kt |  69 +-
+ .../rikkahub/data/ai/StreamDeltaBatcher.kt    | 111 +++
+ .../data/datastore/PreferencesStore.kt        |   4 +-
+ .../data/st/preset/SpresetStreamEngine.kt     | 638 +++++++++---------
+ .../ui/components/message/ChatMessage.kt      |  90 ++-
+ .../message/ChatMessageReasoning.kt           |  43 +-
+ .../ui/components/message/ChatPerfPolicies.kt |   9 +-
+ .../ui/components/message/MessageHtmlBlock.kt | 456 ++++++-------
+ .../message/PanelKeepAlivePolicy.kt           | 182 +++++
+ .../ui/components/message/StRegexedText.kt    |  37 +-
+ .../ui/components/message/WarmWebViewPool.kt  | 167 +++++
+ .../ui/components/richtext/Markdown.kt        |  30 +-
+ .../ui/components/richtext/MarkdownNew.kt     |  23 +-
+ .../rerere/rikkahub/ui/pages/chat/ChatList.kt |   9 +
+ .../rikkahub/ui/pages/chat/GroupChatPage.kt   |   8 +
+ .../components/WebViewPerfReductionCard.kt    |  43 +-
+ .../data/ai/StreamingMemoryGuardTest.kt       | 114 ++++
+ .../message/ChatPerfPoliciesTest.kt           |   2 +-
+ .../message/MultiPanelSharedHostTest.kt       |  95 ---
+ .../message/PanelKeepAlivePolicyTest.kt       | 157 +++++
+ .../2026-12-07-multi-webview-keepalive.md     |  42 ++
+ 25 files changed, 1689 insertions(+), 762 deletions(-)
+ create mode 100644 app/src/main/java/me/rerere/rikkahub/data/ai/StreamDeltaBatcher.kt
+ create mode 100644 app/src/main/java/me/rerere/rikkahub/ui/components/message/PanelKeepAlivePolicy.kt
+ create mode 100644 app/src/main/java/me/rerere/rikkahub/ui/components/message/WarmWebViewPool.kt
+ create mode 100644 app/src/test/java/me/rerere/rikkahub/data/ai/StreamingMemoryGuardTest.kt
+ delete mode 100644 app/src/test/java/me/rerere/rikkahub/ui/components/message/MultiPanelSharedHostTest.kt
+ create mode 100644 app/src/test/java/me/rerere/rikkahub/ui/components/message/PanelKeepAlivePolicyTest.kt
+ create mode 100644 docs/superpowers/plans/2026-12-07-multi-webview-keepalive.md
+
+diff --git a/ai/src/main/java/me/rerere/ai/provider/providers/google/GoogleProvider.kt b/ai/src/main/java/me/rerere/ai/provider/providers/google/GoogleProvider.kt
+index b8b3bfa..17eb67f 100644
+--- a/ai/src/main/java/me/rerere/ai/provider/providers/google/GoogleProvider.kt
++++ b/ai/src/main/java/me/rerere/ai/provider/providers/google/GoogleProvider.kt
+@@ -310,17 +310,30 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
+                 t?.printStackTrace()
+                 println("[onFailure] 发生错误: ${t?.message}")
+ 
++                var handledNonStreamSuccess = false
+                 try {
+                     if (t == null && response != null) {
+                         val bodyStr = response.body.stringSafe()
+                         if (!bodyStr.isNullOrEmpty()) {
+                             val bodyElement = json.parseToJsonElement(bodyStr)
+-                            println(bodyElement)
+-                            if (bodyElement is JsonObject) {
+-                                exception = Exception(
+-                                    bodyElement["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
+-                                        ?: "unknown"
+-                                )
++                            if (response.isSuccessful &&
++                                bodyElement is JsonObject &&
++                                bodyElement["candidates"] != null &&
++                                bodyElement["error"] == null
++                            ) {
++                                Log.i(TAG, "onFailure: received 200 JSON non-stream Gemini reply, decoding directly")
++                                val decoded = decoder.accept(SseEvent(id = null, event = null, data = bodyStr))
++                                sendChunks(decoded.chunks)
++                                sendChunks(decoder.onClosed())
++                                handledNonStreamSuccess = true
++                            } else {
++                                println(bodyElement)
++                                if (bodyElement is JsonObject) {
++                                    exception = Exception(
++                                        bodyElement["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
++                                            ?: "unknown"
++                                    )
++                                }
+                             }
+                         } else {
+                             exception = Exception("Unknown error: ${response.code}")
+@@ -330,7 +343,11 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
+                     e.printStackTrace()
+                     exception = e
+                 } finally {
+-                    close(exception ?: Exception("Stream failed"))
++                    if (handledNonStreamSuccess) {
++                        close()
++                    } else {
++                        close(exception ?: Exception("Stream failed"))
++                    }
+                 }
+             }
+ 
+diff --git a/ai/src/main/java/me/rerere/ai/provider/providers/openai/ChatCompletionsAPI.kt b/ai/src/main/java/me/rerere/ai/provider/providers/openai/ChatCompletionsAPI.kt
+index 77f266e..b979a9a 100644
+--- a/ai/src/main/java/me/rerere/ai/provider/providers/openai/ChatCompletionsAPI.kt
++++ b/ai/src/main/java/me/rerere/ai/provider/providers/openai/ChatCompletionsAPI.kt
+@@ -197,19 +197,37 @@ class ChatCompletionsAPI(
+                 println("[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response")
+ 
+                 val bodyRaw = response?.body?.stringSafe()
++                var handledNonStreamSuccess = false
+                 try {
+                     if (!bodyRaw.isNullOrBlank()) {
+                         val bodyElement = Json.parseToJsonElement(bodyRaw)
+-                        println(bodyElement)
+-                        exception = bodyElement.parseErrorDetail()
+-                        Log.i(TAG, "onFailure: $exception")
++                        if (response?.isSuccessful == true &&
++                            bodyElement is JsonObject &&
++                            bodyElement["choices"] != null &&
++                            bodyElement["error"] == null
++                        ) {
++                            // 兼容抗截断等上游反代：对 stream=true 请求返回 200 OK + application/json 完整整包
++                            Log.i(TAG, "onFailure: received 200 JSON non-stream reply, decoding directly")
++                            val decoded = decoder.accept(SseEvent(id = null, event = null, data = bodyRaw))
++                            sendChunks(decoded.chunks)
++                            sendChunks(decoder.onClosed())
++                            handledNonStreamSuccess = true
++                        } else {
++                            println(bodyElement)
++                            exception = bodyElement.parseErrorDetail()
++                            Log.i(TAG, "onFailure: $exception")
++                        }
+                     }
+                 } catch (e: Throwable) {
+                     Log.w(TAG, "onFailure: failed to parse from $bodyRaw")
+                     e.printStackTrace()
+                     exception = e
+                 } finally {
+-                    close(exception)
++                    if (handledNonStreamSuccess) {
++                        close()
++                    } else {
++                        close(exception)
++                    }
+                 }
+             }
+ 
+diff --git a/ai/src/main/java/me/rerere/ai/ui/StreamChunkHandler.kt b/ai/src/main/java/me/rerere/ai/ui/StreamChunkHandler.kt
+index 8f4801b..cb91cf7 100644
+--- a/ai/src/main/java/me/rerere/ai/ui/StreamChunkHandler.kt
++++ b/ai/src/main/java/me/rerere/ai/ui/StreamChunkHandler.kt
+@@ -57,7 +57,9 @@ import kotlin.time.Clock
+ class StreamChunkHandler(private val model: Model? = null) {
+     // Map 的值是对应 part 在当前助手消息 parts 列表中的下标。
+     private val textPartIndexes = mutableMapOf<String, Int>()
++    private val textBuffers = mutableMapOf<String, StringBuilder>()
+     private val reasoningPartIndexes = mutableMapOf<String, Int>()
++    private val reasoningBuffers = mutableMapOf<String, StringBuilder>()
+     private val imagePartIndexes = mutableMapOf<String, Int>()
+     private val serverToolInputBuffers = mutableMapOf<String, StringBuilder>()
+ 
+@@ -75,7 +77,10 @@ class StreamChunkHandler(private val model: Model? = null) {
+             messages
+         }
+         val updatedMessage = append(targetMessages.last(), chunk)
+-        return targetMessages.dropLast(1) + updatedMessage
++        return ArrayList<UIMessage>(targetMessages.size).apply {
++            addAll(targetMessages)
++            set(lastIndex, updatedMessage)
++        }
+     }
+ 
+     private fun append(message: UIMessage, chunk: StreamChunk): UIMessage = with(message) {
+@@ -84,6 +89,7 @@ class StreamChunkHandler(private val model: Model? = null) {
+                 if (chunk.id in textPartIndexes) {
+                     this
+                 } else {
++                    textBuffers[chunk.id] = StringBuilder()
+                     copy(parts = parts + UIMessagePart.Text("", chunk.metadata)).also {
+                         textPartIndexes[chunk.id] = parts.size
+                     }
+@@ -93,16 +99,20 @@ class StreamChunkHandler(private val model: Model? = null) {
+                 val index = textPartIndexes[chunk.id]
+                 // 容忍 Provider 未发送 Start：首次收到 Delta 时直接创建对应 part。
+                 if (index == null || parts.getOrNull(index) !is UIMessagePart.Text) {
+-                    copy(parts = parts + UIMessagePart.Text(chunk.text, chunk.metadata)).also {
++                    val buf = StringBuilder(chunk.text)
++                    textBuffers[chunk.id] = buf
++                    copy(parts = parts + UIMessagePart.Text(buf.toString(), chunk.metadata)).also {
+                         textPartIndexes[chunk.id] = parts.size
+                     }
+                 } else {
+                     copy(parts = parts.toMutableList().apply {
+                         val text = get(index) as UIMessagePart.Text
++                        val buf = textBuffers.getOrPut(chunk.id) { StringBuilder(text.text) }
++                        buf.append(chunk.text)
+                         set(
+                             index,
+                             text.copy(
+-                                text = text.text + chunk.text,
++                                text = buf.toString(),
+                                 metadata = chunk.metadata ?: text.metadata,
+                             )
+                         )
+@@ -110,11 +120,15 @@ class StreamChunkHandler(private val model: Model? = null) {
+                 }
+             }
+ 
+-            is StreamChunk.TextEnd -> this.also { textPartIndexes.remove(chunk.id) }
++            is StreamChunk.TextEnd -> this.also {
++                textPartIndexes.remove(chunk.id)
++                textBuffers.remove(chunk.id)
++            }
+             is StreamChunk.ReasoningStart -> {
+                 if (chunk.id in reasoningPartIndexes) {
+                     this
+                 } else {
++                    reasoningBuffers[chunk.id] = StringBuilder()
+                     copy(parts = parts + UIMessagePart.Reasoning(
+                         reasoning = "",
+                         createdAt = Clock.System.now(),
+@@ -128,8 +142,10 @@ class StreamChunkHandler(private val model: Model? = null) {
+             is StreamChunk.ReasoningDelta -> {
+                 val index = reasoningPartIndexes[chunk.id]
+                 if (index == null || parts.getOrNull(index) !is UIMessagePart.Reasoning) {
++                    val buf = StringBuilder(chunk.text)
++                    reasoningBuffers[chunk.id] = buf
+                     copy(parts = parts + UIMessagePart.Reasoning(
+-                        reasoning = chunk.text,
++                        reasoning = buf.toString(),
+                         createdAt = Clock.System.now(),
+                         finishedAt = null,
+                         metadata = chunk.metadata,
+@@ -138,8 +154,10 @@ class StreamChunkHandler(private val model: Model? = null) {
+                 } else {
+                     copy(parts = parts.toMutableList().apply {
+                         val reasoning = get(index) as UIMessagePart.Reasoning
++                        val buf = reasoningBuffers.getOrPut(chunk.id) { StringBuilder(reasoning.reasoning) }
++                        buf.append(chunk.text)
+                         set(index, reasoning.copy(
+-                            reasoning = reasoning.reasoning + chunk.text,
++                            reasoning = buf.toString(),
+                             metadata = chunk.metadata ?: reasoning.metadata,
+                             reasoningType = chunk.reasoningType,
+                         ))
+@@ -148,6 +166,7 @@ class StreamChunkHandler(private val model: Model? = null) {
+             }
+ 
+             is StreamChunk.ReasoningEnd -> {
++                reasoningBuffers.remove(chunk.id)
+                 val index = reasoningPartIndexes.remove(chunk.id)
+                 if (index == null || parts.getOrNull(index) !is UIMessagePart.Reasoning) {
+                     this
+diff --git a/app/src/main/java/me/rerere/rikkahub/RikkaHubApp.kt b/app/src/main/java/me/rerere/rikkahub/RikkaHubApp.kt
+index f273c63..b2551fe 100644
+--- a/app/src/main/java/me/rerere/rikkahub/RikkaHubApp.kt
++++ b/app/src/main/java/me/rerere/rikkahub/RikkaHubApp.kt
+@@ -153,10 +153,44 @@ class RikkaHubApp : Application() {
+         incrementLaunchCount()
+         // Init tavern runtime variables (ST/JSR/MVU)
+         initTavernRuntime()
++        // 方案二（开关开启时）：冷启动审计 Android 17 MemoryLimiter:AnonSwap / LMK 退出指纹
++        get<AppScope>().launch(Dispatchers.IO) {
++            runCatching {
++                val ds = get<SettingsStore>().settingsFlowRaw.first().displaySetting
++                me.rerere.rikkahub.ui.components.message.WarmWebViewPool.enabled = ds.enableWebViewWarmPool
++                if (ds.enableWebViewWarmPool) {
++                    me.rerere.rikkahub.ui.components.message.Android17MemoryGuard.auditExitReasons(this@RikkaHubApp)
++                }
++            }
++        }
+ 
+         // Composer.setDiagnosticStackTraceMode(ComposeStackTraceMode.Auto)
+     }
+ 
++    override fun onTrimMemory(level: Int) {
++        super.onTrimMemory(level)
++        if (level >= TRIM_MEMORY_RUNNING_MODERATE) {
++            me.rerere.rikkahub.ui.components.message.PanelSnapshotStore.clearMemory()
++            me.rerere.rikkahub.ui.components.message.WarmWebViewPool.drain()
++        }
++        if (level >= TRIM_MEMORY_RUNNING_LOW || level == TRIM_MEMORY_UI_HIDDEN) {
++            me.rerere.rikkahub.ui.components.message.StRegexTextCache.clear()
++            me.rerere.rikkahub.ui.components.richtext.clearMarkdownParseCache()
++            me.rerere.rikkahub.ui.components.richtext.clearJsoupDocumentCache()
++            me.rerere.rikkahub.ui.components.message.DetachedPanelWebViewCache.clearAll()
++        }
++    }
++
++    override fun onLowMemory() {
++        super.onLowMemory()
++        me.rerere.rikkahub.ui.components.message.PanelSnapshotStore.clearMemory()
++        me.rerere.rikkahub.ui.components.message.WarmWebViewPool.drain()
++        me.rerere.rikkahub.ui.components.message.DetachedPanelWebViewCache.clearAll()
++        me.rerere.rikkahub.ui.components.message.StRegexTextCache.clear()
++        me.rerere.rikkahub.ui.components.richtext.clearMarkdownParseCache()
++        me.rerere.rikkahub.ui.components.richtext.clearJsoupDocumentCache()
++    }
++
+     private fun resumeMediaCreations() {
+         get<AppScope>().launch(Dispatchers.IO) {
+             runCatching {
+diff --git a/app/src/main/java/me/rerere/rikkahub/data/ai/GenerationLoop.kt b/app/src/main/java/me/rerere/rikkahub/data/ai/GenerationLoop.kt
+index b49ca3e..bbdf16b 100644
+--- a/app/src/main/java/me/rerere/rikkahub/data/ai/GenerationLoop.kt
++++ b/app/src/main/java/me/rerere/rikkahub/data/ai/GenerationLoop.kt
+@@ -1548,7 +1548,33 @@ class GenerationLoop(
+ 
+                 while (true) {
+                     val streamChunkHandler = StreamChunkHandler(model)
++                    val deltaBatcher = StreamDeltaBatcher(flushIntervalMs = 50L)
+                     var attemptMessages = responseBaseMessages
++                    var rawChunkCount = 0
++                    var firstChunkLogged = false
++                    suspend fun applyCoalescedChunk(coalesced: me.rerere.ai.ui.StreamChunk) {
++                        if (retryCount > 0) {
++                            processingStatus.value = null
++                        }
++                        attemptMessages = streamChunkHandler.handle(attemptMessages, coalesced)
++                        onUpdateMessages(attemptMessages)
++                        // [v234 I1] ST STREAM_TOKEN_RECEIVED（script.js:3901）：载荷 = 累积全文（this.result 语义）。
++                        // 逐 token 类事件先量化再放量（红线 6）：developerMode 守卫 + ~150ms 节流。
++                        if (settings.developerMode && coalesced is me.rerere.ai.ui.StreamChunk.TextDelta) {
++                            val now = System.currentTimeMillis()
++                            if (now - lastStreamTokenEmitAt >= 150) {
++                                lastStreamTokenEmitAt = now
++                                val accText = attemptMessages.lastOrNull()?.parts
++                                    ?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text } ?: ""
++                                TavernRuntimeManager.fireConversationEvent(
++                                    conversationId = conversationId?.toString(),
++                                    name = TavernRuntimeManager.EVENT_STREAM_TOKEN_RECEIVED,
++                                    payloadJson = org.json.JSONObject.quote(accText),
++                                    developerMode = settings.developerMode,
++                                )
++                            }
++                        }
++                    }
+                     try {
+                         SpresetCompat.processStream(
+                             providerImpl.streamText(
+@@ -1559,26 +1585,16 @@ class GenerationLoop(
+                             spresetCfg,
+                         ).collect { chunk ->
+                             try {
+-                                if (retryCount > 0) {
+-                                    processingStatus.value = null
++                                rawChunkCount++
++                                if (!firstChunkLogged) {
++                                    firstChunkLogged = true
++                                    TavernRuntimeManager.appendLog(
++                                        "info",
++                                        "[stream] first-chunk type=${chunk::class.simpleName} model=${model.modelId}",
++                                    )
+                                 }
+-                                attemptMessages = streamChunkHandler.handle(attemptMessages, chunk)
+-                                onUpdateMessages(attemptMessages)
+-                                // [v234 I1] ST STREAM_TOKEN_RECEIVED（script.js:3901）：载荷 = 累积全文（this.result 语义）。
+-                                // 逐 token 类事件先量化再放量（红线 6）：developerMode 守卫 + ~150ms 节流。
+-                                if (settings.developerMode && chunk is me.rerere.ai.ui.StreamChunk.TextDelta) {
+-                                    val now = System.currentTimeMillis()
+-                                    if (now - lastStreamTokenEmitAt >= 150) {
+-                                        lastStreamTokenEmitAt = now
+-                                        val accText = attemptMessages.lastOrNull()?.parts
+-                                            ?.filterIsInstance<UIMessagePart.Text>()?.joinToString("") { it.text } ?: ""
+-                                        TavernRuntimeManager.fireConversationEvent(
+-                                            conversationId = conversationId?.toString(),
+-                                            name = TavernRuntimeManager.EVENT_STREAM_TOKEN_RECEIVED,
+-                                            payloadJson = org.json.JSONObject.quote(accText),
+-                                            developerMode = settings.developerMode,
+-                                        )
+-                                    }
++                                deltaBatcher.offer(chunk) { coalesced ->
++                                    applyCoalescedChunk(coalesced)
+                                 }
+                             } catch (error: CancellationException) {
+                                 throw error
+@@ -1587,6 +1603,17 @@ class GenerationLoop(
+                                 throw StreamChunkHandlingException(error)
+                             }
+                         }
++                        deltaBatcher.flush { coalesced ->
++                            applyCoalescedChunk(coalesced)
++                        }
++                        val finalTextLen = attemptMessages.lastOrNull()?.parts
++                            ?.filterIsInstance<UIMessagePart.Text>()?.sumOf { it.text.length } ?: 0
++                        val finalReasonLen = attemptMessages.lastOrNull()?.parts
++                            ?.filterIsInstance<UIMessagePart.Reasoning>()?.sumOf { it.reasoning.length } ?: 0
++                        TavernRuntimeManager.appendLog(
++                            "info",
++                            "[stream] done rawChunks=$rawChunkCount textLen=$finalTextLen reasoningLen=$finalReasonLen",
++                        )
+                         messages = runCatching {
+                             SpresetCompat.finalizeAssistantOutput(
+                                 messages = attemptMessages,
+@@ -1597,6 +1624,10 @@ class GenerationLoop(
+                         onUpdateMessages(messages)
+                         break
+                     } catch (error: Throwable) {
++                        TavernRuntimeManager.appendLog(
++                            "error",
++                            "[stream] error rawChunks=$rawChunkCount type=${error::class.simpleName} msg=${error.message}",
++                        )
+                         if (error is StreamChunkHandlingException) {
+                             throw error.cause ?: error
+                         }
+diff --git a/app/src/main/java/me/rerere/rikkahub/data/ai/StreamDeltaBatcher.kt b/app/src/main/java/me/rerere/rikkahub/data/ai/StreamDeltaBatcher.kt
+new file mode 100644
+index 0000000..2fc60d3
+--- /dev/null
++++ b/app/src/main/java/me/rerere/rikkahub/data/ai/StreamDeltaBatcher.kt
+@@ -0,0 +1,111 @@
++package me.rerere.rikkahub.data.ai
++
++import me.rerere.ai.ui.StreamChunk
++
++/**
++ * 流式增量合批器：
++ * 在 [flushIntervalMs] 时间窗内将连续同 id 的 TextDelta / ReasoningDelta 合并进单一 StringBuilder，
++ * 避免每个 SSE token 都触发一次 StreamChunkHandler 列表复制、StateFlow 发射与 Compose 重组。
++ * 遇到不同类型或不同 id 的分片时立即先刷出缓冲，严格保持原有事件顺序。
++ */
++internal class StreamDeltaBatcher(
++    private val flushIntervalMs: Long = 50L,
++) {
++    private var pendingKind: Int = KIND_NONE
++    private var pendingId: String? = null
++    private var pendingMetadata: kotlinx.serialization.json.JsonObject? = null
++    private var pendingReasoningType: me.rerere.ai.ui.ReasoningType = me.rerere.ai.ui.ReasoningType.entries.first()
++    private val buffer = StringBuilder(256)
++    private var lastFlushMs: Long = 0L
++
++    inline fun offer(
++        chunk: StreamChunk,
++        nowMs: Long = System.nanoTime() / 1_000_000L,
++        emit: (StreamChunk) -> Unit,
++    ) {
++        if (lastFlushMs == 0L) {
++            lastFlushMs = nowMs
++        }
++        when (chunk) {
++            is StreamChunk.TextDelta -> {
++                if (pendingKind == KIND_TEXT && pendingId == chunk.id) {
++                    buffer.append(chunk.text)
++                    if (chunk.metadata != null) pendingMetadata = chunk.metadata
++                    if (nowMs - lastFlushMs >= flushIntervalMs) {
++                        flush(nowMs, emit)
++                    }
++                } else {
++                    flush(nowMs, emit)
++                    pendingKind = KIND_TEXT
++                    pendingId = chunk.id
++                    pendingMetadata = chunk.metadata
++                    buffer.append(chunk.text)
++                    if (nowMs - lastFlushMs >= flushIntervalMs) {
++                        flush(nowMs, emit)
++                    }
++                }
++            }
++            is StreamChunk.ReasoningDelta -> {
++                if (pendingKind == KIND_REASONING && pendingId == chunk.id && pendingReasoningType == chunk.reasoningType) {
++                    buffer.append(chunk.text)
++                    if (chunk.metadata != null) pendingMetadata = chunk.metadata
++                    if (nowMs - lastFlushMs >= flushIntervalMs) {
++                        flush(nowMs, emit)
++                    }
++                } else {
++                    flush(nowMs, emit)
++                    pendingKind = KIND_REASONING
++                    pendingId = chunk.id
++                    pendingMetadata = chunk.metadata
++                    pendingReasoningType = chunk.reasoningType
++                    buffer.append(chunk.text)
++                    if (nowMs - lastFlushMs >= flushIntervalMs) {
++                        flush(nowMs, emit)
++                    }
++                }
++            }
++            else -> {
++                flush(nowMs, emit)
++                emit(chunk)
++            }
++        }
++    }
++
++    inline fun flush(
++        nowMs: Long = System.nanoTime() / 1_000_000L,
++        emit: (StreamChunk) -> Unit,
++    ) {
++        if (pendingKind == KIND_NONE || buffer.isEmpty()) {
++            resetPending()
++            return
++        }
++        val id = pendingId.orEmpty()
++        val text = buffer.toString()
++        val meta = pendingMetadata
++        val rType = pendingReasoningType
++        val kind = pendingKind
++        resetPending()
++        lastFlushMs = nowMs
++        when (kind) {
++            KIND_TEXT -> emit(StreamChunk.TextDelta(id = id, text = text, metadata = meta))
++            KIND_REASONING -> emit(StreamChunk.ReasoningDelta(id = id, text = text, metadata = meta, reasoningType = rType))
++        }
++    }
++
++    private fun resetPending() {
++        pendingKind = KIND_NONE
++        pendingId = null
++        pendingMetadata = null
++        pendingReasoningType = me.rerere.ai.ui.ReasoningType.entries.first()
++        buffer.setLength(0)
++        if (buffer.capacity() > 64 * 1024) {
++            buffer.trimToSize()
++        }
++    }
++
++    companion object {
++        private const val KIND_NONE = 0
++        private const val KIND_TEXT = 1
++        private const val KIND_REASONING = 2
++    }
++}
+diff --git a/app/src/main/java/me/rerere/rikkahub/data/datastore/PreferencesStore.kt b/app/src/main/java/me/rerere/rikkahub/data/datastore/PreferencesStore.kt
+index b6fdb70..efd9198 100644
+--- a/app/src/main/java/me/rerere/rikkahub/data/datastore/PreferencesStore.kt
++++ b/app/src/main/java/me/rerere/rikkahub/data/datastore/PreferencesStore.kt
+@@ -1335,8 +1335,6 @@ data class DisplaySetting(
+     val activeLocalEmbeddingModelId: String = "bge-small-zh-v1.5-int8",
+     val localEmbeddingCustomUrl: String = "",
+     val voiceModeListenWhileReplying: Boolean = false,
+-    /** webview面板呈现方案：true = 单条助手消息多面板合并到 1 个共享 WebView 宿主（默认开）；false = 原独立多 WebView 方案。 */
+-    val enableSharedMessageWebViewHost: Boolean = true,
+     val enableWebViewPerfReduction: Boolean = false,
+     val webViewPerfMode: WebViewPerfMode = WebViewPerfMode.HIBERNATE_POOL,
+     /** 0 = 自动按设备内存分级（<=6GB:4, 8GB:8, >=12GB:16）；1..16 = 手动覆盖活跃 WebView 上限。 */
+@@ -1349,6 +1347,8 @@ data class DisplaySetting(
+     val enableWebViewGpuReduction: Boolean = false,
+     /** 阶段 6.4：大图降采样（限制超大静态立绘解码宽度，默认关闭）。 */
+     val enableWebViewImageDownsample: Boolean = false,
++    /** 方案二（实验）：纯净 WebView 预热温池（1~2 个空壳）与 Android 17 内存退出自适应降档，默认关闭。 */
++    val enableWebViewWarmPool: Boolean = false,
+     val resourceNetworkMode: ResourceFetchMode = ResourceFetchMode.AUTO,
+ )
+ 
+diff --git a/app/src/main/java/me/rerere/rikkahub/data/st/preset/SpresetStreamEngine.kt b/app/src/main/java/me/rerere/rikkahub/data/st/preset/SpresetStreamEngine.kt
+index f09a912..44d0e3a 100644
+--- a/app/src/main/java/me/rerere/rikkahub/data/st/preset/SpresetStreamEngine.kt
++++ b/app/src/main/java/me/rerere/rikkahub/data/st/preset/SpresetStreamEngine.kt
+@@ -1,132 +1,133 @@
+-package me.rerere.rikkahub.data.st.preset
+-
+-import com.dokar.quickjs.QuickJs
+-import com.dokar.quickjs.quickJs
+-import kotlinx.coroutines.CancellationException
+-import kotlinx.coroutines.Dispatchers
+-import kotlinx.coroutines.flow.Flow
++package me.rerere.rikkahub.data.st.preset
++
++import com.dokar.quickjs.QuickJs
++import com.dokar.quickjs.quickJs
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.flow.Flow
+ import kotlinx.coroutines.flow.channelFlow
+-import kotlinx.coroutines.flow.emitAll
+-
+-import kotlinx.serialization.json.JsonObject
+-import kotlinx.serialization.json.JsonPrimitive
+-import kotlinx.serialization.json.buildJsonArray
+-import kotlinx.serialization.json.buildJsonObject
+-import kotlinx.serialization.json.contentOrNull
+-import kotlinx.serialization.json.put
+-import me.rerere.ai.ui.StreamChunk
+-import java.util.UUID
+-
+-/**
+- * OutputPreprocessing 流式执行器。
+- *
+- * - 在同一个持久 QuickJS runtime 内逐 TextDelta 调用 outputPreprocessing 脚本；
+- * - 通过返回的 output 做前缀差量，只发新增文本；state 在整条流内持久；
+- * - consumeToolCalls=true 时吞掉 ToolCallStart/Delta/End，Finish 前调用 toolCallFormatter
+- *   把 calls 注入为 TextStart/Delta/End；
+- * - 任一脚本异常都尽量回退到原始 chunk，绝不抛到生成流程。
+- */
+-internal object SpresetStreamEngine {
+-    private const val OUTPUT_FN = "__rikkahub_stream_output"
+-    private const val FORMATTER_FN = "__rikkahub_stream_formatter"
+-
++import kotlinx.coroutines.flow.emitAll
++
++import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.JsonPrimitive
++import kotlinx.serialization.json.buildJsonArray
++import kotlinx.serialization.json.buildJsonObject
++import kotlinx.serialization.json.contentOrNull
++import kotlinx.serialization.json.put
++import me.rerere.ai.ui.StreamChunk
++import java.util.UUID
++
++/**
++ * OutputPreprocessing 流式执行器。
++ *
++ * - 在同一个持久 QuickJS runtime 内逐 TextDelta 调用 outputPreprocessing 脚本；
++ * - 通过返回的 output 做前缀差量，只发新增文本；state 在整条流内持久；
++ * - consumeToolCalls=true 时吞掉 ToolCallStart/Delta/End，Finish 前调用 toolCallFormatter
++ *   把 calls 注入为 TextStart/Delta/End；
++ * - 任一脚本异常都尽量回退到原始 chunk，绝不抛到生成流程。
++ */
++internal object SpresetStreamEngine {
++    private const val OUTPUT_FN = "__rikkahub_stream_output"
++    private const val FORMATTER_FN = "__rikkahub_stream_formatter"
++
+     fun process(input: Flow<StreamChunk>, config: StSpresetConfig): Flow<StreamChunk> = channelFlow {
+         if (!config.enabled) {
+             input.collect { send(it) }
+             return@channelFlow
+-        }
+-        val preprocessing = config.outputPreprocessing
+-        val outputScriptActive = preprocessing.enabled && preprocessing.script.isNotBlank()
+-        val consumeToolCalls = preprocessing.enabled && preprocessing.consumeToolCalls
+-        val formatterConfigured = consumeToolCalls &&
+-            preprocessing.toolCallFormatter.enabled &&
+-            preprocessing.toolCallFormatter.script.isNotBlank()
+-
+-        if (!outputScriptActive && !consumeToolCalls) {
+-            input.collect { send(it) }
+-            return@channelFlow
+-        }
+-
+-        var consumedAny = false
+-        var outputRuntimeOk = outputScriptActive
+-        var formatterRuntimeOk = formatterConfigured
+-        val outputTextId = "spreset-text-${UUID.randomUUID()}"
+-        val formattedTextId = "spreset-tools-${UUID.randomUUID()}"
+-        val rawBuffer = StringBuilder()
+-        val sentText = StringBuilder()
+-        var stateJson = "{}"
+-        var textStarted = false
+-        var textEnded = false
+-        var finishSeen = false
+-        val toolCalls = LinkedHashMap<String, MutableToolCall>()
+-        val cachedToolChunks = mutableListOf<StreamChunk>()
+-
+-        suspend fun endOutputText() {
+-            if (textStarted && !textEnded) {
+-                send(StreamChunk.TextEnd(outputTextId))
+-                textEnded = true
+-            }
+-        }
+-
+-        suspend fun emitOutputSuffix(desired: String) {
+-            if (desired.isEmpty()) return
+-            val alreadySent = sentText.toString()
+-            if (desired.startsWith(alreadySent)) {
+-                val suffix = desired.substring(alreadySent.length)
+-                if (suffix.isNotEmpty()) {
+-                    if (!textStarted) {
+-                        send(StreamChunk.TextStart(outputTextId))
+-                        textStarted = true
+-                    }
+-                    send(StreamChunk.TextDelta(outputTextId, suffix))
+-                    sentText.append(suffix)
+-                }
+-                return
+-            }
+-
+-            // output 回退（脚本 hold）时不做删除；只在存在真正新增尾部时增量发送。
+-            val common = commonPrefixLength(alreadySent, desired)
+-            if (desired.length > common) {
+-                val suffix = desired.substring(common)
+-                if (!textStarted) {
+-                    send(StreamChunk.TextStart(outputTextId))
+-                    textStarted = true
+-                }
+-                send(StreamChunk.TextDelta(outputTextId, suffix))
+-                sentText.append(suffix)
+-            }
+-        }
+-
+-        suspend fun QuickJs.finalizeOutputStream() {
+-            if (!outputRuntimeOk) return
+-            val argsJson = buildJsonObject {
+-                put("buffer", rawBuffer.toString())
+-                put("final", true)
+-                put("state", parseJsonElementOrNull(stateJson) ?: JsonObject(emptyMap()))
+-            }.toString()
+-            try {
+-                val raw = callSpresetFunction(OUTPUT_FN, argsJson) ?: return
+-                val processed = parseStreamProcessedResult(raw, rawBuffer.toString(), stateJson) ?: return
+-                stateJson = processed.stateJson
+-                emitOutputSuffix(processed.resolvedFinalOutput())
+-            } catch (cancelled: CancellationException) {
+-                throw cancelled
+-            } catch (_: Throwable) {
+-                outputRuntimeOk = false
+-            }
+-        }
+-
+-        suspend fun emitFormattedText(text: String) {
+-            if (text.isEmpty()) return
+-            send(StreamChunk.TextStart(formattedTextId))
+-            send(StreamChunk.TextDelta(formattedTextId, text))
+-            send(StreamChunk.TextEnd(formattedTextId))
+-        }
+-
+-        suspend fun replayCachedToolChunks() {
+-            cachedToolChunks.forEach { send(it) }
+-        }
+-
++        }
++        val preprocessing = config.outputPreprocessing
++        val outputScriptActive = preprocessing.enabled && preprocessing.script.isNotBlank()
++        val consumeToolCalls = preprocessing.enabled && preprocessing.consumeToolCalls
++        val formatterConfigured = consumeToolCalls &&
++            preprocessing.toolCallFormatter.enabled &&
++            preprocessing.toolCallFormatter.script.isNotBlank()
++
++        if (!outputScriptActive && !consumeToolCalls) {
++            input.collect { send(it) }
++            return@channelFlow
++        }
++
++        var consumedAny = false
++        var outputRuntimeOk = outputScriptActive
++        var formatterRuntimeOk = formatterConfigured
++        val outputTextId = "spreset-text-${UUID.randomUUID()}"
++        val formattedTextId = "spreset-tools-${UUID.randomUUID()}"
++        val rawBuffer = StringBuilder()
++        val sentText = StringBuilder()
++        var stateJson = "{}"
++        var textStarted = false
++        var textEnded = false
++        var finishSeen = false
++        var lastOutputEvalMs = 0L
++        val toolCalls = LinkedHashMap<String, MutableToolCall>()
++        val cachedToolChunks = mutableListOf<StreamChunk>()
++
++        suspend fun endOutputText() {
++            if (textStarted && !textEnded) {
++                send(StreamChunk.TextEnd(outputTextId))
++                textEnded = true
++            }
++        }
++
++        suspend fun emitOutputSuffix(desired: String) {
++            if (desired.isEmpty()) return
++            val alreadySent = sentText.toString()
++            if (desired.startsWith(alreadySent)) {
++                val suffix = desired.substring(alreadySent.length)
++                if (suffix.isNotEmpty()) {
++                    if (!textStarted) {
++                        send(StreamChunk.TextStart(outputTextId))
++                        textStarted = true
++                    }
++                    send(StreamChunk.TextDelta(outputTextId, suffix))
++                    sentText.append(suffix)
++                }
++                return
++            }
++
++            // output 回退（脚本 hold）时不做删除；只在存在真正新增尾部时增量发送。
++            val common = commonPrefixLength(alreadySent, desired)
++            if (desired.length > common) {
++                val suffix = desired.substring(common)
++                if (!textStarted) {
++                    send(StreamChunk.TextStart(outputTextId))
++                    textStarted = true
++                }
++                send(StreamChunk.TextDelta(outputTextId, suffix))
++                sentText.append(suffix)
++            }
++        }
++
++        suspend fun QuickJs.finalizeOutputStream() {
++            if (!outputRuntimeOk) return
++            val argsJson = buildJsonObject {
++                put("buffer", rawBuffer.toString())
++                put("final", true)
++                put("state", parseJsonElementOrNull(stateJson) ?: JsonObject(emptyMap()))
++            }.toString()
++            try {
++                val raw = callSpresetFunction(OUTPUT_FN, argsJson) ?: return
++                val processed = parseStreamProcessedResult(raw, rawBuffer.toString(), stateJson) ?: return
++                stateJson = processed.stateJson
++                emitOutputSuffix(processed.resolvedFinalOutput())
++            } catch (cancelled: CancellationException) {
++                throw cancelled
++            } catch (_: Throwable) {
++                outputRuntimeOk = false
++            }
++        }
++
++        suspend fun emitFormattedText(text: String) {
++            if (text.isEmpty()) return
++            send(StreamChunk.TextStart(formattedTextId))
++            send(StreamChunk.TextDelta(formattedTextId, text))
++            send(StreamChunk.TextEnd(formattedTextId))
++        }
++
++        suspend fun replayCachedToolChunks() {
++            cachedToolChunks.forEach { send(it) }
++        }
++
+         suspend fun QuickJs.flushPendingToolCalls() {
+             if (!consumeToolCalls) return
+             if (toolCalls.isEmpty()) {
+@@ -151,201 +152,206 @@ internal object SpresetStreamEngine {
+             if (formatted != null) emitFormattedText(formatted) else replayCachedToolChunks()
+         }
+ 
+-        val completed = runCatching {
+-            quickJs(Dispatchers.Default) {
+-                memoryLimit = SPRESET_JS_MEMORY_LIMIT_BYTES
+-                maxStackSize = SPRESET_JS_MAX_STACK_BYTES
+-                evaluationTimeoutMillis = SPRESET_JS_TIMEOUT_MS
+-                installSpresetConsole()
+-
+-                if (outputRuntimeOk) {
+-                    try {
+-                        installSpresetFunction(OUTPUT_FN, preprocessing.script)
+-                    } catch (cancelled: CancellationException) {
+-                        throw cancelled
+-                    } catch (_: Throwable) {
+-                        outputRuntimeOk = false
+-                    }
+-                }
+-                if (formatterRuntimeOk) {
+-                    try {
+-                        installSpresetFunction(FORMATTER_FN, preprocessing.toolCallFormatter.script)
+-                    } catch (cancelled: CancellationException) {
+-                        throw cancelled
+-                    } catch (_: Throwable) {
+-                        formatterRuntimeOk = false
+-                    }
+-                }
+-
+-                input.collect { chunk ->
+-                    consumedAny = true
+-                    when (chunk) {
+-                        is StreamChunk.TextStart -> {
+-                            if (!outputRuntimeOk) send(chunk)
+-                        }
+-
+-                        is StreamChunk.TextDelta -> {
+-                            if (outputRuntimeOk) {
+-                                rawBuffer.append(chunk.text)
+-                                val argsJson = buildJsonObject {
+-                                    put("buffer", rawBuffer.toString())
+-                                    put("final", false)
+-                                    put("state", parseJsonElementOrNull(stateJson) ?: JsonObject(emptyMap()))
+-                                }.toString()
+-                                try {
+-                                    val raw = callSpresetFunction(OUTPUT_FN, argsJson)
+-                                    if (raw != null) {
+-                                        val processed = parseStreamProcessedResult(
+-                                            raw,
+-                                            rawBuffer.toString(),
+-                                            stateJson,
+-                                        )
+-                                        if (processed != null) {
+-                                            stateJson = processed.stateJson
+-                                            emitOutputSuffix(processed.output)
+-                                        }
+-                                    }
+-                                } catch (cancelled: CancellationException) {
+-                                    throw cancelled
+-                                } catch (_: Throwable) {
+-                                    outputRuntimeOk = false
+-                                    send(chunk)
+-                                }
+-                            } else {
+-                                send(chunk)
+-                            }
+-                        }
+-
+-                        is StreamChunk.TextEnd -> {
+-                            if (!outputRuntimeOk) send(chunk)
+-                        }
+-
+-                        is StreamChunk.ToolCallStart -> {
+-                            if (consumeToolCalls) {
+-                                val call = toolCalls.getOrPut(chunk.id) { MutableToolCall(chunk.id) }
+-                                if (chunk.toolName.isNotBlank()) call.name = chunk.toolName
+-                                cachedToolChunks += chunk
+-                            } else {
+-                                send(chunk)
+-                            }
+-                        }
+-
+-                        is StreamChunk.ToolCallDelta -> {
+-                            if (consumeToolCalls) {
+-                                val call = toolCalls.getOrPut(chunk.id) { MutableToolCall(chunk.id) }
+-                                call.name += chunk.toolNameDelta
+-                                call.arguments.append(chunk.inputDelta)
+-                                cachedToolChunks += chunk
+-                            } else {
+-                                send(chunk)
+-                            }
+-                        }
+-
+-                        is StreamChunk.ToolCallEnd -> {
+-                            if (consumeToolCalls) {
+-                                cachedToolChunks += chunk
+-                            } else {
+-                                send(chunk)
+-                            }
+-                        }
+-
+-                        is StreamChunk.ToolCallOutput -> {
+-                            if (consumeToolCalls) {
+-                                cachedToolChunks += chunk
+-                            } else {
+-                                send(chunk)
+-                            }
+-                        }
+-
+-                        is StreamChunk.Finish -> {
+-                            if (outputRuntimeOk) finalizeOutputStream()
+-                            endOutputText()
+-                            flushPendingToolCalls()
+-                            finishSeen = true
+-                            send(chunk)
+-                        }
+-
+-                        else -> send(chunk)
+-                    }
+-                }
++        val completed = runCatching {
++            quickJs(Dispatchers.Default) {
++                memoryLimit = SPRESET_JS_MEMORY_LIMIT_BYTES
++                maxStackSize = SPRESET_JS_MAX_STACK_BYTES
++                evaluationTimeoutMillis = SPRESET_JS_TIMEOUT_MS
++                installSpresetConsole()
++
++                if (outputRuntimeOk) {
++                    try {
++                        installSpresetFunction(OUTPUT_FN, preprocessing.script)
++                    } catch (cancelled: CancellationException) {
++                        throw cancelled
++                    } catch (_: Throwable) {
++                        outputRuntimeOk = false
++                    }
++                }
++                if (formatterRuntimeOk) {
++                    try {
++                        installSpresetFunction(FORMATTER_FN, preprocessing.toolCallFormatter.script)
++                    } catch (cancelled: CancellationException) {
++                        throw cancelled
++                    } catch (_: Throwable) {
++                        formatterRuntimeOk = false
++                    }
++                }
++
++                input.collect { chunk ->
++                    consumedAny = true
++                    when (chunk) {
++                        is StreamChunk.TextStart -> {
++                            if (!outputRuntimeOk) send(chunk)
++                        }
++
++                        is StreamChunk.TextDelta -> {
++                            if (outputRuntimeOk) {
++                                rawBuffer.append(chunk.text)
++                                val nowMs = System.nanoTime() / 1_000_000L
++                                if (lastOutputEvalMs != 0L && nowMs - lastOutputEvalMs < 200L) {
++                                    return@collect
++                                }
++                                lastOutputEvalMs = nowMs
++                                val argsJson = buildJsonObject {
++                                    put("buffer", rawBuffer.toString())
++                                    put("final", false)
++                                    put("state", parseJsonElementOrNull(stateJson) ?: JsonObject(emptyMap()))
++                                }.toString()
++                                try {
++                                    val raw = callSpresetFunction(OUTPUT_FN, argsJson)
++                                    if (raw != null) {
++                                        val processed = parseStreamProcessedResult(
++                                            raw,
++                                            rawBuffer.toString(),
++                                            stateJson,
++                                        )
++                                        if (processed != null) {
++                                            stateJson = processed.stateJson
++                                            emitOutputSuffix(processed.output)
++                                        }
++                                    }
++                                } catch (cancelled: CancellationException) {
++                                    throw cancelled
++                                } catch (_: Throwable) {
++                                    outputRuntimeOk = false
++                                    send(chunk)
++                                }
++                            } else {
++                                send(chunk)
++                            }
++                        }
++
++                        is StreamChunk.TextEnd -> {
++                            if (!outputRuntimeOk) send(chunk)
++                        }
++
++                        is StreamChunk.ToolCallStart -> {
++                            if (consumeToolCalls) {
++                                val call = toolCalls.getOrPut(chunk.id) { MutableToolCall(chunk.id) }
++                                if (chunk.toolName.isNotBlank()) call.name = chunk.toolName
++                                cachedToolChunks += chunk
++                            } else {
++                                send(chunk)
++                            }
++                        }
++
++                        is StreamChunk.ToolCallDelta -> {
++                            if (consumeToolCalls) {
++                                val call = toolCalls.getOrPut(chunk.id) { MutableToolCall(chunk.id) }
++                                call.name += chunk.toolNameDelta
++                                call.arguments.append(chunk.inputDelta)
++                                cachedToolChunks += chunk
++                            } else {
++                                send(chunk)
++                            }
++                        }
++
++                        is StreamChunk.ToolCallEnd -> {
++                            if (consumeToolCalls) {
++                                cachedToolChunks += chunk
++                            } else {
++                                send(chunk)
++                            }
++                        }
++
++                        is StreamChunk.ToolCallOutput -> {
++                            if (consumeToolCalls) {
++                                cachedToolChunks += chunk
++                            } else {
++                                send(chunk)
++                            }
++                        }
++
++                        is StreamChunk.Finish -> {
++                            if (outputRuntimeOk) finalizeOutputStream()
++                            endOutputText()
++                            flushPendingToolCalls()
++                            finishSeen = true
++                            send(chunk)
++                        }
++
++                        else -> send(chunk)
++                    }
++                }
+                 if (!finishSeen) {
+                     // 部分 provider 正常结束但不发 Finish：必须在这里补 final / end / formatter，
+                     // 否则最后一段文本和 consumeToolCalls 的格式化结果会丢。不要伪造 Finish。
+                     if (outputRuntimeOk) finalizeOutputStream()
+                     endOutputText()
+                     flushPendingToolCalls()
+-                }
+-            }
+-        }
+-
+-        val failure = completed.exceptionOrNull()
+-        if (failure is CancellationException) throw failure
+-        if (completed.isFailure && !consumedAny) {
+-            // 运行时创建即失败、尚未消费 input：完整回退。
+-            input.collect { send(it) }
+-        } else if (failure != null) {
+-            // 已消费部分流后 runtime 异常：无法安全重放，交给上层重试/记录，避免静默截断。
+-            throw failure
+-        }
+-    }
+-
+-    private data class MutableToolCall(
+-        val id: String,
+-        var name: String = "",
+-        val arguments: StringBuilder = StringBuilder(),
+-    )
+-
+-    private fun buildCallsJson(calls: Collection<MutableToolCall>) = buildJsonArray {
+-        calls.forEach { call ->
+-            add(buildJsonObject {
+-                put("id", call.id)
+-                put("name", call.name)
+-                put("arguments", parseArgumentsElement(call.arguments.toString()))
+-            })
+-        }
+-    }
+-
+-    private fun parseStreamProcessedResult(
+-        raw: String,
+-        buffer: String,
+-        stateJson: String,
+-    ): Processed? {
+-        val element = parseJsonElementOrNull(raw)
+-        if (element is JsonObject) {
+-            val outputElement = element.findPresetElement("output", "text", "value", "content")
+-            val holdElement = element.findPresetElement("hold", "remainder", "pending")
+-            val stateElement = element.findPresetElement("state", "stateJson", "state_json")
+-            val output = when {
+-                outputElement != null -> outputElement.stringValue().orEmpty()
+-                else -> buffer
+-            }
+-            val hold = holdElement.stringValue().orEmpty()
+-            return Processed(
+-                output = output,
+-                hold = hold,
+-                stateJson = stateElement?.toString() ?: stateJson,
+-            )
+-        }
+-        if (element is JsonPrimitive && element.isString) {
+-            return Processed(output = element.contentOrNull.orEmpty(), stateJson = stateJson)
+-        }
+-        if (raw.isEmpty()) return Processed(output = "", stateJson = stateJson)
+-        return Processed(output = raw, stateJson = stateJson)
+-    }
+-
+-    private fun normalizeStreamScriptString(raw: String): String {
+-        if (raw.isEmpty()) return ""
+-        val element = parseJsonElementOrNull(raw) ?: return raw
+-        return when (element) {
+-            is JsonPrimitive -> if (element.isString) element.contentOrNull.orEmpty() else element.toString()
+-            else -> raw
+-        }
+-    }
+-
+-    private fun commonPrefixLength(a: String, b: String): Int {
+-        val limit = minOf(a.length, b.length)
+-        var index = 0
+-        while (index < limit && a[index] == b[index]) index++
+-        return index
+-    }
+-}
++                }
++            }
++        }
++
++        val failure = completed.exceptionOrNull()
++        if (failure is CancellationException) throw failure
++        if (completed.isFailure && !consumedAny) {
++            // 运行时创建即失败、尚未消费 input：完整回退。
++            input.collect { send(it) }
++        } else if (failure != null) {
++            // 已消费部分流后 runtime 异常：无法安全重放，交给上层重试/记录，避免静默截断。
++            throw failure
++        }
++    }
++
++    private data class MutableToolCall(
++        val id: String,
++        var name: String = "",
++        val arguments: StringBuilder = StringBuilder(),
++    )
++
++    private fun buildCallsJson(calls: Collection<MutableToolCall>) = buildJsonArray {
++        calls.forEach { call ->
++            add(buildJsonObject {
++                put("id", call.id)
++                put("name", call.name)
++                put("arguments", parseArgumentsElement(call.arguments.toString()))
++            })
++        }
++    }
++
++    private fun parseStreamProcessedResult(
++        raw: String,
++        buffer: String,
++        stateJson: String,
++    ): Processed? {
++        val element = parseJsonElementOrNull(raw)
++        if (element is JsonObject) {
++            val outputElement = element.findPresetElement("output", "text", "value", "content")
++            val holdElement = element.findPresetElement("hold", "remainder", "pending")
++            val stateElement = element.findPresetElement("state", "stateJson", "state_json")
++            val output = when {
++                outputElement != null -> outputElement.stringValue().orEmpty()
++                else -> buffer
++            }
++            val hold = holdElement.stringValue().orEmpty()
++            return Processed(
++                output = output,
++                hold = hold,
++                stateJson = stateElement?.toString() ?: stateJson,
++            )
++        }
++        if (element is JsonPrimitive && element.isString) {
++            return Processed(output = element.contentOrNull.orEmpty(), stateJson = stateJson)
++        }
++        if (raw.isEmpty()) return Processed(output = "", stateJson = stateJson)
++        return Processed(output = raw, stateJson = stateJson)
++    }
++
++    private fun normalizeStreamScriptString(raw: String): String {
++        if (raw.isEmpty()) return ""
++        val element = parseJsonElementOrNull(raw) ?: return raw
++        return when (element) {
++            is JsonPrimitive -> if (element.isString) element.contentOrNull.orEmpty() else element.toString()
++            else -> raw
++        }
++    }
++
++    private fun commonPrefixLength(a: String, b: String): Int {
++        val limit = minOf(a.length, b.length)
++        var index = 0
++        while (index < limit && a[index] == b[index]) index++
++        return index
++    }
++}
+diff --git a/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessage.kt b/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessage.kt
+index 5135d3e..a5ff233 100644
+--- a/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessage.kt
++++ b/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessage.kt
+@@ -135,6 +135,7 @@ fun ChatMessage(
+     assistant: Assistant? = null,
+     extraModeInjectionIds: Set<Uuid> = emptySet(),
+     lastMessage: Boolean = false,
++    isHistoricalFloor: Boolean? = null,
+     messageDepth: Int? = null,
+     messageIndex: Int = 0,
+     onFork: () -> Unit,
+@@ -211,7 +212,7 @@ fun ChatMessage(
+                 onToolAnswer = onToolAnswer,
+                 onUserMessageClick = if (message.role == MessageRole.USER) onEdit else null,
+                 messageDepth = messageDepth ?: if (lastMessage) 0 else null,
+-                isHistoricalFloor = !lastMessage,
++                isHistoricalFloor = isHistoricalFloor ?: !lastMessage,
+             )
+ 
+             message.translation?.let { translation ->
+@@ -448,7 +449,9 @@ private fun MessagePartsBlock(
+ 
+             is MessagePartBlock.ContentBlock -> key(block.index) {
+                 when (val part = block.part) {
+-                    is UIMessagePart.Text -> {
++                    is UIMessagePart.Text -> if (shouldBufferAssistantStreaming(role, loading)) {
++                        StreamingReceiveContainerCard(rawText = part.text)
++                    } else {
+                         // [v222 R4/R6] 只改「气泡容器层」：样式三选一（默认/毛玻璃/纯色）+ 磨砂玻璃 +
+                         // 助手气泡贴合内容 + 分段多气泡。
+                         // 红线：不碰 StTextContent / MessageHtmlBlock 内部渲染、尺寸换算与滚动行为
+@@ -462,10 +465,14 @@ private fun MessagePartsBlock(
+                         // 本文件不再自行算 useStyledBubble（两处判据曾不一致 -> 真机缺陷）。
+                         // R6-②：分段显示为多个气泡。只在「数据 -> 气泡」边界拆，
+                         // 且**面板消息（HTML）永不参与拆分**（用与 StTextContent 同一个判据）。
++                        val partIsRawHtmlPanel = remember(part.text) {
++                            shouldRenderAsHtmlPanel(part.text)
++                        }
+                         val segments = if (
++                            !loading &&
+                             role == MessageRole.ASSISTANT &&
+                             msgStyle.splitSegmentsAsBubbles &&
+-                            !shouldRenderAsHtmlPanel(part.text)
++                            !partIsRawHtmlPanel
+                         ) {
+                             splitAssistantSegments(part.text)
+                         } else {
+@@ -499,6 +506,7 @@ private fun MessagePartsBlock(
+                                         depth = messageDepth,
+                                         userName = activeUserName,
+                                         conversationId = TavernRuntimeManager.activeConversationId,
++                                        loading = loading,
+                                     )
+                                     val segRendered = regexResult.text
+                                     val segIsPanelHtml = remember(segRendered) {
+@@ -881,3 +889,79 @@ private fun MessagePartsBlock(
+         }
+     }
+ }
++
++
++internal fun shouldBufferAssistantStreaming(role: MessageRole, loading: Boolean): Boolean =
++    role == MessageRole.ASSISTANT && loading
++
++internal fun formatStreamingBufferPreview(rawText: String, maxPreviewChars: Int = 4000): String {
++    if (rawText.length <= maxPreviewChars) return rawText
++    return "…（前略 ${rawText.length - maxPreviewChars} 字）\n" + rawText.takeLast(maxPreviewChars)
++}
++
++@Composable
++private fun StreamingReceiveContainerCard(
++    rawText: String,
++    modifier: Modifier = Modifier,
++) {
++    var expanded by remember { mutableStateOf(false) }
++    val statusText = if (rawText.isEmpty()) {
++        "正在等待回复进入容器…"
++    } else {
++        "正在接收回复到容器中…（已接收 ${rawText.length} 字）"
++    }
++    Surface(
++        modifier = modifier
++            .fillMaxWidth()
++            .padding(vertical = 4.dp),
++        shape = RoundedCornerShape(12.dp),
++        color = MaterialTheme.colorScheme.surfaceContainerLow,
++    ) {
++        Column(
++            modifier = Modifier
++                .fillMaxWidth()
++                .padding(horizontal = 12.dp, vertical = 10.dp),
++            verticalArrangement = Arrangement.spacedBy(6.dp),
++        ) {
++            Row(
++                modifier = Modifier.fillMaxWidth(),
++                verticalAlignment = Alignment.CenterVertically,
++                horizontalArrangement = Arrangement.spacedBy(8.dp),
++            ) {
++                CircularProgressIndicator(
++                    modifier = Modifier.size(14.dp),
++                    strokeWidth = 1.8.dp,
++                )
++                Text(
++                    text = statusText,
++                    style = MaterialTheme.typography.bodySmall,
++                    color = MaterialTheme.colorScheme.onSurfaceVariant,
++                    modifier = Modifier.weight(1f),
++                    maxLines = 1,
++                    overflow = TextOverflow.Ellipsis,
++                )
++                if (rawText.isNotEmpty()) {
++                    TextButton(
++                        onClick = { expanded = !expanded },
++                    ) {
++                        Text(
++                            text = if (expanded) "收起原文" else "查看原文",
++                            style = MaterialTheme.typography.labelSmall,
++                        )
++                    }
++                }
++            }
++            if (expanded && rawText.isNotEmpty()) {
++                val preview = remember(rawText) { formatStreamingBufferPreview(rawText) }
++                Text(
++                    text = preview,
++                    style = MaterialTheme.typography.bodySmall,
++                    color = MaterialTheme.colorScheme.onSurfaceVariant,
++                    modifier = Modifier
++                        .fillMaxWidth()
++                        .padding(top = 2.dp),
++                )
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessageReasoning.kt b/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessageReasoning.kt
+index ffec665..5f53f9e 100644
+--- a/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessageReasoning.kt
++++ b/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatMessageReasoning.kt
+@@ -185,29 +185,34 @@ private fun ReasoningContent(
+                 }
+             }
+     ) {
+-        val reasoningContent = @Composable {
+-            MarkdownBlock(
+-                content = rememberStRegexedText(
+-                    text = reasoning.reasoning,
+-                    scripts = stRegexScripts,
+-                    assistant = assistant,
+-                    scope = AssistantAffectScope.ASSISTANT,
+-                    placement = RegexPlacement.REASONING,
+-                    depth = depth,
+-                    userName = activeUserName,
+-                    conversationId = TavernRuntimeManager.activeConversationId,
+-                ),
++        // 流式思考期间不跑正则、不建 Markdown AST/Jsoup DOM，仅轻量展示末尾纯文本，
++        // 彻底杜绝思考模型流式输出导致的内存暴涨与掉帧；思考结束后再一次性正则+排版。
++        if (loading) {
++            val tailPreview = remember(reasoning.reasoning) {
++                val raw = reasoning.reasoning
++                if (raw.length <= 1200) raw else "…" + raw.takeLast(1200)
++            }
++            Text(
++                text = tailPreview,
+                 style = reasoningTextStyle,
+-                modifier = Modifier.fillMaxSize(),
++                modifier = Modifier.fillMaxWidth(),
+             )
+-        }
+-        // 流式生成期间不启用 SelectionContainer，避免 selectable 列表并发修改导致的
+-        // ConcurrentModificationException（详见 ChatMessage.kt 文本块同样处理）。
+-        if (loading) {
+-            reasoningContent()
+         } else {
+             SelectionContainer {
+-                reasoningContent()
++                MarkdownBlock(
++                    content = rememberStRegexedText(
++                        text = reasoning.reasoning,
++                        scripts = stRegexScripts,
++                        assistant = assistant,
++                        scope = AssistantAffectScope.ASSISTANT,
++                        placement = RegexPlacement.REASONING,
++                        depth = depth,
++                        userName = activeUserName,
++                        conversationId = TavernRuntimeManager.activeConversationId,
++                    ),
++                    style = reasoningTextStyle,
++                    modifier = Modifier.fillMaxSize(),
++                )
+             }
+         }
+     }
+diff --git a/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatPerfPolicies.kt b/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatPerfPolicies.kt
+index cddb0c4..2bb0272 100644
+--- a/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatPerfPolicies.kt
++++ b/app/src/main/java/me/rerere/rikkahub/ui/components/message/ChatPerfPolicies.kt
+@@ -9,12 +9,17 @@ internal object ChatPerfPolicies {
+     const val SYNC_MARKDOWN_CHAR_LIMIT = 2048
+     const val SYNC_REGEX_CHAR_LIMIT = 4000
+     const val PANEL_HEIGHT_DEADZONE_DP = 2
++    const val STREAMING_REGEX_THROTTLE_MS = 250L
++    const val STREAMING_MARKDOWN_THROTTLE_MS = 160L
+ 
+     fun shouldParseMarkdownSync(contentLength: Int, isCached: Boolean): Boolean =
+         isCached || contentLength <= SYNC_MARKDOWN_CHAR_LIMIT
+ 
+-    fun shouldRunRegexSync(textLength: Int, needsWebViewFormatter: Boolean): Boolean =
+-        !needsWebViewFormatter && textLength <= SYNC_REGEX_CHAR_LIMIT
++    fun shouldRunRegexSync(
++        textLength: Int,
++        needsWebViewFormatter: Boolean,
++        loading: Boolean = false,
++    ): Boolean = !loading && !needsWebViewFormatter && textLength <= SYNC_REGEX_CHAR_LIMIT
+ 
+     /** 快速通道 2：仅当确实需要 WebView Formatter 钩子且文本 <= 4KB 时才同步预跑纯 Kotlin 正则。 */
+     fun shouldRunFormatterPreviewSync(textLength: Int, needsWebViewFormatter: Boolean): Boolean =
+diff --git a/app/src/main/java/me/rerere/rikkahub/ui/components/message/MessageHtmlBlock.kt b/app/src/main/java/me/rerere/rikkahub/ui/components/message/MessageHtmlBlock.kt
+index f267e22..de67191 100644
+--- a/app/src/main/java/me/rerere/rikkahub/ui/components/message/MessageHtmlBlock.kt
++++ b/app/src/main/java/me/rerere/rikkahub/ui/components/message/MessageHtmlBlock.kt
+@@ -5,6 +5,8 @@ import java.util.concurrent.atomic.AtomicBoolean
+ import android.annotation.SuppressLint
+ import android.app.ActivityManager
+ import android.content.Context
++import android.content.MutableContextWrapper
++import android.view.ViewTreeObserver
+ import android.graphics.Bitmap
+ import android.graphics.BitmapFactory
+ import android.graphics.Canvas
+@@ -32,6 +34,7 @@ import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.Row
+ import androidx.compose.foundation.layout.Spacer
+ import androidx.compose.foundation.layout.aspectRatio
++import androidx.compose.foundation.layout.fillMaxSize
+ import androidx.compose.foundation.layout.fillMaxWidth
+ import androidx.compose.foundation.layout.height
+ import androidx.compose.foundation.layout.padding
+@@ -42,6 +45,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
+ import androidx.compose.foundation.shape.RoundedCornerShape
+ import androidx.compose.ui.draw.clip
+ import androidx.compose.ui.graphics.ImageBitmap
++import androidx.compose.ui.graphics.RectangleShape
+ import androidx.compose.ui.graphics.asImageBitmap
+ import androidx.compose.ui.layout.ContentScale
+ import androidx.compose.ui.platform.LocalContext
+@@ -425,187 +429,6 @@ fun splitMixedMessagePieces(content: String): List<MixedContentPiece> {
+     )
+ }
+ 
+-private val SHARED_HOST_STYLE_BLOCK_RE = Regex("<style\\b[^>]*>([\\s\\S]*?)</style>", RegexOption.IGNORE_CASE)
+-private val SHARED_HOST_FULL_DOC_RE = Regex("^\\s*(?:<!doctype\\s+html\\b[^>]*>\\s*)?<html\\b", RegexOption.IGNORE_CASE)
+-private val SHARED_HOST_BODY_RE = Regex("<body\\b[^>]*>([\\s\\S]*?)</body>", RegexOption.IGNORE_CASE)
+-private val SHARED_HOST_HEAD_RE = Regex("<head\\b[^>]*>([\\s\\S]*?)</head>", RegexOption.IGNORE_CASE)
+-private val SHARED_HOST_LINK_STYLE_RE = Regex("<link\\b[^>]*rel\\s*=\\s*[\"']?stylesheet[\"']?[^>]*>", RegexOption.IGNORE_CASE)
+-private val SHARED_HOST_ROOT_SELECTOR_RE = Regex("""(^|[{},\s])(html|body)(?=[\s,{:.\[#])""", RegexOption.IGNORE_CASE)
+-
+-/** 将被提升到共享宿主顶部的子面板 CSS 中的裸 html/body 选择器限定到 .rikka-shared-slot，防止暗色面板污染普通正文颜色。 */
+-internal fun scopeHoistedPanelCss(css: String): String {
+-    if (css.isBlank()) return css
+-    return SHARED_HOST_ROOT_SELECTOR_RE.replace(css) { m ->
+-        "${m.groupValues[1]}.rikka-shared-slot"
+-    }
+-}
+-private val MD_IMAGE_RE = Regex("!\\[([^\\]]*)\\]\\(([^)\\s]+)\\)")
+-private val MD_INLINE_CODE_RE = Regex("`([^`]+)`")
+-private val MD_BOLD_RE = Regex("\\*\\*([^*]+)\\*\\*")
+-private val MD_ITALIC_RE = Regex("(?<!\\*)\\*([^*\\n]+)\\*(?!\\*)")
+-
+-private fun escapeHtmlForSharedHost(raw: String): String = buildString(raw.length) {
+-    for (ch in raw) {
+-        when (ch) {
+-            '&' -> append("&amp;")
+-            '<' -> append("&lt;")
+-            '>' -> append("&gt;")
+-            '"' -> append("&quot;")
+-            else -> append(ch)
+-        }
+-    }
+-}
+-
+-private fun formatMarkdownInlineForHost(line: String): String {
+-    var s = escapeHtmlForSharedHost(line)
+-    s = MD_IMAGE_RE.replace(s) { m ->
+-        val alt = m.groupValues[1]
+-        val url = m.groupValues[2]
+-        if (url.startsWith("http://", true) || url.startsWith("https://", true) || url.startsWith("data:image/", true) || url.startsWith("/")) {
+-            "<img src=\"$url\" alt=\"$alt\" loading=\"lazy\" />"
+-        } else {
+-            m.value
+-        }
+-    }
+-    s = MD_INLINE_CODE_RE.replace(s) { m -> "<code>${m.groupValues[1]}</code>" }
+-    s = MD_BOLD_RE.replace(s) { m -> "<strong>${m.groupValues[1]}</strong>" }
+-    s = MD_ITALIC_RE.replace(s) { m -> "<em>${m.groupValues[1]}</em>" }
+-    return s
+-}
+-
+-internal fun markdownPieceToHostHtml(md: String): String {
+-    val trimmed = md.trim()
+-    if (trimmed.isEmpty()) return ""
+-    val paragraphs = trimmed.split(Regex("\\n\\s*\\n"))
+-    return buildString {
+-        append("<div class=\"rikka-shared-md\">")
+-        for (para in paragraphs) {
+-            val lines = para.lines().map { it.trimEnd() }.filter { it.isNotEmpty() }
+-            if (lines.isEmpty()) continue
+-            val first = lines.first().trimStart()
+-            when {
+-                first.startsWith("### ") && lines.size == 1 ->
+-                    append("<h3>").append(formatMarkdownInlineForHost(first.removePrefix("### "))).append("</h3>")
+-                first.startsWith("## ") && lines.size == 1 ->
+-                    append("<h2>").append(formatMarkdownInlineForHost(first.removePrefix("## "))).append("</h2>")
+-                first.startsWith("# ") && lines.size == 1 ->
+-                    append("<h1>").append(formatMarkdownInlineForHost(first.removePrefix("# "))).append("</h1>")
+-                lines.all { it.trimStart().startsWith(">") } -> {
+-                    append("<blockquote>")
+-                    lines.forEachIndexed { idx, l ->
+-                        if (idx > 0) append("<br/>")
+-                        append(formatMarkdownInlineForHost(l.trimStart().removePrefix(">").trimStart()))
+-                    }
+-                    append("</blockquote>")
+-                }
+-                else -> {
+-                    append("<p>")
+-                    lines.forEachIndexed { idx, l ->
+-                        if (idx > 0) append("<br/>")
+-                        append(formatMarkdownInlineForHost(l))
+-                    }
+-                    append("</p>")
+-                }
+-            }
+-        }
+-        append("</div>")
+-    }
+-}
+-
+-/**
+- * 单消息共享 WebView 宿主聚合器：
+- * - 当一条消息只含 0 或 1 个 HtmlPanel 时，原样返回，保持单面板消息零变动；
+- * - 当一条消息含 2+ 个 HtmlPanel（如 20+ 个对话美化卡片，或文字+图片+交互面板混排）时，
+- *   合并为单一共享宿主 HtmlPanel，按原始顺序排布所有槽位，并对完全重复的 `<style>` 块去重，
+- *   将 N 个独立 WebView 坍缩为 1 个 WebView 实例。
+- */
+-internal fun coalesceMultiPanelPieces(pieces: List<MixedContentPiece>): List<MixedContentPiece> {
+-    val panelCount = pieces.count { it is MixedContentPiece.HtmlPanel }
+-    if (panelCount < 2) return pieces
+-
+-    val seenStyles = LinkedHashSet<String>()
+-    val hoistedStyles = mutableListOf<String>()
+-    val hoistedLinks = LinkedHashSet<String>()
+-    val slotsHtml = mutableListOf<String>()
+-    var firstTitle: String? = null
+-    var slotIdx = 0
+-
+-    for (piece in pieces) {
+-        when (piece) {
+-            is MixedContentPiece.MarkdownBody -> {
+-                val mdHtml = markdownPieceToHostHtml(piece.text)
+-                if (mdHtml.isNotEmpty()) {
+-                    slotsHtml += mdHtml
+-                }
+-            }
+-            is MixedContentPiece.HtmlPanel -> {
+-                if (firstTitle == null && piece.panelTitle.isNotBlank()) {
+-                    firstTitle = piece.panelTitle
+-                }
+-                var fragment = piece.html
+-                if (SHARED_HOST_FULL_DOC_RE.containsMatchIn(fragment)) {
+-                    val head = SHARED_HOST_HEAD_RE.find(fragment)?.groupValues?.getOrNull(1).orEmpty()
+-                    SHARED_HOST_LINK_STYLE_RE.findAll(head).forEach { hoistedLinks += it.value }
+-                    SHARED_HOST_STYLE_BLOCK_RE.findAll(head).forEach { m ->
+-                        val css = m.groupValues[1].trim()
+-                        if (css.isNotEmpty() && seenStyles.add(css)) {
+-                            hoistedStyles += "<style>${scopeHoistedPanelCss(css)}</style>"
+-                        }
+-                    }
+-                    fragment = SHARED_HOST_BODY_RE.find(fragment)?.groupValues?.getOrNull(1)?.trim() ?: fragment
+-                }
+-                fragment = SHARED_HOST_STYLE_BLOCK_RE.replace(fragment) { m ->
+-                    val css = m.groupValues[1].trim()
+-                    if (css.isNotEmpty() && seenStyles.add(css)) {
+-                        hoistedStyles += "<style>${scopeHoistedPanelCss(css)}</style>"
+-                    }
+-                    ""
+-                }.trim()
+-                if (fragment.isNotEmpty()) {
+-                    slotsHtml += "<section class=\"rikka-shared-slot\" data-slot-index=\"${slotIdx++}\">$fragment</section>"
+-                }
+-            }
+-        }
+-    }
+-
+-    if (slotsHtml.isEmpty()) return pieces
+-
+-    val baseCss = "<style data-rikka-shared-host=\"1\">" +
+-        ".rikka-shared-host{display:flex;flex-direction:column;gap:8px;width:100%;}" +
+-        ".rikka-shared-slot{width:100%;}" +
+-        ".rikka-shared-md{font-size:15px;line-height:1.65;word-break:break-word;color:var(--rikka-fg,#1c1b1f)!important;}" +
+-        ".rikka-shared-md p,.rikka-shared-md h1,.rikka-shared-md h2,.rikka-shared-md h3,.rikka-shared-md blockquote,.rikka-shared-md code,.rikka-shared-md strong,.rikka-shared-md em{color:var(--rikka-fg,#1c1b1f)!important;}" +
+-        ".rikka-shared-md p{margin:0 0 8px 0;}" +
+-        ".rikka-shared-md p:last-child{margin-bottom:0;}" +
+-        ".rikka-shared-md img{max-width:100%;height:auto;border-radius:8px;display:block;margin:6px 0;}" +
+-        ".rikka-shared-md code{padding:1px 4px;border-radius:4px;background:rgba(127,127,127,0.16);font-family:monospace;font-size:0.92em;}" +
+-        ".rikka-shared-md blockquote{margin:6px 0;padding:4px 10px;border-left:3px solid rgba(127,127,127,0.45);opacity:0.9;}" +
+-        "</style>"
+-
+-    val mergedHtml = buildString {
+-        append(baseCss)
+-        hoistedLinks.forEach { append(it) }
+-        hoistedStyles.forEach { append(it) }
+-        append("<div class=\"rikka-shared-host\" data-panel-count=\"$panelCount\">")
+-        slotsHtml.forEach { append(it) }
+-        append("</div>")
+-    }
+-
+-    val title = if (firstTitle != null) {
+-        "$firstTitle（共 $panelCount 项）"
+-    } else {
+-        "交互面板（共 $panelCount 项）"
+-    }
+-
+-    return listOf(
+-        MixedContentPiece.HtmlPanel(
+-            html = mergedHtml,
+-            panelTitle = title,
+-            subIndex = 0,
+-        )
+-    )
+-}
+-
+ /**
+  * 面板分步加载阶段状态（驱动 `PanelLoadingPlaceholderCard` 显示明确进度文案）。
+  */
+@@ -976,6 +799,8 @@ internal object ActivePanelWebViewPool {
+     private val lock = Any()
+     private val lruKeys = java.util.LinkedHashSet<String>()
+     private val priorities = HashMap<String, PanelPoolPriority>()
++    private val staticYieldFlags = HashMap<String, Boolean>()
++    private val renderProcessEpochDedup = RenderProcessEpochDeduplicator()
+     private val _activeKeysFlow = MutableStateFlow<Set<String>>(emptySet())
+     val activeKeysFlow: StateFlow<Set<String>> = _activeKeysFlow.asStateFlow()
+     private var peakActiveCount: Int = 0
+@@ -994,6 +819,10 @@ internal object ActivePanelWebViewPool {
+     }
+ 
+     fun recordRenderProcessGone(key: String?, didCrash: Boolean, priority: Int) {
++        val isNewEpoch = renderProcessEpochDedup.tryBeginEpoch()
++        if (isNewEpoch && !didCrash) {
++            Android17MemoryGuard.markTransientLowMemoryDowngrade()
++        }
+         val snapshot = synchronized(lock) {
+             renderProcessGoneCount++
+             PoolStats(lruKeys.size, peakActiveCount, evictionCount, renderProcessGoneCount, lastLimit)
+@@ -1012,6 +841,7 @@ internal object ActivePanelWebViewPool {
+         key: String,
+         maxActive: Int = MAX_ACTIVE_PANEL_WEBVIEWS,
+         priority: PanelPoolPriority = PanelPoolPriority.BACKGROUND,
++        staticYield: Boolean = false,
+     ) {
+         val limit = maxActive.coerceIn(1, HARD_MAX_ACTIVE_WEBVIEWS)
+         synchronized(lock) {
+@@ -1019,25 +849,36 @@ internal object ActivePanelWebViewPool {
+             lruKeys.remove(key)
+             lruKeys.add(key)
+             priorities[key] = priority
++            staticYieldFlags[key] = staticYield
+             while (lruKeys.size > limit) {
+                 val hardExceeded = lruKeys.size > HARD_MAX_ACTIVE_WEBVIEWS
+                 var victim: String? = null
+                 var victimRank = Int.MAX_VALUE
++                var victimStaticYield = false
+                 for (candidate in lruKeys) {
+                     if (candidate == key) continue
+                     val p = priorities[candidate] ?: PanelPoolPriority.BACKGROUND
+-                    // 正常超限时跳过正在交互/最新楼/屏幕内可见的受保护面板；仅在突破硬上限 16 时强制回收最低优先级非交互面板
+-                    if (!hardExceeded && p.rank >= PanelPoolPriority.VISIBLE.rank) continue
++                    val isStatic = staticYieldFlags[candidate] == true
++                    // 正常超限时跳过正在交互/最新楼/屏幕内可见的非静态受保护面板；静态无脚本块在饱和时允许优先让位
++                    if (!hardExceeded && p.rank >= PanelPoolPriority.VISIBLE.rank && !isStatic) continue
+                     if (hardExceeded && p == PanelPoolPriority.INTERACTING) continue
+-                    if (p.rank < victimRank) {
++                    val betterVictim = when {
++                        victim == null -> true
++                        p.rank < victimRank -> true
++                        p.rank == victimRank && isStatic && !victimStaticYield -> true
++                        else -> false
++                    }
++                    if (betterVictim) {
+                         victimRank = p.rank
++                        victimStaticYield = isStatic
+                         victim = candidate
+-                        if (victimRank == PanelPoolPriority.BACKGROUND.rank) break
++                        if (victimRank == PanelPoolPriority.BACKGROUND.rank && victimStaticYield) break
+                     }
+                 }
+                 if (victim == null) break
+                 lruKeys.remove(victim)
+                 val evictedPriority = priorities.remove(victim) ?: PanelPoolPriority.BACKGROUND
++                staticYieldFlags.remove(victim)
+                 evictionCount++
+                 DetachedPanelWebViewCache.evictAndDestroy(victim)
+                 runCatching {
+@@ -1087,6 +928,7 @@ internal object ActivePanelWebViewPool {
+     fun release(key: String) {
+         synchronized(lock) {
+             priorities.remove(key)
++            staticYieldFlags.remove(key)
+             if (lruKeys.remove(key)) {
+                 _activeKeysFlow.value = lruKeys.toSet()
+             }
+@@ -1099,6 +941,8 @@ internal object ActivePanelWebViewPool {
+         synchronized(lock) {
+             lruKeys.clear()
+             priorities.clear()
++            staticYieldFlags.clear()
++            renderProcessEpochDedup.reset()
+             _activeKeysFlow.value = emptySet()
+         }
+         DetachedPanelWebViewCache.clearAll()
+@@ -1144,6 +988,7 @@ internal object DetachedPanelWebViewCache {
+         val mountState: PanelMountState,
+         val snapshotKey: String? = null,
+         val appContext: Context? = null,
++        val contextWrapper: MutableContextWrapper? = null,
+     )
+ 
+     private val lock = Any()
+@@ -1164,7 +1009,7 @@ internal object DetachedPanelWebViewCache {
+         }
+     }
+ 
+-    fun takeContainer(key: String): CachedPanelEntry? = synchronized(lock) {
++    fun takeContainer(key: String, activityContext: Context? = null): CachedPanelEntry? = synchronized(lock) {
+         // 取走即移出离屏池：容器从此归调用方的组合所有，不再参与离屏 LRU 淘汰。
+         // 原先用 map[key] 取出后条目仍留在池里，别的面板 park 触发淘汰时，
+         // 可能把"屏幕上正在显示"的 WebView release() 掉，UI 就会永远转圈。
+@@ -1175,8 +1020,20 @@ internal object DetachedPanelWebViewCache {
+         runCatching {
+             (entry.container.parent as? ViewGroup)?.removeView(entry.container)
+         }
+-        // 与 parkContainer 的 onPause() 配对恢复该面板自身的渲染与动画/rAF。
+-        runCatching { entry.mountState.webView?.onResume() }
++        if (activityContext != null) {
++            runCatching { entry.contextWrapper?.baseContext = activityContext }
++        }
++        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++            runCatching {
++                entry.mountState.webView?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true)
++            }
++        }
++        // 与 parkContainer 的 onPause() 配对恢复该面板自身的渲染与动画/rAF，并触发重排重绘防空白帧。
++        runCatching {
++            entry.mountState.webView?.onResume()
++            entry.mountState.webView?.invalidate()
++            entry.container.requestLayout()
++        }
+         runCatching {
+             entry.mountState.webView?.evaluateJavascript(
+                 "try{if(window.__rikkaResumeOffscreen)window.__rikkaResumeOffscreen();if(window.__rikkaPanelAwaitSettled)window.__rikkaPanelAwaitSettled();}catch(e){}",
+@@ -1192,6 +1049,7 @@ internal object DetachedPanelWebViewCache {
+         mountState: PanelMountState,
+         snapshotKey: String? = null,
+         appContext: Context? = null,
++        contextWrapper: MutableContextWrapper? = null,
+     ) {
+         if (mountState.isDisposed || mountState.webView == null) return
+         val evictedList = mutableListOf<CachedPanelEntry>()
+@@ -1199,6 +1057,13 @@ internal object DetachedPanelWebViewCache {
+             runCatching {
+                 (container.parent as? ViewGroup)?.removeView(container)
+             }
++            // 离屏复归 applicationContext，彻底杜绝全局缓存持有 Activity 引用泄漏
++            runCatching {
++                val safeAppCtx = appContext?.applicationContext ?: contextWrapper?.applicationContext
++                if (safeAppCtx != null) {
++                    contextWrapper?.baseContext = safeAppCtx
++                }
++            }
+             val previous = map.put(
+                 key,
+                 CachedPanelEntry(
+@@ -1207,6 +1072,7 @@ internal object DetachedPanelWebViewCache {
+                     mountState = mountState,
+                     snapshotKey = snapshotKey,
+                     appContext = appContext,
++                    contextWrapper = contextWrapper,
+                 ),
+             )
+             if (previous != null && previous.container !== container) {
+@@ -1230,6 +1096,11 @@ internal object DetachedPanelWebViewCache {
+                     )
+                 }
+             }
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                runCatching {
++                    mountState.webView?.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
++                }
++            }
+             runCatching { mountState.webView?.onPause() }
+             while (map.size > effectiveMaxDetached()) {
+                 val it = map.entries.iterator()
+@@ -1242,6 +1113,7 @@ internal object DetachedPanelWebViewCache {
+             }
+         }
+         evictedList.forEach { old ->
++            ActivePanelWebViewPool.release(old.key)
+             runCatching {
+                 (old.container.parent as? ViewGroup)?.removeView(old.container)
+                 old.mountState.releaseAfterDehydrate(old.appContext, old.snapshotKey)
+@@ -1268,6 +1140,9 @@ internal object DetachedPanelWebViewCache {
+             all
+         }
+         if (removedList.isEmpty()) return
++        removedList.forEach { removed ->
++            ActivePanelWebViewPool.release(removed.key)
++        }
+         Handler(Looper.getMainLooper()).post {
+             removedList.forEach { removed ->
+                 runCatching {
+@@ -1653,7 +1528,7 @@ internal object PanelClassificationCache {
+  *  - 超过此高度的面板本来就已经启用内部滚动（`isCappedScrollable = true`），
+  *    多给的那部分高度用户根本看不到，纯属浪费。
+  */
+-internal const val MAX_PANEL_TEXTURE_PX = 2048
++internal const val MAX_PANEL_TEXTURE_PX = 3600
+ 
+ /** 无上限模式下的防整数溢出护栏（dp）：允许超长面板完整展开且点击后自由加长，不截断内部滚动。 */
+ internal const val UNBOUNDED_PANEL_MAX_HEIGHT_DP = 100_000
+@@ -1795,23 +1670,41 @@ fun MessageHtmlBlock(
+         displaySetting.enableWebViewOffscreenPause,
+         displaySetting.enableWebViewScrollDefer,
+         displaySetting.enableWebViewImageDownsample,
++        displaySetting.enableWebViewWarmPool,
+     ) {
+         DetachedPanelWebViewCache.offscreenPauseEnabled = displaySetting.enableWebViewOffscreenPause
+         TavernPanelLoadScheduler.scrollDeferEnabled = displaySetting.enableWebViewScrollDefer
+         TavernResourceRoute.downsampleLargeImages = displaySetting.enableWebViewImageDownsample
++        WarmWebViewPool.enabled = displaySetting.enableWebViewWarmPool
++        if (!displaySetting.enableWebViewWarmPool) {
++            WarmWebViewPool.drain()
++        }
+     }
+     val useBoundedWebViewPool = true
+     val useHibernatePool = perfEnabled && perfMode == WebViewPerfMode.HIBERNATE_POOL
+     val useLiveQuiescent = !perfEnabled || perfMode == WebViewPerfMode.LIVE_QUIESCENT
+     val useHistoricalSnapshot = perfEnabled && perfMode == WebViewPerfMode.HISTORICAL_SNAPSHOT_IMAGE
+     val totalMemBytes = remember(context) { ActivePanelWebViewPool.detectDeviceTotalMemBytes(context) }
+-    val maxActivePoolSize = remember(totalMemBytes, perfEnabled, perfMode, displaySetting.webViewMaxActiveOverride) {
+-        ActivePanelWebViewPool.resolveEffectiveMaxActive(
++    val maxActivePoolSize = remember(
++        totalMemBytes,
++        perfEnabled,
++        perfMode,
++        displaySetting.webViewMaxActiveOverride,
++        displaySetting.enableWebViewWarmPool,
++    ) {
++        val baseCap = ActivePanelWebViewPool.resolveEffectiveMaxActive(
+             totalMemBytes = totalMemBytes,
+             perfEnabled = perfEnabled,
+             perfMode = perfMode,
+             userOverride = displaySetting.webViewMaxActiveOverride,
+         )
++        if (displaySetting.webViewMaxActiveOverride <= 0 &&
++            (displaySetting.enableWebViewWarmPool || Android17MemoryGuard.isBudgetDowngraded)
++        ) {
++            Android17MemoryGuard.applyLowMemoryScale(baseCap, Android17MemoryGuard.isBudgetDowngraded)
++        } else {
++            baseCap
++        }
+     }
+     // 离屏保活上限跟随内存分级：至少 3，最多 6，且不超过活跃池本身。
+     // 否则滑出屏幕的面板会被立刻挤出，滚回来只能看到"已自动休眠"。
+@@ -2043,7 +1936,7 @@ fun MessageHtmlBlock(
+ 
+     val shouldPreferSnapshot = hasUsableSnapshot && (
+         contentSnapshotUsable ||
+-            (panelClass == PanelClass.STATIC) ||
++            (panelClass == PanelClass.STATIC && isHistoricalFloor) ||
+             (panelClass == PanelClass.ANIMATED && isHistoricalFloor && !userWokenUp) ||
+             (useHistoricalSnapshot && isHistoricalFloor) ||
+             canFreezeInteractiveHistorical ||
+@@ -2147,6 +2040,7 @@ fun MessageHtmlBlock(
+                 key = effectiveQueueKey,
+                 maxActive = maxActivePoolSize,
+                 priority = basePoolPriority,
++                staticYield = (panelClass == PanelClass.STATIC),
+             )
+         }
+         slotGranted = true
+@@ -2161,11 +2055,17 @@ fun MessageHtmlBlock(
+         }
+     }
+ 
+-    DisposableEffect(effectiveQueueKey, useBoundedWebViewPool) {
++    DisposableEffect(effectiveQueueKey, useBoundedWebViewPool, isHistoricalFloor) {
+         onDispose {
+             TavernPanelLoadScheduler.cancel(effectiveQueueKey)
+             if (useBoundedWebViewPool) {
+-                ActivePanelWebViewPool.release(effectiveQueueKey)
++                if (!isHistoricalFloor && !mountState.isDisposed) {
++                    // 最近 ≤5 条助手消息保活窗口内：滑出视口不移出活跃池，仅降级为 ADJACENT_OFFSCREEN，
++                    // 与 DetachedPanelWebViewCache 统一受全局上限 K 约束，彻底根治双池分裂。
++                    ActivePanelWebViewPool.updatePriority(effectiveQueueKey, PanelPoolPriority.ADJACENT_OFFSCREEN)
++                } else {
++                    ActivePanelWebViewPool.release(effectiveQueueKey)
++                }
+             }
+         }
+     }
+@@ -2247,7 +2147,8 @@ fun MessageHtmlBlock(
+         }
+     }
+ 
+-    if (localCrashCount > MAX_PANEL_CRASH_REBUILDS) {
++    val isQuarantined = PanelCrashQuarantine.isQuarantined(effectiveQueueKey)
++    if (isQuarantined || localCrashCount > MAX_PANEL_CRASH_REBUILDS) {
+         Column(
+             modifier = modifier
+                 .fillMaxWidth()
+@@ -2255,11 +2156,20 @@ fun MessageHtmlBlock(
+             verticalArrangement = Arrangement.spacedBy(6.dp),
+         ) {
+             Text(
+-                text = "面板「$panelTitle」渲染器连续异常退出（已自动重试 $MAX_PANEL_CRASH_REBUILDS 次）",
++                text = if (isQuarantined) {
++                    "面板「$panelTitle」在 60 秒内连续触发渲染器崩溃，已自动熔断隔离以保护当前对话"
++                } else {
++                    "面板「$panelTitle」渲染器连续异常退出（已自动重试 $MAX_PANEL_CRASH_REBUILDS 次）"
++                },
+                 style = MaterialTheme.typography.bodySmall,
+                 color = MaterialTheme.colorScheme.error,
+             )
+-            TextButton(onClick = { localCrashCount = 0 }) {
++            TextButton(
++                onClick = {
++                    PanelCrashQuarantine.clearQuarantine(effectiveQueueKey)
++                    localCrashCount = 0
++                },
++            ) {
+                 Text("手动重新加载面板")
+             }
+         }
+@@ -2449,15 +2359,62 @@ fun MessageHtmlBlock(
+ 
+         if (slotGranted && !isHibernated) {
+             key(effectiveQueueKey) {
+-                AndroidView(
++                var reattachMaskVisible by remember(effectiveQueueKey) { mutableStateOf(false) }
++                val reattachMaskSnapshot = (snapshotEntry?.takeIf { it.ready }) ?: contentSnapshot?.takeIf { it.ready }
++                val slotHeightDp = if (isPanelVisiblyReady) {
++                    boundedHeightDp.coerceAtLeast(1)
++                } else {
++                    1
++                }
++                val detachAndParkContainer: (FrameLayout) -> Unit = { container ->
++                    val ownerState = (container as? PanelScrollBridge)?.ownerState ?: mountState
++                    val freezeKey = if (isInteractiveClass) snapshotCompositeKey else null
++                    val appCtx = context.applicationContext
++                    TavernPanelLoadScheduler.markDone(effectiveQueueKey)
++                    if (useBoundedWebViewPool && !isInActivePool) {
++                        DetachedPanelWebViewCache.evictAndDestroy(effectiveQueueKey)
++                        ownerState.releaseAfterDehydrate(appCtx, freezeKey)
++                    } else if (ownerState.mounted && !ownerState.isDisposed) {
++                        if (freezeKey != null) {
++                            runCatching {
++                                ownerState.webView?.evaluateJavascript(
++                                    "window.__rikkaDehydratePanel?window.__rikkaDehydratePanel():''"
++                                ) { raw ->
++                                    if (!raw.isNullOrBlank() && raw != "null" && raw != "\"\"") {
++                                        panelDehydrateScope.launch {
++                                            PanelFrozenStateStore.parseDehydratePayload(raw)?.let { (stateJson, exportedHtml) ->
++                                                PanelFrozenStateStore.save(appCtx, freezeKey, stateJson, exportedHtml)
++                                            }
++                                        }
++                                    }
++                                }
++                            }
++                        }
++                        DetachedPanelWebViewCache.parkContainer(
++                            key = effectiveQueueKey,
++                            container = container,
++                            mountState = ownerState,
++                            snapshotKey = freezeKey,
++                            appContext = appCtx,
++                            contextWrapper = ownerState.contextWrapper,
++                        )
++                    } else {
++                        ownerState.release()
++                    }
++                }
++                Box(
+                     modifier = Modifier
+                         .fillMaxWidth()
+-                        .height(if (isPanelVisiblyReady) boundedHeightDp.dp else 0.dp),
++                        .height(slotHeightDp.dp)
++                        .clip(RectangleShape),
++                ) {
++                AndroidView(
++                    modifier = Modifier.fillMaxSize(),
+                     factory = { ctx ->
+                         TavernRuntimeManager.ensureContext(ctx)
+                         TavernRuntimeManager.ensureStarted(ctx)
+                         // 优先从离屏保活池取回已渲染好的容器，杜绝切换页面或切换方案时重新创建 WebView
+-                        val cachedEntry = DetachedPanelWebViewCache.takeContainer(effectiveQueueKey)
++                        val cachedEntry = DetachedPanelWebViewCache.takeContainer(effectiveQueueKey, ctx)
+                         if (cachedEntry != null) {
+                             // ① 先认领：容器里的 PanelBridge 绑定的是 cachedEntry.mountState，
+                             //    组合必须观察同一个实例，否则永远看不到 mounted / renderReady。
+@@ -2470,6 +2427,29 @@ fun MessageHtmlBlock(
+                                 )
+                                 mountStateRef = cachedEntry.mountState
+                             }
++                            // 瞬时快照掩蔽：吸收 Detach->Attach 1~3 帧 GPU 瓦片重建短闪（OnDraw + 80ms 超时竞态淡出）
++                            if (reattachMaskSnapshot != null) {
++                                reattachMaskVisible = true
++                                val dismissed = AtomicBoolean(false)
++                                val dismissMask = {
++                                    if (dismissed.compareAndSet(false, true)) {
++                                        handler.post { reattachMaskVisible = false }
++                                    }
++                                }
++                                val wvForDraw = cachedEntry.mountState.webView
++                                if (wvForDraw != null) {
++                                    val listener = object : ViewTreeObserver.OnDrawListener {
++                                        override fun onDraw() {
++                                            dismissMask()
++                                            handler.post {
++                                                runCatching { wvForDraw.viewTreeObserver.removeOnDrawListener(this) }
++                                            }
++                                        }
++                                    }
++                                    runCatching { wvForDraw.viewTreeObserver.addOnDrawListener(listener) }
++                                }
++                                handler.postDelayed({ dismissMask() }, 80L)
++                            }
+                             val frozenForCached = frozenExportHtml
+                             if (frozenForCached != null) {
+                                 cachedEntry.mountState.submitFrozen(frozenForCached, foregroundHex, messageKey, screenHeightDp)
+@@ -2497,7 +2477,12 @@ fun MessageHtmlBlock(
+                         }
+ 
+                         val rendererGoneHandled = AtomicBoolean(false)
+-                        val webView = WebView(ctx).apply {
++                        val warmAcquired = WarmWebViewPool.acquireOrCreate(ctx)
++                        mountState.contextWrapper = warmAcquired.contextWrapper
++                        val webView = warmAcquired.webView.apply {
++                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                                runCatching { setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, true) }
++                            }
+                             setBackgroundColor(Color.TRANSPARENT)
+                             settings.javaScriptEnabled = true
+                             settings.domStorageEnabled = true
+@@ -2660,6 +2645,9 @@ fun MessageHtmlBlock(
+                                         detail?.rendererPriorityAtExit() ?: -1
+                                     } else -1
+                                     ActivePanelWebViewPool.recordRenderProcessGone(messageKey, didCrash, priority)
++                                    if (didCrash) {
++                                        PanelCrashQuarantine.recordCrash(effectiveQueueKey)
++                                    }
+                                     DetachedPanelWebViewCache.evictAndDestroy(effectiveQueueKey)
+                                     mountState.onRendererGone()
+                                     TavernPanelLoadScheduler.markDone(effectiveQueueKey)
+@@ -2754,6 +2742,9 @@ fun MessageHtmlBlock(
+                             mountState.entryFile = entryFile
+                             loadUrl(TavernRuntimeManager.BASE_URL + entryFile)
+                         }
++                        if (displaySetting.enableWebViewWarmPool) {
++                            WarmWebViewPool.scheduleWarmUp(ctx)
++                        }
+                         PanelScrollBridge(ctx).apply {
+                             // 这个容器里的 WebView 真正归属哪份 PanelMountState（onRelease 要用）
+                             ownerState = mountState
+@@ -2811,45 +2802,22 @@ fun MessageHtmlBlock(
+                             mountState.submit(html, foregroundHex, messageKey, screenHeightDp)
+                         }
+                     },
++                    // 严禁传非空 onReset：factory 直接返回 PanelScrollBridge 而非外层固定槽位，
++                    // 若传 onReset 会触发 Compose 复用已掏空的 AndroidViewHolder 且不再调 factory，
++                    // 导致滚回屏幕时面板彻底空白（真机日志已定位）。只留 onRelease 确保滚回必走 factory -> takeContainer。
+                     onRelease = { container ->
+-                        // 容器真正的归属状态：组合里的 mountState 可能是一个从未挂过 WebView 的占位实例，
+-                        // 用它判断会把"其实已经挂载好"的容器当成未挂载，直接丢弃。
+-                        val ownerState = (container as? PanelScrollBridge)?.ownerState ?: mountState
+-                        val freezeKey = if (isInteractiveClass) snapshotCompositeKey else null
+-                        val appCtx = context.applicationContext
+-                        TavernPanelLoadScheduler.markDone(effectiveQueueKey)
+-                        if (useBoundedWebViewPool && !isInActivePool) {
+-                            // 16-slot 驱逐：先异步脱水落盘（带 250ms 主线程超时护栏），再安全销毁 WebView，消除竞态
+-                            DetachedPanelWebViewCache.evictAndDestroy(effectiveQueueKey)
+-                            ownerState.releaseAfterDehydrate(appCtx, freezeKey)
+-                        } else if (ownerState.mounted && !ownerState.isDisposed) {
+-                            if (freezeKey != null) {
+-                                runCatching {
+-                                    ownerState.webView?.evaluateJavascript(
+-                                        "window.__rikkaDehydratePanel?window.__rikkaDehydratePanel():''"
+-                                    ) { raw ->
+-                                        if (!raw.isNullOrBlank() && raw != "null" && raw != "\"\"") {
+-                                            panelDehydrateScope.launch {
+-                                                PanelFrozenStateStore.parseDehydratePayload(raw)?.let { (stateJson, exportedHtml) ->
+-                                                    PanelFrozenStateStore.save(appCtx, freezeKey, stateJson, exportedHtml)
+-                                                }
+-                                            }
+-                                        }
+-                                    }
+-                                }
+-                            }
+-                            DetachedPanelWebViewCache.parkContainer(
+-                                key = effectiveQueueKey,
+-                                container = container,
+-                                mountState = ownerState,
+-                                snapshotKey = freezeKey,
+-                                appContext = appCtx,
+-                            )
+-                        } else {
+-                            ownerState.release()
+-                        }
++                        detachAndParkContainer(container)
+                     },
+                 )
++                if (reattachMaskVisible && reattachMaskSnapshot != null && isPanelVisiblyReady) {
++                    Image(
++                        bitmap = reattachMaskSnapshot.imageBitmap,
++                        contentDescription = null,
++                        contentScale = ContentScale.FillWidth,
++                        modifier = Modifier.fillMaxSize(),
++                    )
++                }
++                }
+                 // 只有真正需要时才显示底部状态行：加载中 / 超时 / 出错。
+                 // 面板健康（renderReady 且无错误）时不显示任何按钮，避免"明明已渲染完却挂着重载"的误判。
+                 // 只有「确实还在加载」或「确实超时」才显示状态行。
+@@ -3018,6 +2986,7 @@ internal fun StTextContent(
+                     MarkdownBlock(
+                         content = preview,
+                         onClickCitation = onClickCitation,
++                        loading = true,
+                     )
+                 } else {
+                     PanelStreamingPlaceholderCard(panelTitle = extractPanelDisplayName(content, 0))
+@@ -3025,15 +2994,11 @@ internal fun StTextContent(
+             }
+             return
+         }
+-        MarkdownBlock(content = content, modifier = modifier, onClickCitation = onClickCitation)
++        MarkdownBlock(content = content, modifier = modifier, onClickCitation = onClickCitation, loading = true)
+         return
+     }
+     if (panelCandidate) {
+-        val useSharedMessageHost = LocalSettings.current.displaySetting.enableSharedMessageWebViewHost
+-        val pieces = remember(html, useSharedMessageHost) {
+-            val raw = splitMixedMessagePieces(html)
+-            if (useSharedMessageHost) coalesceMultiPanelPieces(raw) else raw
+-        }
++        val pieces = remember(html) { splitMixedMessagePieces(html) }
+         Column(
+             modifier = modifier.fillMaxWidth(),
+             verticalArrangement = Arrangement.spacedBy(6.dp),
+@@ -3099,6 +3064,10 @@ internal object PanelSnapshotStore {
+     private const val MAX_SNAPSHOT_HEIGHT = 3072
+     private val memoryMap = java.util.LinkedHashMap<String, SnapshotEntry>(16, 0.75f, true)
+ 
++    fun clearMemory() {
++        synchronized(memoryMap) { memoryMap.clear() }
++    }
++
+     fun memoryCount(): Int = synchronized(memoryMap) { memoryMap.size }
+ 
+     fun memoryBytes(): Long = synchronized(memoryMap) {
+@@ -3729,6 +3698,7 @@ internal enum class PanelUpdateAction {
+ /** 面板挂载状态（WebView 页面就绪后注入 HTML；`mountedHtml` 使用 Compose `mutableStateOf` 响应式状态）。 */
+ internal class PanelMountState {
+     @Volatile var entryFile: String = "panel.html"
++    @Volatile var contextWrapper: MutableContextWrapper? = null
+     // ── 宿主回调：由"当前存活的组合"通过 DisposableEffect 注册 ──
+     @Volatile var heightSink: ((Int) -> Unit)? = null
+     @Volatile var heightGetter: (() -> Int)? = null
+diff --git a/app/src/main/java/me/rerere/rikkahub/ui/components/message/PanelKeepAlivePolicy.kt b/app/src/main/java/me/rerere/rikkahub/ui/components/message/PanelKeepAlivePolicy.kt
+new file mode 100644
+index 0000000..ae8359f
+--- /dev/null
++++ b/app/src/main/java/me/rerere/rikkahub/ui/components/message/PanelKeepAlivePolicy.kt
+@@ -0,0 +1,182 @@
++package me.rerere.rikkahub.ui.components.message
++
++import android.app.ActivityManager
++import android.app.ApplicationExitInfo
++import android.content.Context
++import android.os.Build
++import me.rerere.ai.core.MessageRole
++
++/**
++ * 多独立 WebView 面板双约束保活策略：
++ * - 业务窗口：最近 [KEEP_ALIVE_ASSISTANT_WINDOW]（5）条助手消息内的面板保持活体与全交互；
++ * - 物理护栏：全局活体总数受物理内存分级上限 K 约束，超限时静态无脚本块优先让位。
++ */
++internal object PanelKeepAlivePolicy {
++    const val KEEP_ALIVE_ASSISTANT_WINDOW = 5
++
++    /**
++     * 仅按 [MessageRole.ASSISTANT] 从最新到最旧编号：
++     * - 最新助手消息 -> 0，次新 -> 1，…，第 5 新 -> 4（均在保活窗口内）；
++     * - 第 6 条起助手消息 -> >= 5（历史楼层）；
++     * - 非助手消息 -> -1。
++     */
++    fun computeAssistantRecencyRanks(roles: List<MessageRole>): IntArray {
++        val ranks = IntArray(roles.size) { -1 }
++        var assistantRank = 0
++        for (i in roles.lastIndex downTo 0) {
++            if (roles[i] == MessageRole.ASSISTANT) {
++                ranks[i] = assistantRank++
++            }
++        }
++        return ranks
++    }
++
++    fun isWithinAssistantKeepAliveWindow(
++        assistantRecencyRank: Int,
++        windowSize: Int = KEEP_ALIVE_ASSISTANT_WINDOW,
++    ): Boolean = assistantRecencyRank in 0 until windowSize
++}
++
++/**
++ * 单面板毒卡熔断隔离器：
++ * 同一面板在 [CRASH_WINDOW_MS]（60 秒）内连续触发 >= [CRASH_THRESHOLD]（2）次真实 Renderer 崩溃，
++ * 立即熔断隔离为原生安全错误卡片，避免问题角色卡把整段对话拖入无限白屏/闪退循环。
++ */
++internal object PanelCrashQuarantine {
++    const val CRASH_WINDOW_MS = 60_000L
++    const val CRASH_THRESHOLD = 2
++
++    private data class CrashRecord(
++        val firstCrashMs: Long,
++        val count: Int,
++        val quarantined: Boolean,
++    )
++
++    private val lock = Any()
++    private val records = HashMap<String, CrashRecord>()
++
++    fun recordCrash(key: String, nowMs: Long = currentTimeMs()): Boolean = synchronized(lock) {
++        val prev = records[key]
++        val next = if (prev == null || (nowMs - prev.firstCrashMs) > CRASH_WINDOW_MS) {
++            CrashRecord(firstCrashMs = nowMs, count = 1, quarantined = false)
++        } else {
++            val nextCount = prev.count + 1
++            CrashRecord(
++                firstCrashMs = prev.firstCrashMs,
++                count = nextCount,
++                quarantined = prev.quarantined || nextCount >= CRASH_THRESHOLD,
++            )
++        }
++        records[key] = next
++        next.quarantined
++    }
++
++    fun isQuarantined(key: String, nowMs: Long = currentTimeMs()): Boolean = synchronized(lock) {
++        val rec = records[key] ?: return false
++        if (rec.quarantined) return true
++        if ((nowMs - rec.firstCrashMs) > CRASH_WINDOW_MS) {
++            records.remove(key)
++        }
++        false
++    }
++
++    fun clearQuarantine(key: String) {
++        synchronized(lock) {
++            records.remove(key)
++        }
++    }
++
++    internal fun resetForTest() {
++        synchronized(lock) {
++            records.clear()
++        }
++    }
++
++    private fun currentTimeMs(): Long = runCatching { android.os.SystemClock.uptimeMillis() }
++        .getOrElse { System.currentTimeMillis() }
++}
++
++/**
++ * 共享 Renderer 进程死亡代次去重器：
++ * 同一波 Renderer 退出会对所有存活 WebView 连续触发 N 次 `onRenderProcessGone`，
++ * 合并为单个代次事件，避免单次低内存事件重复叠加降档。
++ */
++internal class RenderProcessEpochDeduplicator(
++    private val burstWindowMs: Long = 500L,
++) {
++    private val lock = Any()
++    private var lastEpochMs: Long = Long.MIN_VALUE
++
++    fun tryBeginEpoch(nowMs: Long = currentTimeMs()): Boolean = synchronized(lock) {
++        if (lastEpochMs != Long.MIN_VALUE && (nowMs - lastEpochMs) in 0..burstWindowMs) {
++            return false
++        }
++        lastEpochMs = nowMs
++        true
++    }
++
++    fun reset() {
++        synchronized(lock) {
++            lastEpochMs = Long.MIN_VALUE
++        }
++    }
++
++    private fun currentTimeMs(): Long = runCatching { android.os.SystemClock.uptimeMillis() }
++        .getOrElse { System.currentTimeMillis() }
++}
++
++/**
++ * 方案二（开关启用）：Android 17（targetSdk 37）冷启动内存限额强杀审计与自适应预算降档。
++ * 监测 `REASON_LOW_MEMORY` 及 `REASON_OTHER` + `MemoryLimiter:AnonSwap` 退出指纹，
++ * 命中后自动将本次会话活跃上限 K 下调 30%（最低保底 2）并禁用温池预热。
++ */
++internal object Android17MemoryGuard {
++    const val REASON_LOW_MEMORY_CODE = 3
++    const val REASON_OTHER_CODE = 13
++
++    data class ExitReasonSample(
++        val reason: Int,
++        val description: String?,
++    )
++
++    @Volatile
++    var isBudgetDowngraded: Boolean = false
++        private set
++
++    fun shouldDowngradeBudgetForExitReasons(reasons: List<ExitReasonSample>): Boolean {
++        return reasons.any { sample ->
++            sample.reason == REASON_LOW_MEMORY_CODE ||
++                (sample.reason == REASON_OTHER_CODE &&
++                    sample.description?.contains("MemoryLimiter:AnonSwap", ignoreCase = true) == true)
++        }
++    }
++
++    fun applyLowMemoryScale(baseLimit: Int, downgraded: Boolean): Int {
++        if (!downgraded) return baseLimit
++        return (baseLimit * 0.7f).toInt().coerceAtLeast(2)
++    }
++
++    fun markTransientLowMemoryDowngrade() {
++        isBudgetDowngraded = true
++    }
++
++    fun resetDowngrade() {
++        isBudgetDowngraded = false
++    }
++
++    fun auditExitReasons(context: Context): Boolean {
++        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return false
++        val samples = runCatching {
++            val am = context.applicationContext.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
++                ?: return false
++            am.getHistoricalProcessExitReasons(context.packageName, 0, 10).map { info ->
++                ExitReasonSample(reason = info.reason, description = info.description)
++            }
++        }.getOrDefault(emptyList())
++        val shouldDowngrade = shouldDowngradeBudgetForExitReasons(samples)
++        if (shouldDowngrade) {
++            isBudgetDowngraded = true
++        }
++        return shouldDowngrade
++    }
++}
+diff --git a/app/src/main/java/me/rerere/rikkahub/ui/components/message/StRegexedText.kt b/app/src/main/java/me/rerere/rikkahub/ui/components/message/StRegexedText.kt
+index 7bb2253..b0b83bf 100644
+--- a/app/src/main/java/me/rerere/rikkahub/ui/components/message/StRegexedText.kt
++++ b/app/src/main/java/me/rerere/rikkahub/ui/components/message/StRegexedText.kt
+@@ -249,7 +249,8 @@ internal fun extractQuickPlainPreview(rawText: String): String {
+  *   彻底杜绝每次点击发送时全会话所有楼层缓存集体失效、所有内嵌 WebView 面板被瞬间销毁并二次重建引发的卡死与崩溃。
+  */
+ internal object StRegexTextCache {
+-    private const val MAX_ENTRIES = 256
++    private const val MAX_ENTRIES = 64
++    internal const val MAX_TOTAL_CHARS = 2 * 1024 * 1024 // ~4 MB UTF-16 budget
+ 
+     data class CacheKey(
+         val textHash: Int,
+@@ -268,6 +269,9 @@ internal object StRegexTextCache {
+     )
+ 
+     private val map = java.util.LinkedHashMap<CacheKey, Pair<String, String>>(32, 0.75f, true)
++    private var totalChars: Int = 0
++
++    internal fun currentTotalChars(): Int = synchronized(map) { totalChars }
+ 
+     fun scriptsUseDepthFilter(scripts: List<RegexScript>, placement: Int): Boolean {
+         if (scripts.isEmpty()) return false
+@@ -315,20 +319,29 @@ internal object StRegexTextCache {
+     }
+ 
+     fun put(key: CacheKey, rawText: String, rendered: String) {
++        val entryChars = rawText.length + rendered.length
++        if (entryChars > MAX_TOTAL_CHARS / 2) return
+         synchronized(map) {
+-            map[key] = rawText to rendered
+-            while (map.size > MAX_ENTRIES) {
+-                val it = map.keys.iterator()
++            val prev = map.put(key, rawText to rendered)
++            if (prev != null) {
++                totalChars -= (prev.first.length + prev.second.length)
++            }
++            totalChars += entryChars
++            while (map.size > MAX_ENTRIES || totalChars > MAX_TOTAL_CHARS) {
++                val it = map.entries.iterator()
+                 if (!it.hasNext()) break
+-                it.next()
++                val eldest = it.next()
++                totalChars -= (eldest.value.first.length + eldest.value.second.length)
+                 it.remove()
+             }
++            if (totalChars < 0) totalChars = 0
+         }
+     }
+ 
+     fun clear() {
+         synchronized(map) {
+             map.clear()
++            totalChars = 0
+         }
+     }
+ }
+@@ -627,6 +640,7 @@ internal fun computeStRegexedText(
+     depth: Int? = null,
+     userName: String? = null,
+     conversationId: String? = null,
++    writeCache: Boolean = true,
+ ): String {
+     val text = if (shouldStripResidualThinkBlocks(rawInputText, scope, placement, scripts, depth)) {
+         RESIDUAL_THINK_STRIP_RE.replace(rawInputText, "").trimStart('\r', '\n')
+@@ -672,7 +686,7 @@ internal fun computeStRegexedText(
+         regexed
+     }
+     val rendered = postProcessAssistantRenderedText(afterFormatter, assistant, scripts, scope)
+-    StRegexTextCache.put(cacheKey, text, rendered)
++    if (writeCache) StRegexTextCache.put(cacheKey, text, rendered)
+     return rendered
+ }
+ 
+@@ -691,6 +705,7 @@ internal suspend fun computeStRegexedTextAsync(
+     depth: Int? = null,
+     userName: String? = null,
+     conversationId: String? = null,
++    writeCache: Boolean = true,
+ ): String {
+     val rawInputText = text
+     val cleanedText = if (shouldStripResidualThinkBlocks(rawInputText, scope, placement, scripts, depth)) {
+@@ -737,7 +752,7 @@ internal suspend fun computeStRegexedTextAsync(
+         regexed
+     }
+     val rendered = postProcessAssistantRenderedText(afterFormatter, assistant, scripts, scope)
+-    StRegexTextCache.put(cacheKey, cleanedText, rendered)
++    if (writeCache) StRegexTextCache.put(cacheKey, cleanedText, rendered)
+     return rendered
+ }
+ 
+@@ -760,6 +775,7 @@ internal fun rememberStRegexedTextWithStatus(
+     depth: Int? = null,
+     userName: String? = null,
+     conversationId: String? = null,
++    loading: Boolean = false,
+ ): StRegexRenderResult {
+     val formatterVersion by TavernRuntimeManager.messageFormatterVersionFlow.collectAsState()
+     val hasFormatterHooks = TavernRuntimeManager.hasMessageFormatterHooks
+@@ -820,7 +836,7 @@ internal fun rememberStRegexedTextWithStatus(
+     }
+ 
+     // 快速通道 1：<= 50KB 且无需等待 WebView MessageFormatter 钩子 → 首帧同步计算并返回，0ms 等待
+-    if (ChatPerfPolicies.shouldRunRegexSync(text.length, needsWebViewFormatter)) {
++    if (ChatPerfPolicies.shouldRunRegexSync(text.length, needsWebViewFormatter, loading = loading)) {
+         val syncResult = remember(cacheKey, text, scripts, assistant, scope, placement, depth, userName, conversationId) {
+             computeStRegexedText(text, scripts, assistant, scope, placement, depth, userName, conversationId)
+         }
+@@ -872,7 +888,11 @@ internal fun rememberStRegexedTextWithStatus(
+         initialValue = initialPreview,
+         cacheKey,
+         text,
++        loading,
+     ) {
++        if (loading) {
++            kotlinx.coroutines.delay(ChatPerfPolicies.STREAMING_REGEX_THROTTLE_MS)
++        }
+         val hit = StRegexTextCache.get(cacheKey, text)
+         value = if (hit != null) {
+             lastRenderedHolder.value = hit
+@@ -888,6 +908,7 @@ internal fun rememberStRegexedTextWithStatus(
+                     depth = depth,
+                     userName = userName,
+                     conversationId = conversationId,
++                    writeCache = !loading,
+                 )
+             }
+             lastRenderedHolder.value = computed
+diff --git a/app/src/main/java/me/rerere/rikkahub/ui/components/message/WarmWebViewPool.kt b/app/src/main/java/me/rerere/rikkahub/ui/components/message/WarmWebViewPool.kt
+new file mode 100644
+index 0000000..22c2bf3
+--- /dev/null
++++ b/app/src/main/java/me/rerere/rikkahub/ui/components/message/WarmWebViewPool.kt
+@@ -0,0 +1,167 @@
++package me.rerere.rikkahub.ui.components.message
++
++import android.content.Context
++import android.content.MutableContextWrapper
++import android.os.Build
++import android.os.Handler
++import android.os.Looper
++import android.view.View
++import android.view.ViewGroup
++import android.webkit.RenderProcessGoneDetail
++import android.webkit.WebView
++import android.webkit.WebViewClient
++import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
++
++/**
++ * 方案二（设置开关控制，默认关闭）：纯净 WebView 预热温池。
++ *
++ * 设计要点：
++ * 1. 仅存放**全新空载**的 `WebView(MutableContextWrapper(appContext))`，绝不回收带角色卡脏全局态的旧实例，
++ *    彻底避免跨卡片 `window` 变量污染；
++ * 2. 池内每一个空载实例在创建瞬间即绑定 `SafeWarmWebViewClient`（100% 覆写 `onRenderProcessGone` 返回 `true`）
++ *    并降级为 `RENDERER_PRIORITY_WAIVED`，杜绝未覆写回调导致的宿主连坐闪退；
++ * 3. 当用户关闭开关、`onTrimMemory` 触发或 Android 17 `AnonSwap` 审计降档时，立即 `drain()` 清空，保证零常驻底噪。
++ */
++internal object WarmWebViewPool {
++    internal data class WarmEntry(
++        val webView: WebView,
++        val contextWrapper: MutableContextWrapper,
++    )
++
++    private val lock = Any()
++    private val pool = ArrayDeque<WarmEntry>()
++    private val mainHandler = Handler(Looper.getMainLooper())
++
++    @Volatile
++    var enabled: Boolean = false
++
++    fun targetCapacity(totalMemBytes: Long): Int {
++        if (!enabled || Android17MemoryGuard.isBudgetDowngraded) return 0
++        return when {
++            totalMemBytes >= ActivePanelWebViewPool.MEM_TIER_HIGH_THRESHOLD_BYTES -> 2
++            totalMemBytes >= ActivePanelWebViewPool.MEM_TIER_MID_THRESHOLD_BYTES -> 1
++            else -> 0
++        }
++    }
++
++    fun size(): Int = synchronized(lock) { pool.size }
++
++    /**
++     * 尝试从温池借出一个纯净预热 WebView，并把其 `MutableContextWrapper.baseContext` 切换至当前宿主上下文。
++     */
++    fun acquireOrCreate(activityContext: Context): WarmEntry {
++        val pooled = synchronized(lock) {
++            if (pool.isNotEmpty()) pool.removeFirst() else null
++        }
++        if (pooled != null) {
++            pooled.contextWrapper.baseContext = activityContext
++            runCatching { pooled.webView.onResume() }
++            return pooled
++        }
++        val wrapper = MutableContextWrapper(activityContext)
++        val wv = createBaseWebView(wrapper)
++        return WarmEntry(webView = wv, contextWrapper = wrapper)
++    }
++
++    /**
++     * 在主线程空闲时按目标容量补足 1 个纯净空载实例（仅在开关开启且未触发低内存降档时生效）。
++     */
++    fun scheduleWarmUp(context: Context) {
++        if (!enabled || Android17MemoryGuard.isBudgetDowngraded) return
++        val appCtx = context.applicationContext
++        val totalMem = ActivePanelWebViewPool.detectDeviceTotalMemBytes(appCtx)
++        val cap = targetCapacity(totalMem)
++        if (cap <= 0) return
++        synchronized(lock) {
++            if (pool.size >= cap) return
++        }
++        mainHandler.postDelayed({
++            if (!enabled || Android17MemoryGuard.isBudgetDowngraded) return@postDelayed
++            synchronized(lock) {
++                if (pool.size >= cap) return@postDelayed
++            }
++            runCatching {
++                val wrapper = MutableContextWrapper(appCtx)
++                val wv = createBaseWebView(wrapper)
++                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++                    wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
++                }
++                wv.onPause()
++                val entry = WarmEntry(webView = wv, contextWrapper = wrapper)
++                val accepted = synchronized(lock) {
++                    if (enabled && !Android17MemoryGuard.isBudgetDowngraded && pool.size < cap) {
++                        pool.addLast(entry)
++                        true
++                    } else {
++                        false
++                    }
++                }
++                if (!accepted) {
++                    destroyEntryOnMain(entry)
++                }
++            }
++        }, 350L)
++    }
++
++    fun drain() {
++        val drained = synchronized(lock) {
++            val all = pool.toList()
++            pool.clear()
++            all
++        }
++        if (drained.isEmpty()) return
++        val releaseAll = {
++            drained.forEach { destroyEntryOnMain(it) }
++        }
++        if (Looper.myLooper() == Looper.getMainLooper()) {
++            releaseAll()
++        } else {
++            mainHandler.post(releaseAll)
++        }
++    }
++
++    private fun createBaseWebView(wrapper: MutableContextWrapper): WebView {
++        return WebView(wrapper).apply {
++            setLayerType(View.LAYER_TYPE_NONE, null)
++            webViewClient = object : WebViewClient() {
++                override fun onRenderProcessGone(
++                    view: WebView,
++                    detail: RenderProcessGoneDetail?,
++                ): Boolean {
++                    removeEntryByWebView(view)
++                    runCatching {
++                        (view.parent as? ViewGroup)?.removeView(view)
++                        view.destroy()
++                    }
++                    TavernRuntimeManager.appendLog(
++                        "warn",
++                        "[warm-pool] idle warm WebView renderer gone, safely destroyed",
++                    )
++                    return true
++                }
++            }
++        }
++    }
++
++    private fun removeEntryByWebView(target: WebView) {
++        synchronized(lock) {
++            val it = pool.iterator()
++            while (it.hasNext()) {
++                if (it.next().webView === target) {
++                    it.remove()
++                    break
++                }
++            }
++        }
++    }
++
++    private fun destroyEntryOnMain(entry: WarmEntry) {
++        runCatching {
++            entry.contextWrapper.baseContext = entry.contextWrapper.applicationContext
++            (entry.webView.parent as? ViewGroup)?.removeView(entry.webView)
++            entry.webView.stopLoading()
++            entry.webView.loadUrl("about:blank")
++            entry.webView.destroy()
++        }
++    }
++}
+diff --git a/app/src/main/java/me/rerere/rikkahub/ui/components/richtext/Markdown.kt b/app/src/main/java/me/rerere/rikkahub/ui/components/richtext/Markdown.kt
+index 9660beb..aa9b057 100644
+--- a/app/src/main/java/me/rerere/rikkahub/ui/components/richtext/Markdown.kt
++++ b/app/src/main/java/me/rerere/rikkahub/ui/components/richtext/Markdown.kt
+@@ -232,17 +232,23 @@ private fun ASTNode.containsHtml(): Boolean {
+     return children.any { it.containsHtml() }
+ }
+ 
+-private val markdownParseCache = object : LruCache<String, MarkdownParseResult>(2 * 1024 * 1024) {
+-    override fun sizeOf(key: String, value: MarkdownParseResult): Int = key.length.coerceAtLeast(1)
++private val markdownParseCache = object : LruCache<String, MarkdownParseResult>(12 * 1024 * 1024) {
++    override fun sizeOf(key: String, value: MarkdownParseResult): Int = (key.length * 32).coerceAtLeast(1024)
++}
++
++internal fun clearMarkdownParseCache() {
++    markdownParseCache.evictAll()
+ }
+ private val LocalMarkdownQuoteColor = staticCompositionLocalOf<Color?> { null }
+ 
+-private fun parseMarkdown(content: String): MarkdownParseResult {
++private fun parseMarkdown(content: String, writeCache: Boolean = true): MarkdownParseResult {
+     markdownParseCache.get(content)?.let { return it }
+     val preprocessed = preProcess(content)
+     val astTree = parser.buildMarkdownTreeFromString(preprocessed)
+     val result = MarkdownParseResult(preprocessed, astTree, astTree.containsHtml())
+-    markdownParseCache.put(content, result)
++    if (writeCache && content.length <= 256 * 1024) {
++        markdownParseCache.put(content, result)
++    }
+     return result
+ }
+ 
+@@ -303,7 +309,8 @@ fun MarkdownBlock(
+     content: String,
+     modifier: Modifier = Modifier,
+     style: TextStyle = LocalTextStyle.current,
+-    onClickCitation: (String) -> Unit = {}
++    onClickCitation: (String) -> Unit = {},
++    loading: Boolean = false,
+ ) {
+     val settings = LocalSettings.current.displaySetting
+     if (settings.enableRichTextEngine) {
+@@ -327,7 +334,7 @@ fun MarkdownBlock(
+     var (data, setData) = remember {
+         val cached = markdownParseCache.get(content)
+         val initial = if (me.rerere.rikkahub.ui.components.message.ChatPerfPolicies.shouldParseMarkdownSync(content.length, cached != null)) {
+-            cached ?: parseMarkdown(content)
++            cached ?: parseMarkdown(content, writeCache = !loading)
+         } else {
+             MarkdownParseResult("", parser.buildMarkdownTreeFromString(""), false)
+         }
+@@ -337,10 +344,16 @@ fun MarkdownBlock(
+     // 监听内容变化，重新解析AST树
+     // 这里在后台线程解析AST树, 防止频繁更新的时候掉帧
+     val updatedContent by rememberUpdatedState(content)
++    val updatedLoading by rememberUpdatedState(loading)
+     LaunchedEffect(Unit) {
+-        snapshotFlow { updatedContent }
++        snapshotFlow { updatedContent to updatedLoading }
+             .distinctUntilChanged()
+-            .mapLatest { parseMarkdown(it) }
++            .mapLatest { (raw, isStreaming) ->
++                if (isStreaming) {
++                    kotlinx.coroutines.delay(me.rerere.rikkahub.ui.components.message.ChatPerfPolicies.STREAMING_MARKDOWN_THROTTLE_MS)
++                }
++                parseMarkdown(raw, writeCache = !isStreaming)
++            }
+             .catch { exception -> exception.printStackTrace() }
+             .flowOn(Dispatchers.Default)
+             .collect { setData(it) }
+@@ -355,6 +368,7 @@ fun MarkdownBlock(
+             modifier = modifier,
+             style = style,
+             onClickCitation = onClickCitation,
++            loading = loading,
+         )
+     } else {
+         CompositionLocalProvider(LocalMarkdownQuoteColor provides quoteComposeColor) {
+diff --git a/app/src/main/java/me/rerere/rikkahub/ui/components/richtext/MarkdownNew.kt b/app/src/main/java/me/rerere/rikkahub/ui/components/richtext/MarkdownNew.kt
+index a607e72..4f63162 100644
+--- a/app/src/main/java/me/rerere/rikkahub/ui/components/richtext/MarkdownNew.kt
++++ b/app/src/main/java/me/rerere/rikkahub/ui/components/richtext/MarkdownNew.kt
+@@ -94,8 +94,12 @@ private val INLINE_LATEX_REGEX = Regex("\\\\\\((.+?)\\\\\\)")
+ private val BLOCK_LATEX_REGEX = Regex("\\\\\\[(.+?)\\\\\\]", RegexOption.DOT_MATCHES_ALL)
+ private val CODE_BLOCK_REGEX = Regex("```[\\s\\S]*?```|`[^`\\n]*`", RegexOption.DOT_MATCHES_ALL)
+ 
+-private val jsoupDocumentCache = object : LruCache<String, Document>(2 * 1024 * 1024) {
+-    override fun sizeOf(key: String, value: Document): Int = key.length.coerceAtLeast(1)
++private val jsoupDocumentCache = object : LruCache<String, Document>(8 * 1024 * 1024) {
++    override fun sizeOf(key: String, value: Document): Int = (key.length * 48).coerceAtLeast(1024)
++}
++
++internal fun clearJsoupDocumentCache() {
++    jsoupDocumentCache.evictAll()
+ }
+ 
+ internal val QUOTE_REGEX = Regex(
+@@ -138,12 +142,13 @@ fun MarkdownNew(
+     modifier: Modifier = Modifier,
+     style: TextStyle = LocalTextStyle.current,
+     onClickCitation: (String) -> Unit = {},
++    loading: Boolean = false,
+ ) {
+     var document by remember {
+         mutableStateOf(
+             jsoupDocumentCache.get(content) ?: if (content.length <= 2048) {
+                 val parsed = runCatching { Jsoup.parse(generateMarkdownHtml(content)) }.getOrElse { Jsoup.parse("") }
+-                jsoupDocumentCache.put(content, parsed)
++                if (!loading && content.length <= 160 * 1024) jsoupDocumentCache.put(content, parsed)
+                 parsed
+             } else {
+                 null
+@@ -152,14 +157,20 @@ fun MarkdownNew(
+     }
+ 
+     val updatedContent by rememberUpdatedState(content)
++    val updatedLoading by rememberUpdatedState(loading)
+     LaunchedEffect(Unit) {
+-        snapshotFlow { updatedContent }
++        snapshotFlow { updatedContent to updatedLoading }
+             .distinctUntilChanged()
+-            .mapLatest { raw ->
++            .mapLatest { (raw, isStreaming) ->
++                if (isStreaming) {
++                    kotlinx.coroutines.delay(me.rerere.rikkahub.ui.components.message.ChatPerfPolicies.STREAMING_MARKDOWN_THROTTLE_MS)
++                }
+                 jsoupDocumentCache.get(raw)?.let { return@mapLatest it }
+                 val generatedHtml = generateMarkdownHtml(raw)
+                 val parsed = runCatching { Jsoup.parse(generatedHtml) }.getOrElse { Jsoup.parse("") }
+-                jsoupDocumentCache.put(raw, parsed)
++                if (!isStreaming && raw.length <= 160 * 1024) {
++                    jsoupDocumentCache.put(raw, parsed)
++                }
+                 parsed
+             }
+             .catch { it.printStackTrace() }
+diff --git a/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatList.kt b/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatList.kt
+index 132fff5..a451b5d 100644
+--- a/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatList.kt
++++ b/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/ChatList.kt
+@@ -477,6 +477,12 @@ private fun ChatListNormal(
+             currentAssistant.background != null
+         val backgroundColor = MaterialTheme.colorScheme.background
+ 
++        val assistantRecencyRanks = remember(conversation.messageNodes) {
++            me.rerere.rikkahub.ui.components.message.PanelKeepAlivePolicy.computeAssistantRecencyRanks(
++                conversation.messageNodes.map { it.currentMessage.role },
++            )
++        }
++
+         ChatFontProvider(displaySetting = settings.displaySetting) {
+             LazyColumn(
+                 state = state,
+@@ -560,6 +566,9 @@ private fun ChatListNormal(
+                             onToolApproval = onToolApproval,
+                             onToolAnswer = onToolAnswer,
+                             lastMessage = index == lastMessageIndex,
++                            isHistoricalFloor = !me.rerere.rikkahub.ui.components.message.PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(
++                                assistantRecencyRanks.getOrElse(index) { -1 },
++                            ),
+                             messageDepth = (lastMessageIndex - index).coerceAtLeast(0),
+                             messageIndex = index,
+                         )
+diff --git a/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/GroupChatPage.kt b/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/GroupChatPage.kt
+index 0554c08..18e7006 100644
+--- a/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/GroupChatPage.kt
++++ b/app/src/main/java/me/rerere/rikkahub/ui/pages/chat/GroupChatPage.kt
+@@ -983,6 +983,11 @@ fun GroupChatPage(groupId: String) {
+                         Text(speaker.name, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Medium)
+                     }
+                 }
++                val groupAssistantRanks = remember(messageNodes) {
++                    me.rerere.rikkahub.ui.components.message.PanelKeepAlivePolicy.computeAssistantRecencyRanks(
++                        messageNodes.map { it.currentMessage.role },
++                    )
++                }
+                 ChatMessage(
+                     node = node,
+                     assistant = speaker ?: members.firstOrNull(),
+@@ -990,6 +995,9 @@ fun GroupChatPage(groupId: String) {
+                     model = null,
+                     loading = (isGenerating || queueStatus.contains("正在")) && index >= messageNodes.lastIndex - 2,
+                     lastMessage = index == messageNodes.lastIndex,
++                    isHistoricalFloor = !me.rerere.rikkahub.ui.components.message.PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(
++                        groupAssistantRanks.getOrElse(index) { -1 },
++                    ),
+                     messageDepth = (messageNodes.lastIndex - index).coerceAtLeast(0),
+                     onRegenerate = {
+                         val target = node.messages[node.selectIndex]
+diff --git a/app/src/main/java/me/rerere/rikkahub/ui/pages/setting/components/WebViewPerfReductionCard.kt b/app/src/main/java/me/rerere/rikkahub/ui/pages/setting/components/WebViewPerfReductionCard.kt
+index 0842e69..0dcdaa2 100644
+--- a/app/src/main/java/me/rerere/rikkahub/ui/pages/setting/components/WebViewPerfReductionCard.kt
++++ b/app/src/main/java/me/rerere/rikkahub/ui/pages/setting/components/WebViewPerfReductionCard.kt
+@@ -89,29 +89,6 @@ fun WebViewPerfReductionCard(
+         modifier = modifier,
+         title = { Text("WebView 渲染与性能降低设置") },
+     ) {
+-        item(
+-            headlineContent = { Text("webview面板呈现方案") },
+-            supportingContent = {
+-                Text(
+-                    if (displaySetting.enableSharedMessageWebViewHost) {
+-                        "已开启：将单条助手消息内的多面板合并至 1 个共享 WebView 宿主（受 2048px 安全高度保护防屏闪，超长自动内部滚动）。"
+-                    } else {
+-                        "已关闭：使用原有方案，每个 HTML 面板独立创建 WebView 渲染（受 2048px 安全高度保护防屏闪）。"
+-                    }
+-                )
+-            },
+-            trailingContent = {
+-                Switch(
+-                    checked = displaySetting.enableSharedMessageWebViewHost,
+-                    onCheckedChange = { enabled ->
+-                        onUpdateDisplaySetting(
+-                            displaySetting.copy(enableSharedMessageWebViewHost = enabled)
+-                        )
+-                    },
+-                )
+-            },
+-        )
+-
+         item(
+             headlineContent = { Text("性能降低开关") },
+             supportingContent = {
+@@ -211,6 +188,26 @@ fun WebViewPerfReductionCard(
+             },
+         )
+ 
++        item(
++            headlineContent = { Text("WebView 温池预热与 A17 内存护栏（实验）") },
++            supportingContent = {
++                Text("开启后预热 1–2 个纯净空载 WebView 加速第 6 条起历史面板点击唤醒，并在检测到系统内存限额强杀后自动下调活体上限 30%；关闭时零常驻底噪。")
++            },
++            trailingContent = {
++                Switch(
++                    checked = displaySetting.enableWebViewWarmPool,
++                    onCheckedChange = { enabled ->
++                        onUpdateDisplaySetting(displaySetting.copy(enableWebViewWarmPool = enabled))
++                        me.rerere.rikkahub.ui.components.message.WarmWebViewPool.enabled = enabled
++                        if (!enabled) {
++                            me.rerere.rikkahub.ui.components.message.WarmWebViewPool.drain()
++                            me.rerere.rikkahub.ui.components.message.Android17MemoryGuard.resetDowngrade()
++                        }
++                    },
++                )
++            },
++        )
++
+         if (displaySetting.enableWebViewPerfReduction) {
+             item(
+                 headlineContent = {
+diff --git a/app/src/test/java/me/rerere/rikkahub/data/ai/StreamingMemoryGuardTest.kt b/app/src/test/java/me/rerere/rikkahub/data/ai/StreamingMemoryGuardTest.kt
+new file mode 100644
+index 0000000..4a16668
+--- /dev/null
++++ b/app/src/test/java/me/rerere/rikkahub/data/ai/StreamingMemoryGuardTest.kt
+@@ -0,0 +1,114 @@
++package me.rerere.rikkahub.data.ai
++
++import me.rerere.ai.core.MessageRole
++import me.rerere.ai.ui.StreamChunk
++import me.rerere.ai.ui.StreamChunkHandler
++import me.rerere.ai.ui.UIMessage
++import me.rerere.ai.ui.UIMessagePart
++import me.rerere.rikkahub.data.model.AssistantAffectScope
++import me.rerere.rikkahub.ui.components.message.ChatPerfPolicies
++import me.rerere.rikkahub.ui.components.message.StRegexTextCache
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class StreamingMemoryGuardTest {
++
++    @Test
++    fun streamChunkHandler_handlesManyDeltasAccuratelyWithStringBuilder() {
++        val handler = StreamChunkHandler()
++        var messages = listOf(UIMessage(role = MessageRole.USER, parts = listOf(UIMessagePart.Text("hi"))))
++        messages = handler.handle(messages, StreamChunk.TextStart("t1"))
++        val expected = StringBuilder()
++        for (i in 0 until 1500) {
++            val piece = "chunk-$i-"
++            expected.append(piece)
++            messages = handler.handle(messages, StreamChunk.TextDelta("t1", piece))
++        }
++        messages = handler.handle(messages, StreamChunk.TextEnd("t1"))
++
++        val text = (messages.last().parts.single() as UIMessagePart.Text).text
++        assertEquals(expected.toString(), text)
++    }
++
++    @Test
++    fun streamDeltaBatcher_coalescesConsecutiveTextAndReasoningDeltasInOrder() {
++        val batcher = StreamDeltaBatcher(flushIntervalMs = 50L)
++        val emitted = mutableListOf<StreamChunk>()
++        var now = 1000L
++
++        batcher.offer(StreamChunk.TextStart("t1"), now) { emitted.add(it) }
++        batcher.offer(StreamChunk.TextDelta("t1", "Hello "), now + 5) { emitted.add(it) }
++        batcher.offer(StreamChunk.TextDelta("t1", "world"), now + 10) { emitted.add(it) }
++        batcher.offer(StreamChunk.TextDelta("t1", "!"), now + 20) { emitted.add(it) }
++        // Within 50ms window, deltas stay buffered
++        assertEquals(1, emitted.size)
++        assertTrue(emitted[0] is StreamChunk.TextStart)
++
++        // Past 50ms window -> flushes as a single coalesced TextDelta
++        batcher.offer(StreamChunk.TextDelta("t1", " Next"), now + 60) { emitted.add(it) }
++        assertEquals(2, emitted.size)
++        assertEquals("Hello world! Next", (emitted[1] as StreamChunk.TextDelta).text)
++
++        // Non-delta chunk flushes any pending delta first to preserve strict ordering
++        batcher.offer(StreamChunk.TextDelta("t1", " tail"), now + 65) { emitted.add(it) }
++        batcher.offer(StreamChunk.TextEnd("t1"), now + 70) { emitted.add(it) }
++        assertEquals(4, emitted.size)
++        assertEquals(" tail", (emitted[2] as StreamChunk.TextDelta).text)
++        assertTrue(emitted[3] is StreamChunk.TextEnd)
++    }
++
++    @Test
++    fun stRegexTextCache_enforcesTotalCharBudgetToPreventStreamingOom() {
++        StRegexTextCache.clear()
++        val bigRaw = "A".repeat(250_000)
++        val bigRendered = "B".repeat(250_000)
++        // Inserting 12 x 500K chars = 6M chars (~12MB UTF-16) must stay bounded under budget
++        for (i in 0 until 12) {
++            val raw = "$i:$bigRaw"
++            val rendered = "$i:$bigRendered"
++            val key = StRegexTextCache.keyOf(
++                text = raw,
++                scripts = emptyList(),
++                assistant = null,
++                scope = AssistantAffectScope.ASSISTANT,
++                placement = 2,
++            )
++            StRegexTextCache.put(key, raw, rendered)
++        }
++        assertTrue(
++            "StRegexTextCache total chars must stay within budget, got=${StRegexTextCache.currentTotalChars()}",
++            StRegexTextCache.currentTotalChars() <= StRegexTextCache.MAX_TOTAL_CHARS,
++        )
++        StRegexTextCache.clear()
++    }
++
++    @Test
++    fun chatPerfPolicies_disablesSyncRegexWhileStreaming() {
++        assertFalse(ChatPerfPolicies.shouldRunRegexSync(textLength = 500, needsWebViewFormatter = false, loading = true))
++        assertTrue(ChatPerfPolicies.shouldRunRegexSync(textLength = 500, needsWebViewFormatter = false, loading = false))
++    }
++
++    @Test
++    fun chatMessage_buffersAssistantStreamingAndCapsPreviewLength() {
++        assertTrue(me.rerere.rikkahub.ui.components.message.shouldBufferAssistantStreaming(MessageRole.ASSISTANT, loading = true))
++        assertFalse(me.rerere.rikkahub.ui.components.message.shouldBufferAssistantStreaming(MessageRole.ASSISTANT, loading = false))
++        assertFalse(me.rerere.rikkahub.ui.components.message.shouldBufferAssistantStreaming(MessageRole.USER, loading = true))
++
++        val huge = "X".repeat(10_000) + "TAIL_END"
++        val preview = me.rerere.rikkahub.ui.components.message.formatStreamingBufferPreview(huge, maxPreviewChars = 4000)
++        assertTrue(preview.endsWith("TAIL_END"))
++        assertTrue(preview.length < 4100)
++    }
++
++    @Test
++    fun messageHtmlBlock_defaultsToGpuSafeHeightCapToPreventFlicker() {
++        val (displayDp, cappedScrollable) = me.rerere.rikkahub.ui.components.message.computePanelHeightConstraint(
++            rawContentHeightDp = 4200,
++            density = 3.0f,
++        )
++        assertTrue("单个超长面板应受 GPU 安全高度保护防屏闪，got=$displayDp", displayDp <= 1600)
++        assertTrue(cappedScrollable)
++    }
++}
+diff --git a/app/src/test/java/me/rerere/rikkahub/ui/components/message/ChatPerfPoliciesTest.kt b/app/src/test/java/me/rerere/rikkahub/ui/components/message/ChatPerfPoliciesTest.kt
+index a4ebf05..8ca4950 100644
+--- a/app/src/test/java/me/rerere/rikkahub/ui/components/message/ChatPerfPoliciesTest.kt
++++ b/app/src/test/java/me/rerere/rikkahub/ui/components/message/ChatPerfPoliciesTest.kt
+@@ -97,7 +97,7 @@ class ChatPerfPoliciesTest {
+ 
+         // 有上限模式保持向后兼容
+         val (cappedH, cappedScroll) = computePanelHeightConstraint(1383, density = 2.8125f, unboundedHeight = false)
+-        assertEquals(728, cappedH)
++        assertEquals(1280, cappedH)
+         assertTrue(cappedScroll)
+     }
+ 
+diff --git a/app/src/test/java/me/rerere/rikkahub/ui/components/message/MultiPanelSharedHostTest.kt b/app/src/test/java/me/rerere/rikkahub/ui/components/message/MultiPanelSharedHostTest.kt
+deleted file mode 100644
+index 88d4eba..0000000
+--- a/app/src/test/java/me/rerere/rikkahub/ui/components/message/MultiPanelSharedHostTest.kt
++++ /dev/null
+@@ -1,95 +0,0 @@
+-package me.rerere.rikkahub.ui.components.message
+-
+-import org.junit.Assert.assertEquals
+-import org.junit.Assert.assertTrue
+-import org.junit.Test
+-
+-class MultiPanelSharedHostTest {
+-
+-    @Test
+-    fun coalesceMultiPanelPieces_singlePanel_keepsOriginalStructure() {
+-        val pieces = listOf(
+-            MixedContentPiece.MarkdownBody("开场白文字", 0),
+-            MixedContentPiece.HtmlPanel("<div class=\"card\">单面板</div>", "状态栏", 1),
+-        )
+-        val result = coalesceMultiPanelPieces(pieces)
+-        assertEquals(2, result.size)
+-        assertTrue(result[0] is MixedContentPiece.MarkdownBody)
+-        assertTrue(result[1] is MixedContentPiece.HtmlPanel)
+-    }
+-
+-    @Test
+-    fun coalesceMultiPanelPieces_twentyDialoguePanels_collapsesIntoSingleSharedHostAndDeduplicatesCss() {
+-        val repeatedCss = "<style>.nvn-dialogue{padding:12px;border-radius:10px;}</style>"
+-        val pieces = (0 until 22).map { idx ->
+-            MixedContentPiece.HtmlPanel(
+-                html = "$repeatedCss<div class=\"nvn-dialogue\">第 ${idx + 1} 段剧情对话</div>",
+-                panelTitle = "对话卡片",
+-                subIndex = idx,
+-            )
+-        }
+-
+-        val result = coalesceMultiPanelPieces(pieces)
+-        assertEquals("22 个面板应合并为 1 个共享宿主 WebView", 1, result.size)
+-        val merged = result.single() as MixedContentPiece.HtmlPanel
+-        assertTrue(merged.html.contains("data-panel-count=\"22\""))
+-        assertTrue(merged.html.contains("data-slot-index=\"0\""))
+-        assertTrue(merged.html.contains("data-slot-index=\"21\""))
+-        // 相同 <style> 应去重，只保留 1 份
+-        val cssOccurrences = Regex("\\.nvn-dialogue\\{padding:12px;border-radius:10px;\\}").findAll(merged.html).count()
+-        assertEquals("重复 CSS 应去重为 1 份", 1, cssOccurrences)
+-    }
+-
+-    @Test
+-    fun coalesceMultiPanelPieces_mixedTextImageAndInteractivePanels_preservesOrderInSingleHost() {
+-        val pieces = listOf(
+-            MixedContentPiece.MarkdownBody("普通文字与图片：\n![封面](https://example.com/a.png)", 0),
+-            MixedContentPiece.HtmlPanel("<div class=\"banner\">美化横幅</div>", "横幅", 1),
+-            MixedContentPiece.MarkdownBody("**中间旁白**", 2),
+-            MixedContentPiece.HtmlPanel("<div class=\"form\"><input type=\"text\" /><button onclick=\"send()\">发送</button></div>", "交互表单", 3),
+-        )
+-
+-        val result = coalesceMultiPanelPieces(pieces)
+-        assertEquals(1, result.size)
+-        val merged = result.single() as MixedContentPiece.HtmlPanel
+-        val html = merged.html
+-        val imgIdx = html.indexOf("<img src=\"https://example.com/a.png\"")
+-        val bannerIdx = html.indexOf("美化横幅")
+-        val mdIdx = html.indexOf("<strong>中间旁白</strong>")
+-        val inputIdx = html.indexOf("<input type=\"text\"")
+-        assertTrue("所有元素应存在", imgIdx > 0 && bannerIdx > 0 && mdIdx > 0 && inputIdx > 0)
+-        assertTrue("顺序应严格保持: 图文 -> 横幅 -> 旁白 -> 交互表单", imgIdx < bannerIdx && bannerIdx < mdIdx && mdIdx < inputIdx)
+-    }
+-
+-    @Test
+-    fun computePanelHeightConstraint_defaultCapped_prevents11323dpGpuTextureOverflow() {
+-        val (displayDp, scrollable) = computePanelHeightConstraint(
+-            rawContentHeightDp = 11323,
+-            density = 3.0f,
+-        )
+-        assertTrue("单面板高度必须受 2048px 保护，当前=$displayDp", displayDp <= 728)
+-        assertTrue("超长面板必须启用内部滚动", scrollable)
+-    }
+-
+-    @Test
+-    fun displaySetting_sharedMessageHostSwitch_defaultsEnabledAndDeserializesOldJson() {
+-        val def = me.rerere.rikkahub.data.datastore.DisplaySetting()
+-        assertTrue("webview面板呈现方案默认应开启", def.enableSharedMessageWebViewHost)
+-        val json = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }
+-        val decoded = json.decodeFromString<me.rerere.rikkahub.data.datastore.DisplaySetting>("{}")
+-        assertTrue("旧配置缺少该字段时应回退默认开启", decoded.enableSharedMessageWebViewHost)
+-    }
+-
+-    @Test
+-    fun coalesceMultiPanelPieces_darkPanelBodyCss_doesNotTurnMarkdownTextWhite() {
+-        val pieces = listOf(
+-            MixedContentPiece.MarkdownBody("浅色主题下的普通正文", 0),
+-            MixedContentPiece.HtmlPanel("<style>body { color: #ffffff; }</style><div class=\"card\">暗色面板1</div>", "面板1", 1),
+-            MixedContentPiece.HtmlPanel("<style>html, body { color: #f5f5f5; }</style><div class=\"card\">暗色面板2</div>", "面板2", 2),
+-        )
+-        val merged = (coalesceMultiPanelPieces(pieces).single() as MixedContentPiece.HtmlPanel).html
+-        assertTrue(merged.contains("color:var(--rikka-fg,#1c1b1f)!important;"))
+-        assertTrue("裸 body 选择器应限定到 .rikka-shared-slot", !merged.contains("<style>body {"))
+-        assertTrue(merged.contains(".rikka-shared-slot { color: #ffffff; }"))
+-    }
+-}
+diff --git a/app/src/test/java/me/rerere/rikkahub/ui/components/message/PanelKeepAlivePolicyTest.kt b/app/src/test/java/me/rerere/rikkahub/ui/components/message/PanelKeepAlivePolicyTest.kt
+new file mode 100644
+index 0000000..2785f6f
+--- /dev/null
++++ b/app/src/test/java/me/rerere/rikkahub/ui/components/message/PanelKeepAlivePolicyTest.kt
+@@ -0,0 +1,157 @@
++package me.rerere.rikkahub.ui.components.message
++
++import me.rerere.ai.core.MessageRole
++import org.junit.Assert.assertArrayEquals
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class PanelKeepAlivePolicyTest {
++
++    @Test
++    fun computeAssistantRecencyRanksCountsOnlyAssistantMessages() {
++        val roles = listOf(
++            MessageRole.SYSTEM,    // 0 -> -1
++            MessageRole.USER,      // 1 -> -1
++            MessageRole.ASSISTANT, // 2 -> rank 5 (6th latest -> historical)
++            MessageRole.USER,      // 3 -> -1
++            MessageRole.ASSISTANT, // 4 -> rank 4 (in window)
++            MessageRole.ASSISTANT, // 5 -> rank 3 (in window)
++            MessageRole.TOOL,      // 6 -> -1
++            MessageRole.ASSISTANT, // 7 -> rank 2 (in window)
++            MessageRole.USER,      // 8 -> -1
++            MessageRole.ASSISTANT, // 9 -> rank 1 (in window)
++            MessageRole.ASSISTANT, // 10 -> rank 0 (latest, in window)
++        )
++
++        val ranks = PanelKeepAlivePolicy.computeAssistantRecencyRanks(roles)
++        assertArrayEquals(intArrayOf(-1, -1, 5, -1, 4, 3, -1, 2, -1, 1, 0), ranks)
++
++        assertFalse(PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(ranks[0]))
++        assertFalse(PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(ranks[2]))
++        assertTrue(PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(ranks[4]))
++        assertTrue(PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(ranks[5]))
++        assertTrue(PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(ranks[7]))
++        assertTrue(PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(ranks[9]))
++        assertTrue(PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(ranks[10]))
++    }
++
++    @Test
++    fun crashQuarantineTripsAfterTwoCrashesWithinSixtySeconds() {
++        PanelCrashQuarantine.resetForTest()
++        val key = "msg-1#p0"
++
++        assertFalse(PanelCrashQuarantine.recordCrash(key, nowMs = 1_000L))
++        assertFalse(PanelCrashQuarantine.isQuarantined(key, nowMs = 2_000L))
++
++        // Second crash within 60s window trips quarantine
++        assertTrue(PanelCrashQuarantine.recordCrash(key, nowMs = 30_000L))
++        assertTrue(PanelCrashQuarantine.isQuarantined(key, nowMs = 31_000L))
++
++        // Manual clear lifts quarantine
++        PanelCrashQuarantine.clearQuarantine(key)
++        assertFalse(PanelCrashQuarantine.isQuarantined(key, nowMs = 32_000L))
++
++        // Crashes spaced > 60s apart do not trip quarantine
++        assertFalse(PanelCrashQuarantine.recordCrash(key, nowMs = 100_000L))
++        assertFalse(PanelCrashQuarantine.recordCrash(key, nowMs = 161_000L))
++        assertFalse(PanelCrashQuarantine.isQuarantined(key, nowMs = 162_000L))
++    }
++
++    @Test
++    fun renderProcessEpochDeduplicatorMergesBurstCallbacks() {
++        val dedup = RenderProcessEpochDeduplicator(burstWindowMs = 500L)
++
++        assertTrue(dedup.tryBeginEpoch(nowMs = 1_000L))
++        assertFalse(dedup.tryBeginEpoch(nowMs = 1_050L))
++        assertFalse(dedup.tryBeginEpoch(nowMs = 1_499L))
++        assertTrue(dedup.tryBeginEpoch(nowMs = 1_501L))
++    }
++
++    @Test
++    fun android17MemoryGuardDetectsLowMemoryAndAnonSwapExits() {
++        val benign = listOf(
++            Android17MemoryGuard.ExitReasonSample(reason = 1, description = "normal exit"),
++            Android17MemoryGuard.ExitReasonSample(reason = 13, description = "user force stop"),
++        )
++        assertFalse(Android17MemoryGuard.shouldDowngradeBudgetForExitReasons(benign))
++
++        val anonSwap = listOf(
++            Android17MemoryGuard.ExitReasonSample(reason = 13, description = "MemoryLimiter:AnonSwap exceeded"),
++        )
++        assertTrue(Android17MemoryGuard.shouldDowngradeBudgetForExitReasons(anonSwap))
++
++        val lowMem = listOf(
++            Android17MemoryGuard.ExitReasonSample(reason = 3, description = null),
++        )
++        assertTrue(Android17MemoryGuard.shouldDowngradeBudgetForExitReasons(lowMem))
++
++        assertEquals(11, Android17MemoryGuard.applyLowMemoryScale(baseLimit = 16, downgraded = true))
++        assertEquals(5, Android17MemoryGuard.applyLowMemoryScale(baseLimit = 8, downgraded = true))
++        assertEquals(2, Android17MemoryGuard.applyLowMemoryScale(baseLimit = 3, downgraded = true))
++        assertEquals(16, Android17MemoryGuard.applyLowMemoryScale(baseLimit = 16, downgraded = false))
++    }
++
++    @Test
++    fun staticPanelYieldsBeforeInteractivePanelWhenPoolSaturated() {
++        ActivePanelWebViewPool.resetForTest()
++        ActivePanelWebViewPool.acquire(
++            key = "interactive-older",
++            maxActive = 3,
++            priority = PanelPoolPriority.ADJACENT_OFFSCREEN,
++            staticYield = false,
++        )
++        ActivePanelWebViewPool.acquire(
++            key = "static-newer",
++            maxActive = 3,
++            priority = PanelPoolPriority.ADJACENT_OFFSCREEN,
++            staticYield = true,
++        )
++        ActivePanelWebViewPool.acquire(
++            key = "latest",
++            maxActive = 3,
++            priority = PanelPoolPriority.LATEST_FLOOR,
++            staticYield = false,
++        )
++
++        // Adding a 4th panel should evict static-newer before interactive-older
++        ActivePanelWebViewPool.acquire(
++            key = "incoming",
++            maxActive = 3,
++            priority = PanelPoolPriority.VISIBLE,
++            staticYield = false,
++        )
++
++        val keys = ActivePanelWebViewPool.activeKeysFlow.value
++        assertEquals(3, keys.size)
++        assertFalse("static panel should yield first under saturation", "static-newer" in keys)
++        assertTrue("interactive panel should survive", "interactive-older" in keys)
++        assertTrue("latest should survive", "latest" in keys)
++        assertTrue("incoming should survive", "incoming" in keys)
++        ActivePanelWebViewPool.clearAll()
++    }
++
++    @Test
++    fun warmWebViewPoolTargetCapacityRespectsToggleAndA17Guard() {
++        val ram12G = 12L * 1024 * 1024 * 1024
++        val ram8G = 8L * 1024 * 1024 * 1024
++        val ram4G = 4L * 1024 * 1024 * 1024
++
++        WarmWebViewPool.enabled = false
++        Android17MemoryGuard.resetDowngrade()
++        assertEquals(0, WarmWebViewPool.targetCapacity(ram12G))
++
++        WarmWebViewPool.enabled = true
++        assertEquals(2, WarmWebViewPool.targetCapacity(ram12G))
++        assertEquals(1, WarmWebViewPool.targetCapacity(ram8G))
++        assertEquals(0, WarmWebViewPool.targetCapacity(ram4G))
++
++        Android17MemoryGuard.markTransientLowMemoryDowngrade()
++        assertEquals(0, WarmWebViewPool.targetCapacity(ram12G))
++
++        // Restore clean state
++        WarmWebViewPool.enabled = false
++        Android17MemoryGuard.resetDowngrade()
++    }
++}
+diff --git a/docs/superpowers/plans/2026-12-07-multi-webview-keepalive.md b/docs/superpowers/plans/2026-12-07-multi-webview-keepalive.md
+new file mode 100644
+index 0000000..e0103a5
+--- /dev/null
++++ b/docs/superpowers/plans/2026-12-07-multi-webview-keepalive.md
+@@ -0,0 +1,42 @@
++# rikkaST 多独立 WebView 面板全保活与全交互实施计划
++
++> **Architecture:** 方案 1（默认启用底座：最近 ≤5 条助手消息 ∩ 按物理内存分级全局上限 K 的统一保活体系 + 槽位解耦/快照淡出掩蔽 + 历史点击唤醒 + 稳定性加固）+ 方案 2（设置开关控制的实验模块：纯净 `WarmWebViewPool` 预热温池 + Android 17 `MemoryLimiter:AnonSwap` 冷启动自适应降档）。
++
++## Global Constraints
++- 主力目录：`/working_dir/shared-env/projects/rikkaST/rikkaST-main`（严禁推送或回退 GitHub 远端）。
++- 红线：不套壳、不合并多面板为单大 WebView、不破坏流式防爆与抗截断 200 JSON 兼容、坚守 `MAX_PANEL_TEXTURE_PX = 2048` 纹理安全上限。
++- 兼容性：不引入新第三方依赖（不强引 `androidx.webkit`），保留现有 `RikkaPanel`/`RikkaBridge`、`PanelScrollBridge`、`PanelSnapshotStore`、`PanelFrozenStateStore` 与既有回归测试契约。
++
++## Tasks
++
++### Task 1: 纯逻辑核心模块 `PanelKeepAlivePolicy.kt`（TDD）
++- **Create:** `app/src/main/java/me/rerere/rikkahub/ui/components/message/PanelKeepAlivePolicy.kt`
++- **Test:** `app/src/test/java/me/rerere/rikkahub/ui/components/message/PanelKeepAlivePolicyTest.kt`
++- **Scope:**
++  - `KEEP_ALIVE_ASSISTANT_WINDOW = 5` 与 `computeAssistantRecencyRanks(roles)` / `isWithinAssistantKeepAliveWindow(rank)`。
++  - `PanelCrashQuarantine`（60 秒窗口 ≥2 次真实崩溃自动熔断隔离，支持手动重置）。
++  - `RenderProcessEpochDeduplicator`（500ms 突发去重，单波 Renderer 死亡只记一次低内存降档）。
++  - `Android17MemoryGuard`（`REASON_LOW_MEMORY` 与 `REASON_OTHER + MemoryLimiter:AnonSwap` 审计判定与 30% 预算降档计算）。
++
++### Task 2: 方案 2 设置开关与纯净预热温池 `WarmWebViewPool.kt`（TDD）
++- **Modify:** `PreferencesStore.kt`（新增 `DisplaySetting.enableWebViewWarmPool: Boolean = false`）
++- **Modify:** `WebViewPerfReductionCard.kt`（新增「WebView 温池预热与 A17 内存护栏（实验）」开关）
++- **Create:** `app/src/main/java/me/rerere/rikkahub/ui/components/message/WarmWebViewPool.kt`
++- **Scope:**
++  - 纯净预创建 `WebView(MutableContextWrapper(appContext))`，100% 绑定 `onRenderProcessGone -> true` 与 `RENDERER_PRIORITY_WAIVED`。
++  - 开关关闭或 `onTrimMemory` 时立即 `drain()`，零常驻底噪。
++
++### Task 3: 双池合一、槽位解耦、0 闪白重挂与 5 条助手窗口接线
++- **Modify:** `ChatList.kt`、`ChatMessage.kt`、`GroupChatPage.kt`（传递基于 `MessageRole.ASSISTANT` 的 `isHistoricalFloor`）
++- **Modify:** `MessageHtmlBlock.kt`：
++  - `ActivePanelWebViewPool` 支持 `staticYield` 优先级让位与临时低内存缩放系数，离屏不再由 `DisposableEffect` 误 `release()`。
++  - `DetachedPanelWebViewCache` 统一使用 `MutableContextWrapper`（离屏复归 `appContext`，回屏切当前 Activity），配对 `setRendererPriorityPolicy(BOUND / WAIVED, true)`。
++  - `AndroidView` 消除 `0.dp` 初始高度、补齐 `onReset`、`Modifier.clip(RectangleShape)` 与回屏瞬时快照遮罩（`OnDrawListener` + 80ms 超时兜底淡出）。
++  - 接入 `PanelCrashQuarantine` 与 `RenderProcessEpochDeduplicator`。
++- **Modify:** `RikkaHubApp.kt`：
++  - `onTrimMemory` / `onLowMemory` 联动清理 `PanelSnapshotStore`、`WarmWebViewPool` 与非可见 `DetachedPanelWebViewCache`。
++  - 启动时在开关开启条件下执行 `Android17MemoryGuard.auditExitReasons(this)`。
++
++### Task 4: 全量单元回归测试与增量验证
++- 运行 `./gradlew :app:testDebugUnitTest`（带内存安全参数）验证所有新增与既有测试 100% 通过。
++- 同步更新长期记忆 `topics/rikkast_native_rendering`。
+-- 
+2.39.5
+
