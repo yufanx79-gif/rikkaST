@@ -1242,13 +1242,18 @@ private fun parseExtensionsObject(raw: String?): JsonObject {
  *
  * ST 契约（openai.js:1616-1623）：生成前把最终 messages 交给扩展改写后继续使用。
  * 只转文本 part（与 ST 的 chat completion 语义一致）；role 映射 system/user/assistant。
- * 注意：size 必须守恒 —— Kotlin 侧以此判断改写是否可信，不等长直接拒绝（防止扩展丢消息）。
+ * 注意：附带 `_rikkaOriginIdx` / `is_user` / `is_system` / `is_synthetic`，
+ * 让 Kotlin 侧在扩展增删消息时仍能精准保留原消息身份与非文本部件。
  */
 fun buildStMessagesJson(messages: List<me.rerere.ai.ui.UIMessage>): String = buildJsonArray {
-    messages.forEach { m ->
+    messages.forEachIndexed { index, m ->
         add(buildJsonObject {
             put("role", m.role.name.lowercase())
             put("content", m.toText())
+            put("is_user", m.role == me.rerere.ai.core.MessageRole.USER)
+            put("is_system", m.role == me.rerere.ai.core.MessageRole.SYSTEM)
+            put("is_synthetic", m.isSynthetic)
+            put("_rikkaOriginIdx", index)
             if (!m.name.isNullOrBlank()) put("name", m.name)
         })
     }
@@ -1266,14 +1271,13 @@ data class StGenerationHookResult(
 /**
  * 解析生成钩子返回结果（兼容 `[...]` 数组与 `{"messages":[...],"aborted":true}` 对象两种形状）。
  *
- * [base] 非空时按索引把改写结果**合并回原消息**：只替换文本，保留 Reasoning / Tool 等非文本部件。
- *
- * 为什么必须合并：钩子协议本身只有 `{role, content, name}`，是不带部件的纯文本视图。
- * 若直接用它整体替换内部消息列表，会同时抹掉 assistant 的 `reasoning_content` 与 `tool_calls`：
- *  - DeepSeek thinking 模式工具续轮缺 reasoning_content → 400
- *    "The `reasoning_content` in the thinking mode must be passed back to the API."
- *  - tool_calls 与 tool 结果失去配对 → 工具链断裂，模型看不到执行结果
- * 只有长度与角色序列完全对齐时才逐条合并；对不上说明扩展真的增删了消息，退回纯文本语义。
+ * [base] 非空时按以下优先级合并回原消息：
+ * 1. 若返回元素携带合法 `_rikkaOriginIdx`（由 [buildStMessagesJson] 下发并经 runtime.js 透传），
+ *    即使扩展增删了消息（如 `st-memory-enhancement` 插入表格），也逐条精准匹配回 `base[originIdx]`，
+ *    保留 `Reasoning` / `Tool` / `Image` / `Document` / `isSynthetic` / `id` / `role` / `createdAt`；
+ *    无 `_rikkaOriginIdx` 的新插入消息则标记为 `isSynthetic = true`。
+ * 2. 若未携带 `_rikkaOriginIdx`（兼容旧调用与单测），且长度与角色序列完全对齐时按索引合并；
+ *    对不上说明扩展增删了消息，退回纯文本语义。
  */
 fun parseStGenerationHookResult(
     json: String,
@@ -1287,7 +1291,7 @@ fun parseStGenerationHookResult(
             is JsonObject -> root["messages"] as? JsonArray ?: return null
             else -> return null
         }
-        val msgs = arr.map { el ->
+        val parsedItems = arr.map { el ->
             val obj = el as? JsonObject ?: return null
             val roleRaw = (obj["role"] as? JsonPrimitive)?.contentOrNull?.lowercase() ?: "user"
             val role = when (roleRaw) {
@@ -1296,20 +1300,48 @@ fun parseStGenerationHookResult(
                 "assistant" -> me.rerere.ai.core.MessageRole.ASSISTANT
                 else -> return null
             }
-            val content = (obj["content"] as? JsonPrimitive)?.contentOrNull
-                ?: (obj["mes"] as? JsonPrimitive)?.contentOrNull
-                ?: return null
+            val contentEl = obj["content"]
+            val content = when (contentEl) {
+                is JsonPrimitive -> contentEl.contentOrNull
+                is JsonArray -> contentEl.mapNotNull { part ->
+                    val partObj = part as? JsonObject
+                    when {
+                        part is JsonPrimitive -> part.contentOrNull
+                        partObj != null && (partObj["type"] as? JsonPrimitive)?.contentOrNull == "text" ->
+                            (partObj["text"] as? JsonPrimitive)?.contentOrNull
+                        else -> null
+                    }
+                }.joinToString("")
+                else -> (obj["mes"] as? JsonPrimitive)?.contentOrNull
+            } ?: return null
             val name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
-            me.rerere.ai.ui.UIMessage(
-                role = role,
-                parts = listOf(me.rerere.ai.ui.UIMessagePart.Text(content)),
-                name = name,
+            val originIdx = (obj["_rikkaOriginIdx"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+            val isSyntheticFlag = (obj["is_synthetic"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
+            Triple(
+                me.rerere.ai.ui.UIMessage(
+                    role = role,
+                    parts = listOf(me.rerere.ai.ui.UIMessagePart.Text(content)),
+                    name = name,
+                    isSynthetic = isSyntheticFlag ?: false,
+                ),
+                originIdx,
+                roleRaw,
             )
         }
-        val merged = if (base != null && base.size == msgs.size && base.indices.all { base[it].role == msgs[it].role }) {
-            msgs.mapIndexed { i, rewritten -> mergeHookRewriteOntoBase(base[i], rewritten) }
-        } else {
-            msgs
+        val hasOriginMapping = base != null && parsedItems.any { it.second != null }
+        val merged = when {
+            base != null && hasOriginMapping -> parsedItems.map { (rewritten, originIdx, _) ->
+                val origin = originIdx?.takeIf { it in base.indices }?.let { base[it] }
+                if (origin != null) {
+                    mergeHookRewriteOntoBase(origin, rewritten)
+                } else {
+                    rewritten.copy(isSynthetic = true)
+                }
+            }
+            base != null && base.size == parsedItems.size && base.indices.all { base[it].role == parsedItems[it].first.role } -> {
+                parsedItems.mapIndexed { i, (rewritten, _, _) -> mergeHookRewriteOntoBase(base[i], rewritten) }
+            }
+            else -> parsedItems.map { it.first }
         }
         StGenerationHookResult(messages = merged, aborted = aborted)
     }.getOrNull()

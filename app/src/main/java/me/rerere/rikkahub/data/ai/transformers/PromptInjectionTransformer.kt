@@ -905,8 +905,13 @@ internal fun collectInjections(
         it.enabled && effectiveLorebookIds.contains(it.id)
     }
     if (enabledLorebooks.isNotEmpty()) {
-        // 提取上下文用于匹配（只取非 SYSTEM 消息）
-        val nonSystemMessages = messages.filter { it.role != MessageRole.SYSTEM }
+        // 提取上下文用于匹配（只取真实非 SYSTEM 消息，及显式标记参与扫描的 JSR scan-only 注入）
+        val nonSystemMessages = messages.filter { msg ->
+            msg.role != MessageRole.SYSTEM && (
+                !msg.isSynthetic || msg.parts.filterIsInstance<UIMessagePart.Text>()
+                    .any { it.text.startsWith(JSR_INJECT_SCAN_MARKER) }
+                )
+        }
 
         // 官方 world-info.js：关键词扫描前先对消息内容执行正则（isMarkdown=false, isPrompt=true）
         val scanMessages = if (regexScripts.isEmpty()) {
@@ -2085,12 +2090,11 @@ internal fun applyInjections(
         }
     }
 
-    // 处理 AFTER_DIALOG：在最后一条 AI 回复之后插入
+    // 处理 AFTER_DIALOG：紧跟聊天记录区末尾（对齐 PromptPreviewAssembler 与 ST chatHistory 之后语义），
+    // 不再用 indexOfLast(ASSISTANT)，防止插在用户最新消息之前。
     val afterDialogInjections = byPosition[InjectionPosition.AFTER_DIALOG]
     if (!afterDialogInjections.isNullOrEmpty()) {
-        val lastAssistantIndex = result.indexOfLast { it.role == MessageRole.ASSISTANT }
-        var insertIndex = if (lastAssistantIndex >= 0) lastAssistantIndex + 1 else result.size
-        insertIndex = findSafeInsertIndex(result, insertIndex)
+        var insertIndex = findSafeInsertIndex(result, resolveChatEndExclusive())
         createMergedInjectionMessages(afterDialogInjections).forEach { message ->
             result.add(insertIndex, message)
             insertIndex++

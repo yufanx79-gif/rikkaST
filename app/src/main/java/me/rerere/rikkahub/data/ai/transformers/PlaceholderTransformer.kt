@@ -294,12 +294,15 @@ object DefaultPlaceholderProvider : PlaceholderProvider {
         return members?.takeIf { it.isNotBlank() } ?: assistant.name.ifBlank { "assistant" }
     }
 
-    /** 从消息列表末尾找真正的用户/角色消息，跳过注入块（作者注释、人设） */
+    /** 从消息列表末尾找真正的用户/角色消息，跳过合成消息、注入块、示例与角色卡 */
     private fun PlaceholderCtx.lastRealMessage(role: MessageRole): UIMessage? =
         messages.lastOrNull { m ->
             if (m.role != role) return@lastOrNull false
-            !m.isInjectedBlock() &&
-                m.annotations.none { a -> a is UIMessageAnnotation.ExampleMessage }
+            !m.isSynthetic &&
+                !m.isInjectedBlock() &&
+                m.annotations.none { a ->
+                    a is UIMessageAnnotation.ExampleMessage || a is UIMessageAnnotation.CharacterCardData
+                }
         }
 
     /** 骰子表达式：支持 NdM±K，例如 1d20 / 2d6+3 / 3d6+1d4-2 */

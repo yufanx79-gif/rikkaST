@@ -49,7 +49,7 @@ object InjectedPromptsTransformer : InputMessageTransformer {
         for (prompt in prompts.sortedBy { it.id }) {
             val content = prompt.content.trim()
             if (content.isEmpty()) {
-                consumed += prompt.id
+                if (prompt.once) consumed += prompt.id
                 continue
             }
             val scanOnly = prompt.position == "none"
@@ -73,12 +73,23 @@ object InjectedPromptsTransformer : InputMessageTransformer {
             val message = UIMessage(
                 role = role,
                 parts = listOf(UIMessagePart.Text("$marker\n$content")),
+                isSynthetic = true,
             )
-            result = if (scanOnly || prompt.depth <= 0) {
-                result + message
-            } else {
-                val index = (result.size - prompt.depth).coerceIn(0, result.size)
-                result.take(index) + message + result.drop(index)
+            result = when {
+                scanOnly -> result + message
+                prompt.position == "before_prompt" -> listOf(message) + result
+                prompt.position == "in_prompt" -> {
+                    val hostSysIdx = result.indexOfFirst { it.role == MessageRole.SYSTEM && !it.isInjectedBlock() }
+                    val idx = if (hostSysIdx >= 0) hostSysIdx + 1 else result.indexOfLast {
+                        it.parts.filterIsInstance<UIMessagePart.Text>().any { p -> p.text.startsWith(JSR_INJECT_CHAT_MARKER) }
+                    }.let { if (it >= 0) it + 1 else 0 }
+                    result.take(idx) + message + result.drop(idx)
+                }
+                prompt.depth <= 0 -> result + message
+                else -> {
+                    val index = (result.size - prompt.depth).coerceIn(0, result.size)
+                    result.take(index) + message + result.drop(index)
+                }
             }
             if (prompt.once) consumed += prompt.id
         }

@@ -165,12 +165,15 @@ internal object StMacroSupport {
         )
     }
 
-    /** 聊天记录 → 引擎轻量视图（跳过注入块与示例消息，与既有语义一致）。 */
+    /** 聊天记录 → 引擎轻量视图（跳过合成消息、注入块、示例与角色卡）。 */
     private fun buildChat(ctx: PlaceholderCtx): List<MacroChatMessage> =
         ctx.messages
             .filter { msg ->
-                !msg.isInjectedBlock() &&
-                    msg.annotations.none { a -> a is UIMessageAnnotation.ExampleMessage }
+                !msg.isSynthetic &&
+                    !msg.isInjectedBlock() &&
+                    msg.annotations.none { a ->
+                        a is UIMessageAnnotation.ExampleMessage || a is UIMessageAnnotation.CharacterCardData
+                    }
             }
             .map { msg ->
                 val swipe = ctx.swipeMeta[msg.id]
@@ -231,12 +234,15 @@ internal object StMacroSupport {
         null
     }
 
-    /** 从消息列表末尾找真正的用户/角色消息（跳过注入块与示例消息）。 */
+    /** 从消息列表末尾找真正的用户/角色消息（跳过合成消息、注入块、示例与角色卡）。 */
     private fun lastRealMessage(messages: List<UIMessage>, role: MessageRole): UIMessage? =
         messages.lastOrNull { m ->
             m.role == role &&
+                !m.isSynthetic &&
                 !m.isInjectedBlock() &&
-                m.annotations.none { a -> a is UIMessageAnnotation.ExampleMessage }
+                m.annotations.none { a ->
+                    a is UIMessageAnnotation.ExampleMessage || a is UIMessageAnnotation.CharacterCardData
+                }
         }
 
     private fun macroTextOf(message: UIMessage): String =

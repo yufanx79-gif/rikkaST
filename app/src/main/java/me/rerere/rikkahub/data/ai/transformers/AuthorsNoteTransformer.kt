@@ -52,12 +52,12 @@ object AuthorsNoteTransformer : InputMessageTransformer {
 
         // 内部标记：PlaceholderTransformer 发送前会剥离，避免注入块被当成真实消息
         val body = "[Author's Note]\n$noteText"
-        // 官方（st_openai.js getPromptRole）：三个位置都使用用户选择的注入角色
+        // 官方（st_openai.js getPromptRole）：三个位置都使用用户选择的注入角色；标为 synthetic 避免被正则/宏当成真实对话
         val noteMsg = when (settings.authorNoteRole) {
             MessageRole.ASSISTANT -> UIMessage.assistant(body)
             MessageRole.USER -> UIMessage.user(body)
             else -> UIMessage.system(body)
-        }
+        }.copy(isSynthetic = true)
 
         return when (settings.authorNotePosition) {
             // Before Main Prompt / Story String：整个提示词最前面

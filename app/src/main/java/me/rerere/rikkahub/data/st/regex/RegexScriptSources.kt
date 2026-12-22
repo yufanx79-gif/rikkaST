@@ -83,6 +83,7 @@ fun mergeActiveRegexScripts(
         card = assistant?.tavernData?.embeddedRegexScripts,
         preset = flatPresetScripts,
         presetByGroup = presetScriptsByGroup,
+        activeGroups = activeGroups,
     )
 }
 
@@ -91,27 +92,40 @@ fun mergeActiveRegexScripts(
  *
  * 执行顺序对齐 SillyTavern `getRegexScripts()`：
  * 全局脚本 (`settings.regexScripts`) → 预设脚本 (`preset`) → 角色卡脚本 (`tavernData.embeddedRegexScripts`)。
+ *
+ * 当 [activeGroups] 非 null 时，严格隔离 `Settings.regexScripts` 中携带 `sourcePresetGroup` 的预设快照：
+ * 仅允许 `sourcePresetGroup` 为空（纯全局）或属于 [activeGroups]（当前启用预设）的脚本生效，
+ * 对齐 SillyTavern `engine.js:121-128`，杜绝跨预设正则泄漏（如 Kemini 正则误作用于 Ny 预设）。
  */
 fun mergeRegexScripts(
     global: List<RegexScript>,
     card: List<RegexScript>?,
     preset: List<RegexScript> = emptyList(),
     presetByGroup: Map<String, List<RegexScript>> = emptyMap(),
+    activeGroups: Set<String>? = null,
 ): List<RegexScript> {
     val cardList = card.orEmpty()
-    if (global.size <= 1 && cardList.isEmpty() && preset.isEmpty() && presetByGroup.isEmpty()) return global
+    val scopedGlobal = if (activeGroups == null) {
+        global
+    } else {
+        global.filter { script ->
+            val g = script.sourcePresetGroup?.trim()
+            g.isNullOrEmpty() || g in activeGroups
+        }
+    }
+    if (scopedGlobal.size <= 1 && cardList.isEmpty() && preset.isEmpty() && presetByGroup.isEmpty()) return scopedGlobal
     // [v2] 全局列表中已有快照的预设组：快照为权威，避免同一预设正则执行两遍。
     // 背景：mergePresetRegexScripts 会把预设正则带 sourcePresetGroup 写进 Settings.regexScripts，
     // 而这里又从 tavernPresets 取了一份；dedupKey 的 sourceTag 不同（global vs preset:<group>），
     // 两份都会保留 → 同一条正则在同一次消息里跑两遍（第二遍在折叠后的 HTML 上再命中，输出膨胀）。
     val snapshotGroups = HashSet<String>()
-    for (script in global) {
+    for (script in scopedGlobal) {
         val g = script.sourcePresetGroup
         if (!g.isNullOrBlank()) snapshotGroups.add(g)
     }
-    val seenKeys = HashSet<String>(global.size + preset.size + cardList.size)
-    return buildList(global.size + preset.size + cardList.size) {
-        for (script in global) {
+    val seenKeys = HashSet<String>(scopedGlobal.size + preset.size + cardList.size)
+    return buildList(scopedGlobal.size + preset.size + cardList.size) {
+        for (script in scopedGlobal) {
             if (seenKeys.add(dedupKey("global", script))) {
                 add(script)
             }

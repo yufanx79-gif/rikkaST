@@ -382,10 +382,12 @@ fun ChatPage(
         // [v247 D 组] 正则：全局 → 预设内嵌 → 卡片内嵌（mergeActiveRegexScripts 已按 ST 顺序去重）。
         // runtime.js 会把它写进 globalThis.__rikkahub_regex_scripts__ 供 regex-engine 消费。
         TavernRuntimeManager.regexScriptsSupplier = {
+            val conv = tavernLatestConversation.value
             buildTavernRegexScriptsJson(
                 mergeActiveRegexScripts(
                     tavernLatestSettings.value,
-                    tavernLatestSettings.value.getAssistantById(tavernLatestConversation.value.assistantId),
+                    tavernLatestSettings.value.getAssistantById(conv.assistantId),
+                    conv.modeInjectionIds,
                 )
             )
         }

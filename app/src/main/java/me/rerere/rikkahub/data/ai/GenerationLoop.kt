@@ -1096,13 +1096,13 @@ class GenerationLoop(
                         }
                     append(effectiveSystemPrompt)
                 },
-                leadInInstructions = buildString {
+                leadInInstructions = if (assistant.tavernData != null) "" else buildString {
                     appendLine("Guidelines:")
                     appendLine("- Prefer dedicated tools over shell commands for file operations")
                     appendLine("- When a tool fails, try an alternative approach before giving up")
                     appendLine("- If you need clarification, ask the user directly")
                 },
-                workspaceDescription = "Working directory: ${context.filesDir?.absolutePath ?: "."}",
+                workspaceDescription = if (assistant.tavernData != null) "" else "Working directory: ${context.filesDir?.absolutePath ?: "."}",
                 extraInstructions = buildString {
                     if (assistant.enableRecentChatsReference) {
                         appendLine()
@@ -1244,6 +1244,7 @@ class GenerationLoop(
             giMark("prompt-base-built(msgs=${__base.size})", __giStart)
             __base
         }.let { __baseForTransforms ->
+            val __preTransformUsers = snapshotRealUserTexts(__baseForTransforms)
             // [P0 定位] 给 transforms 加独立超时 + 卡住时 dump 线程栈。
             //
             // 真机取证（2026-10-28 17:58 / 18:03）显示日志停在
@@ -1266,7 +1267,7 @@ class GenerationLoop(
                 }
                 TavernRuntimeManager.appendLog("error", "[gen-stage] 线程栈转储结束")
             }
-            try {
+            val __afterTransforms = try {
                 __baseForTransforms.transforms(
             transformers = transformers,
             context = context,
@@ -1285,6 +1286,12 @@ class GenerationLoop(
             } finally {
                 __dumpJob.cancel()
             }
+            protectRealUserMessagesAfterStage(
+                stage = "transforms",
+                preSnapshot = __preTransformUsers,
+                postMessages = __afterTransforms,
+                onLog = { level, msg -> TavernRuntimeManager.appendLog(level, msg) },
+            )
         }
         giMark("transforms-done(msgs=${transformedMessages.size})", __giStart)
         // DeepSeek 缓存优化：把动态上下文（日期/记忆）追加为最后一条 user 消息，
@@ -1393,10 +1400,11 @@ class GenerationLoop(
         if (assistant.tavernData != null || TavernRuntimeManager.isStarted) {
             var abortedByInterceptor = false
             runCatching {
+                val preHookUsers = snapshotRealUserTexts(internalMessages)
                 val payload = me.rerere.rikkahub.data.st.runtime.buildStMessagesJson(internalMessages)
                 val rewritten = me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager.runGenerationHooks(payload)
                 if (rewritten != null) {
-                    // base = 改写前的内部消息：让解析器只替换文本，保住 Reasoning / Tool 部件
+                    // base = 改写前的内部消息：让解析器优先按 _rikkaOriginIdx 合并，保住 Reasoning / Tool / Image / isSynthetic
                     val hookOutcome = runCatching {
                         me.rerere.rikkahub.data.st.runtime.parseStGenerationHookResult(rewritten, internalMessages)
                     }.getOrNull()
@@ -1404,8 +1412,13 @@ class GenerationLoop(
                         abortedByInterceptor = true
                         TavernRuntimeManager.appendLog("info", "[gen-hooks] generation aborted by extension generate_interceptor")
                     } else if (hookOutcome != null && hookOutcome.messages.isNotEmpty()) {
-                        internalMessages = hookOutcome.messages
-                        TavernRuntimeManager.appendLog("info", "[gen-hooks] messages rewritten by extensions (${hookOutcome.messages.size})")
+                        internalMessages = protectRealUserMessagesAfterStage(
+                            stage = "gen-hooks",
+                            preSnapshot = preHookUsers,
+                            postMessages = hookOutcome.messages,
+                            onLog = { level, msg -> TavernRuntimeManager.appendLog(level, msg) },
+                        )
+                        TavernRuntimeManager.appendLog("info", "[gen-hooks] messages rewritten by extensions (${internalMessages.size})")
                     } else {
                         TavernRuntimeManager.appendLog("warn", "[gen-hooks] rewrite rejected (empty messages or parse failed)")
                     }
@@ -2343,7 +2356,83 @@ internal fun assemblePromptBaseMessages(
     }
     return me.rerere.rikkahub.data.st.preview.UnifiedPromptOrderEngine.assembleSlotsInOrder(
         orderedIdentifiers = activePresetCfg.orderedMarkers,
-        disabledIdentifiers = activePresetCfg.disabledMarkers - setOf("main", "chatHistory"),
+        disabledIdentifiers = activePresetCfg.disabledMarkers - setOf("chatHistory"),
         slotMessages = slotMap,
     )
+}
+
+internal data class RealUserMessageSnapshot(
+    val entries: List<Pair<Uuid, String>>,
+)
+
+internal fun snapshotRealUserTexts(messages: List<UIMessage>): RealUserMessageSnapshot {
+    val entries = ArrayList<Pair<Uuid, String>>()
+    for (msg in messages) {
+        if (msg.isSynthetic || msg.role != MessageRole.USER) continue
+        if (msg.annotations.any {
+                it is me.rerere.ai.ui.UIMessageAnnotation.ExampleMessage ||
+                    it is me.rerere.ai.ui.UIMessageAnnotation.CharacterCardData
+            }
+        ) continue
+        val text = msg.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+        if (text.isNotBlank()) {
+            entries.add(msg.id to text)
+        }
+    }
+    return RealUserMessageSnapshot(entries)
+}
+
+/**
+ * 发送完整性守卫（纯函数，可直接 JVM 单测）：
+ * - 对历史真实 USER 消息（非最新一条）被阶段清空为 blank 的情况：打印 `warn` 诊断日志，保留阶段结果（尊重预设合法精简规则）；
+ * - 对**最新一条**非空真实 USER 消息被阶段清空为 blank 的情况：打印 `error` 诊断日志，并**自动恢复其非空正文**，
+ *   从根部杜绝用户刚发出的消息静默变成 0 字符导致上游以为没收到输入。
+ * - 若最新一条真实 USER 消息在阶段中直接失踪：打印 `error` 诊断日志。
+ */
+internal fun protectRealUserMessagesAfterStage(
+    stage: String,
+    preSnapshot: RealUserMessageSnapshot,
+    postMessages: List<UIMessage>,
+    onLog: (level: String, message: String) -> Unit = { _, _ -> },
+): List<UIMessage> {
+    if (preSnapshot.entries.isEmpty()) return postMessages
+    val latestId = preSnapshot.entries.last().first
+    val postIndexById = HashMap<Uuid, Int>(postMessages.size)
+    postMessages.forEachIndexed { idx, msg -> postIndexById[msg.id] = idx }
+
+    var mutable: MutableList<UIMessage>? = null
+    for ((id, beforeText) in preSnapshot.entries) {
+        val postIdx = postIndexById[id]
+        if (postIdx == null) {
+            if (id == latestId) {
+                onLog(
+                    "error",
+                    "[send-guard][$stage] latest real USER message disappeared! id=$id beforeLen=${beforeText.length}",
+                )
+            }
+            continue
+        }
+        val postMsg = postMessages[postIdx]
+        val afterText = postMsg.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+        if (afterText.isBlank()) {
+            if (id == latestId) {
+                onLog(
+                    "error",
+                    "[send-guard][$stage] latest real USER message was wiped to empty (beforeLen=${beforeText.length}); restoring original text to prevent 0-char send",
+                )
+                val nonTextParts = postMsg.parts.filterNot { it is UIMessagePart.Text }
+                val restored = postMsg.copy(
+                    parts = listOf(UIMessagePart.Text(beforeText)) + nonTextParts,
+                )
+                if (mutable == null) mutable = postMessages.toMutableList()
+                mutable[postIdx] = restored
+            } else {
+                onLog(
+                    "warn",
+                    "[send-guard][$stage] historical real USER message wiped to empty: id=$id beforeLen=${beforeText.length}",
+                )
+            }
+        }
+    }
+    return mutable ?: postMessages
 }
