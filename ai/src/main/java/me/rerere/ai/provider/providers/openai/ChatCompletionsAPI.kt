@@ -40,6 +40,7 @@ import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.provider.ToolChoice
 import me.rerere.ai.provider.stream.SseEvent
 import me.rerere.ai.provider.providers.PartGroup
+import me.rerere.ai.provider.providers.google.resolveGoogleThinkingLevel
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
 import me.rerere.ai.registry.ModelRegistry
 import me.rerere.ai.ui.StreamChunk
@@ -430,6 +431,20 @@ class ChatCompletionsAPI(
                             if (level != ReasoningLevel.AUTO) {
                                 put("reasoning_effort", if (level.effort == "none") "low" else level.effort)
                             }
+                        }
+                    }
+
+                    "generativelanguage.googleapis.com" -> {
+                        val modelId = params.model.modelId
+                        val isLevelModel = ModelRegistry.GEMINI_3_SERIES.match(modelId) ||
+                            ModelRegistry.GEMINI_4.match(modelId) ||
+                            ModelRegistry.GEMINI_HELIUM.match(modelId)
+                        if (isLevelModel) {
+                            resolveGoogleThinkingLevel(modelId, level)?.let {
+                                put("reasoning_effort", it)
+                            }
+                        } else if (level != ReasoningLevel.AUTO) {
+                            put("reasoning_effort", level.effort)
                         }
                     }
 

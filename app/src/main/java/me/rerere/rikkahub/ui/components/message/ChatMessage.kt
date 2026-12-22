@@ -206,7 +206,7 @@ fun ChatMessage(
                 role = message.role,
                 parts = message.parts,
                 annotations = message.annotations,
-                loading = loading,
+                loading = shouldTreatMessageAsLoading(message.role, loading),
                 model = model,
                 onToolApproval = onToolApproval,
                 onToolAnswer = onToolAnswer,
@@ -890,6 +890,9 @@ private fun MessagePartsBlock(
     }
 }
 
+
+internal fun shouldTreatMessageAsLoading(role: MessageRole, loading: Boolean): Boolean =
+    loading && role != MessageRole.USER
 
 internal fun shouldBufferAssistantStreaming(role: MessageRole, loading: Boolean): Boolean =
     role == MessageRole.ASSISTANT && loading

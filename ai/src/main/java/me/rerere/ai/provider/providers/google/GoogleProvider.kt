@@ -405,14 +405,16 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                         params.model.modelId.contains(Regex("2\\.5.*pro", RegexOption.IGNORE_CASE))
                     val useThinkingLevel =
                         ModelRegistry.GEMINI_3_SERIES.match(modelId = params.model.modelId) ||
-                            ModelRegistry.GEMINI_4.match(modelId = params.model.modelId)
+                            ModelRegistry.GEMINI_4.match(modelId = params.model.modelId) ||
+                            ModelRegistry.GEMINI_HELIUM.match(modelId = params.model.modelId)
 
                     when (params.reasoningLevel) {
                         ReasoningLevel.AUTO -> {} // 自动模式，不设置参数
 
                         ReasoningLevel.OFF -> {
                             if (useThinkingLevel) {
-                                put("thinkingLevel", "minimal")
+                                resolveGoogleThinkingLevel(params.model.modelId, ReasoningLevel.OFF)
+                                    ?.let { put("thinkingLevel", it) }
                             } else if (!isGeminiPro) {
                                 put("thinkingBudget", 0)
                                 put("includeThoughts", false)
@@ -421,11 +423,8 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
 
                         else -> {
                             if (useThinkingLevel) {
-                                when (params.reasoningLevel) {
-                                    ReasoningLevel.LOW -> put("thinkingLevel", "low")
-                                    ReasoningLevel.MEDIUM -> put("thinkingLevel", "medium")
-                                    else -> put("thinkingLevel", "high") // HIGH, XHIGH
-                                }
+                                resolveGoogleThinkingLevel(params.model.modelId, params.reasoningLevel)
+                                    ?.let { put("thinkingLevel", it) }
                             } else {
                                 put("thinkingBudget", params.reasoningLevel.budgetTokens)
                             }
@@ -957,5 +956,25 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
             totalTokens = totalTokens,
             cachedTokens = cachedTokens
         )
+    }
+}
+
+/**
+ * 统一映射 Google GenerateContent 与 Interactions API 的 `thinkingLevel` / `thinking_level`：
+ * - `gemini-helium` 与 Gemini 3 系列支持 `minimal`；`gemini-4-*`（neon/hydrogen/carbon/argon）拒绝 `minimal`，OFF 回落到 `low`。
+ * - 仅 `gemini-helium`、`gemini-4-neon`、`gemini-4-hydrogen` 支持 `xhigh`；其余型号（含 carbon/argon）收敛到 `high`。
+ */
+internal fun resolveGoogleThinkingLevel(modelId: String, level: ReasoningLevel): String? = when (level) {
+    ReasoningLevel.AUTO -> null
+    ReasoningLevel.OFF -> {
+        val supportsMinimal = ModelRegistry.GEMINI_3_SERIES.match(modelId = modelId) ||
+            ModelRegistry.GEMINI_HELIUM.match(modelId = modelId)
+        if (supportsMinimal) "minimal" else "low"
+    }
+    ReasoningLevel.LOW -> "low"
+    ReasoningLevel.MEDIUM -> "medium"
+    ReasoningLevel.HIGH -> "high"
+    ReasoningLevel.XHIGH, ReasoningLevel.MAX -> {
+        if (ModelRegistry.GEMINI_4_XHIGH_SERIES.match(modelId = modelId)) "xhigh" else "high"
     }
 }

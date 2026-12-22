@@ -173,6 +173,31 @@ object ModelRegistry {
         toolReasoningAbility()
     }
 
+    val GEMINI_HELIUM = defineModel {
+        tokens("gemini", "helium")
+        notTokens("image")
+        visionInput()
+        toolReasoningAbility()
+        contextLength(1_048_576)
+    }
+
+    private val GEMINI_4_NEON = defineModel {
+        tokens("gemini", "4", "neon")
+        visionInput()
+        toolReasoningAbility()
+    }
+
+    private val GEMINI_4_HYDROGEN = defineModel {
+        tokens("gemini", "4", "hydrogen")
+        visionInput()
+        toolReasoningAbility()
+    }
+
+    // Google 官方仅在这三款型号上开放 thinkingLevel = "xhigh"（carbon/argon 传 xhigh 会 HTTP 400）
+    val GEMINI_4_XHIGH_SERIES = defineGroup {
+        add(GEMINI_HELIUM, GEMINI_4_NEON, GEMINI_4_HYDROGEN)
+    }
+
     val GEMINI_FLASH_LATEST = defineModel {
         exact("gemini-flash-latest")
         visionInput()
@@ -194,7 +219,7 @@ object ModelRegistry {
     }
 
     val GEMINI_SERIES = defineGroup {
-        add(GEMINI_20_FLASH, GEMINI_2_5_FLASH, GEMINI_2_5_PRO, GEMINI_3_SERIES, GEMINI_4, GEMINI_LATEST)
+        add(GEMINI_20_FLASH, GEMINI_2_5_FLASH, GEMINI_2_5_PRO, GEMINI_3_SERIES, GEMINI_4, GEMINI_HELIUM, GEMINI_LATEST)
     }
 
     private val CLAUDE_4 = defineModel {
@@ -649,6 +674,7 @@ object ModelRegistry {
         GEMINI_3_1_FLASH_IMAGE,
         GEMINI_3_5,
         GEMINI_4,
+        GEMINI_HELIUM,
         GEMINI_FLASH_LATEST,
         GEMINI_PRO_LATEST,
         CLAUDE_4,

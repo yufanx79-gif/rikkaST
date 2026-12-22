@@ -463,6 +463,7 @@ private fun ReasoningSlider(
                     onDragEnd = { currentOnDragEnd() },
                     onDragCancel = { currentOnDragCancel() },
                     onHorizontalDrag = { change, _ ->
+                        change.consume()
                         val width = size.width.toFloat()
                         currentOnDrag(
                             ReasoningSliderSpec.fractionForX(change.position.x, width, levelCount, insetPx)

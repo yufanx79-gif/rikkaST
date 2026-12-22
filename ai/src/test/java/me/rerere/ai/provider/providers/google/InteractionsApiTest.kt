@@ -110,6 +110,17 @@ class InteractionsApiTest {
         assertEquals("minimal", thinkingLevel("gemini-3-flash-preview", ReasoningLevel.OFF))
         assertEquals("low", thinkingLevel("gemini-2.5-flash", ReasoningLevel.OFF))
         assertEquals("high", thinkingLevel("gemini-2.5-pro", ReasoningLevel.XHIGH))
+        assertEquals("minimal", thinkingLevel("gemini-helium", ReasoningLevel.OFF))
+        assertEquals("xhigh", thinkingLevel("gemini-helium", ReasoningLevel.XHIGH))
+        assertEquals("xhigh", thinkingLevel("pg-gemini-helium", ReasoningLevel.MAX))
+        assertEquals("low", thinkingLevel("gemini-4-neon", ReasoningLevel.OFF))
+        assertEquals("xhigh", thinkingLevel("gemini-4-neon", ReasoningLevel.XHIGH))
+        assertEquals("low", thinkingLevel("gemini-4-hydrogen", ReasoningLevel.OFF))
+        assertEquals("xhigh", thinkingLevel("gemini-4-hydrogen", ReasoningLevel.XHIGH))
+        assertEquals("low", thinkingLevel("gemini-4-carbon", ReasoningLevel.OFF))
+        assertEquals("high", thinkingLevel("gemini-4-carbon", ReasoningLevel.XHIGH))
+        assertEquals("low", thinkingLevel("gemini-4-argon", ReasoningLevel.OFF))
+        assertEquals("high", thinkingLevel("gemini-4-argon", ReasoningLevel.XHIGH))
     }
 
     @Test

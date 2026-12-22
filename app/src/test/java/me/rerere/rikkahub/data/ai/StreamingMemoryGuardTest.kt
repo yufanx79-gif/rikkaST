@@ -92,6 +92,10 @@ class StreamingMemoryGuardTest {
 
     @Test
     fun chatMessage_buffersAssistantStreamingAndCapsPreviewLength() {
+        assertFalse(me.rerere.rikkahub.ui.components.message.shouldTreatMessageAsLoading(MessageRole.USER, loading = true))
+        assertFalse(me.rerere.rikkahub.ui.components.message.shouldTreatMessageAsLoading(MessageRole.USER, loading = false))
+        assertTrue(me.rerere.rikkahub.ui.components.message.shouldTreatMessageAsLoading(MessageRole.ASSISTANT, loading = true))
+        assertFalse(me.rerere.rikkahub.ui.components.message.shouldTreatMessageAsLoading(MessageRole.ASSISTANT, loading = false))
         assertTrue(me.rerere.rikkahub.ui.components.message.shouldBufferAssistantStreaming(MessageRole.ASSISTANT, loading = true))
         assertFalse(me.rerere.rikkahub.ui.components.message.shouldBufferAssistantStreaming(MessageRole.ASSISTANT, loading = false))
         assertFalse(me.rerere.rikkahub.ui.components.message.shouldBufferAssistantStreaming(MessageRole.USER, loading = true))

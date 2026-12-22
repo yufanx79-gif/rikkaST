@@ -54,6 +54,36 @@ class ModelRegistryTest {
     }
 
     @Test
+    fun testGeminiHelium() {
+        val visionInput = listOf(Modality.TEXT, Modality.IMAGE)
+        val toolReasoning = listOf(ModelAbility.TOOL, ModelAbility.REASONING)
+        for (
+            id in listOf(
+                "gemini-helium",
+                "pg-gemini-helium",
+                "google/gemini-helium",
+                "google/gemini-helium:free",
+                "gemini-4-helium",
+                "gemini-helium-preview",
+                "[渠道]GEMINI_HELIUM",
+                "gemini4helium",
+            )
+        ) {
+            assertTrue("expected GEMINI_HELIUM match for $id", ModelRegistry.GEMINI_HELIUM.match(id))
+            assertTrue("expected GEMINI_SERIES match for $id", ModelRegistry.GEMINI_SERIES.match(id))
+            assertTrue("expected GEMINI_4_XHIGH_SERIES match for $id", ModelRegistry.GEMINI_4_XHIGH_SERIES.match(id))
+            assertEquals(visionInput, ModelRegistry.MODEL_INPUT_MODALITIES.getData(id))
+            assertEquals(toolReasoning, ModelRegistry.MODEL_ABILITIES.getData(id))
+            assertEquals(1_048_576, ModelRegistry.MODEL_CONTEXT_LENGTH.getData(id))
+        }
+        assertFalse(ModelRegistry.GEMINI_HELIUM.match("gemini-helium-image"))
+        assertTrue(ModelRegistry.GEMINI_4_XHIGH_SERIES.match("pg-gemini-4-neon"))
+        assertTrue(ModelRegistry.GEMINI_4_XHIGH_SERIES.match("gemini-4-hydrogen"))
+        assertFalse(ModelRegistry.GEMINI_4_XHIGH_SERIES.match("gemini-4-carbon"))
+        assertFalse(ModelRegistry.GEMINI_4_XHIGH_SERIES.match("gemini-4-argon"))
+    }
+
+    @Test
     fun testClaudeSeries() {
         assertTrue(ModelRegistry.CLAUDE_SERIES.match("claude-sonnet-4.5-20250929"))
         assertTrue(ModelRegistry.CLAUDE_SERIES.match("claude-4.5-sonnet"))

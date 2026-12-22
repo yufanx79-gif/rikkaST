@@ -76,6 +76,12 @@ object SettingsJsonMigrator {
                 root["providers"] = JsonArray(providers.map(::migrateProviderQuotaQuery))
             }
 
+            // V6: 补齐旧版备份中已保存但未被 ModelRegistry 识别的 gemini-helium 模型能力
+            (root["providers"] as? JsonArray)?.let { providers ->
+                val migrated = backfillGeminiHeliumModels(JsonInstant.encodeToString(providers))
+                root["providers"] = JsonInstant.parseToJsonElement(migrated)
+            }
+
             JsonInstant.encodeToString(JsonObject(root))
         }.onFailure {
             Log.e(TAG, "migrate: Failed to migrate settings JSON, using original", it)

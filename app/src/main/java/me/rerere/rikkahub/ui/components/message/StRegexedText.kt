@@ -890,7 +890,7 @@ internal fun rememberStRegexedTextWithStatus(
         text,
         loading,
     ) {
-        if (loading) {
+        if (loading && lastRenderedHolder.value != null) {
             kotlinx.coroutines.delay(ChatPerfPolicies.STREAMING_REGEX_THROTTLE_MS)
         }
         val hit = StRegexTextCache.get(cacheKey, text)
