@@ -27,7 +27,7 @@ object AuthorsNoteTransformer : InputMessageTransformer {
         // 官方间隔语义（authors-note.js）：1=每次注入，0=关闭，N=当前对话用户消息数为 N 的整数倍时注入
         val interval = settings.authorNoteInterval
         val userCount = ctx.chatUserMessageCount ?: messages.count {
-            it.role == MessageRole.USER && !it.isInjectedBlock()
+            it.role == MessageRole.USER && it.isRealChatMessageForSt()
         }
         val shouldInject = when {
             interval == 1 -> true

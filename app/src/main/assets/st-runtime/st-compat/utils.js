@@ -105,6 +105,24 @@ export async function getFileText(file) {
 }
 
 export async function extractTextFromOffice(file) {
+    if (!file) return '';
+    const name = typeof file.name === 'string' ? file.name.toLowerCase() : '';
+    if (name.endsWith('.doc')) {
+        throw new Error('Unsupported binary .doc format; please convert to .docx or plain text');
+    }
+    if (typeof file.slice === 'function' || typeof file.arrayBuffer === 'function') {
+        try {
+            const sliceObj = typeof file.slice === 'function' ? file.slice(0, 4) : file;
+            if (sliceObj && typeof sliceObj.arrayBuffer === 'function') {
+                const head = new Uint8Array(await sliceObj.arrayBuffer());
+                if (head.length >= 4 && head[0] === 0xD0 && head[1] === 0xCF && head[2] === 0x11 && head[3] === 0xE0) {
+                    throw new Error('Unsupported binary Office (OLE2) format; please convert to plain text or modern XML format');
+                }
+            }
+        } catch (err) {
+            if (err && /Unsupported binary/i.test(String(err.message || ''))) throw err;
+        }
+    }
     return getFileText(file);
 }
 

@@ -189,7 +189,6 @@ fun TavernExtensionSettingsPage(folder: String) {
                             )
                         )
                         mergeIntoKey("muyoo_dataTable", tablePatch)
-                        mergeIntoKey("st_memory_enhancement", tablePatch)
                         val nextSettingsJson = JsonObject(curRoot).toString()
                         settingsStore.update { cur -> cur.copy(tavernExtensionSettings = nextSettingsJson) }
                         true
@@ -213,7 +212,6 @@ fun TavernExtensionSettingsPage(folder: String) {
                                     rawUnwrapped
                                 }
                                 mergeIntoKey("muyoo_dataTable", unwrapped)
-                                mergeIntoKey("st_memory_enhancement", unwrapped)
                             }
                             alias.contains("littlewhitebox") -> {
                                 val unwrapped = (parsed["LittleWhiteBox"] as? JsonObject) ?: parsed

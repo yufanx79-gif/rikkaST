@@ -90,12 +90,14 @@ export function syncPowerUserFromExtensionSettings() {
                 power_user[k] = puBucket[k];
             }
         }
-        // 兼容直接存储在 st_memory_enhancement 下的配置
-        if (ext.st_memory_enhancement && typeof ext.st_memory_enhancement === 'object') {
-            if (!ext.muyoo_dataTable || typeof ext.muyoo_dataTable !== 'object') {
-                ext.muyoo_dataTable = {};
-            }
-            Object.assign(ext.muyoo_dataTable, ext.st_memory_enhancement);
+        // 兼容旧版直接存储在 st_memory_enhancement 下的配置：仅在 muyoo_dataTable 尚未初始化时一次性迁移，绝不覆写用户最新设置
+        if (ext.st_memory_enhancement && typeof ext.st_memory_enhancement === 'object' &&
+            (!ext.muyoo_dataTable || typeof ext.muyoo_dataTable !== 'object' || Object.keys(ext.muyoo_dataTable).length === 0)
+        ) {
+            ext.muyoo_dataTable = Object.assign({}, ext.st_memory_enhancement);
+        }
+        if (power_user.persona_description_lorebook === undefined) {
+            power_user.persona_description_lorebook = '';
         }
         for (const k of PERSISTED_POWER_USER_KEYS) {
             const incoming = ext[k] !== undefined ? ext[k] : puBucket[k];

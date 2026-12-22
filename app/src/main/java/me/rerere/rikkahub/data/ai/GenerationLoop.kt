@@ -2122,7 +2122,15 @@ internal fun applyPromptPostProcessing(
                 val prevText = prev.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
                 val curText = msg.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
                 val combined = listOf(prevText, curText).filter { it.isNotBlank() }.joinToString(sep)
-                merged[merged.lastIndex] = prev.copy(parts = listOf(UIMessagePart.Text(combined)))
+                val keepRealMsg = prev.isSynthetic && !msg.isSynthetic
+                merged[merged.lastIndex] = if (keepRealMsg) {
+                    msg.copy(parts = listOf(UIMessagePart.Text(combined)), isSynthetic = false)
+                } else {
+                    prev.copy(
+                        parts = listOf(UIMessagePart.Text(combined)),
+                        isSynthetic = prev.isSynthetic && msg.isSynthetic,
+                    )
+                }
             } else {
                 merged.add(msg)
             }
@@ -2351,7 +2359,9 @@ internal fun assemblePromptBaseMessages(
         val embedded = assistant.tavernData != null && !useOfficialSplit && !conversationOverride &&
             template.contains("{{persona}}")
         if (!embedded) {
-            slotMap["personaDescription"] = listOf(UIMessage.system("[User Persona]\n${activePersona.description}"))
+            slotMap["personaDescription"] = listOf(
+                UIMessage.system("[User Persona]\n${activePersona.description}").copy(isSynthetic = true)
+            )
         }
     }
     return me.rerere.rikkahub.data.st.preview.UnifiedPromptOrderEngine.assembleSlotsInOrder(
@@ -2385,9 +2395,8 @@ internal fun snapshotRealUserTexts(messages: List<UIMessage>): RealUserMessageSn
 /**
  * 发送完整性守卫（纯函数，可直接 JVM 单测）：
  * - 对历史真实 USER 消息（非最新一条）被阶段清空为 blank 的情况：打印 `warn` 诊断日志，保留阶段结果（尊重预设合法精简规则）；
- * - 对**最新一条**非空真实 USER 消息被阶段清空为 blank 的情况：打印 `error` 诊断日志，并**自动恢复其非空正文**，
- *   从根部杜绝用户刚发出的消息静默变成 0 字符导致上游以为没收到输入。
- * - 若最新一条真实 USER 消息在阶段中直接失踪：打印 `error` 诊断日志。
+ * - 对**最新一条**非空真实 USER 消息被阶段清空或删除的情况：打印 `error` 诊断日志，并**自动恢复其非空正文/消息**，
+ *   从根部杜绝用户刚发出的消息静默变成 0 字符或丢失。
  */
 internal fun protectRealUserMessagesAfterStage(
     stage: String,
@@ -2407,8 +2416,12 @@ internal fun protectRealUserMessagesAfterStage(
             if (id == latestId) {
                 onLog(
                     "error",
-                    "[send-guard][$stage] latest real USER message disappeared! id=$id beforeLen=${beforeText.length}",
+                    "[send-guard][$stage] latest real USER message disappeared! id=$id beforeLen=${beforeText.length}; restoring message before trailing synthetic blocks",
                 )
+                val targetList = mutable ?: postMessages.toMutableList().also { mutable = it }
+                val insertAt = targetList.indexOfLast { !it.isSynthetic && it.role != MessageRole.SYSTEM }
+                    .let { if (it >= 0) it + 1 else targetList.size }
+                targetList.add(insertAt, UIMessage.user(beforeText).copy(id = id))
             }
             continue
         }

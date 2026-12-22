@@ -1168,7 +1168,7 @@ internal fun PromptInjection.RegexInjection.keepingUnmappedFrom(
 
 /** [TavernBookEntry] → ST 扁平条目的字段名（与 JSR lorebook-shims `toLorebookEntry` 读取的字段对齐）。 */
 /** ST `extension_prompt_roles`：0=system 1=user 2=assistant（ST 4117 / script.js:63 / JSR trace.ts:134）。 */
-private fun roleToStNumber(role: String?): Int = when (role?.lowercase()) {
+internal fun roleToStNumber(role: String?): Int = when (role?.lowercase()) {
     "user" -> 1
     "assistant" -> 2
     "1" -> 1
@@ -1311,11 +1311,14 @@ fun parseStGenerationHookResult(
                             (partObj["text"] as? JsonPrimitive)?.contentOrNull
                         else -> null
                     }
-                }.joinToString("")
+                }.joinToString("\n")
                 else -> (obj["mes"] as? JsonPrimitive)?.contentOrNull
             } ?: return null
             val name = (obj["name"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
-            val originIdx = (obj["_rikkaOriginIdx"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+            val originPrim = obj["_rikkaOriginIdx"] as? JsonPrimitive
+            val originIdx = originPrim?.contentOrNull?.let { raw ->
+                raw.toIntOrNull() ?: raw.toDoubleOrNull()?.takeIf { it.isFinite() && it % 1.0 == 0.0 }?.toInt()
+            }
             val isSyntheticFlag = (obj["is_synthetic"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
             Triple(
                 me.rerere.ai.ui.UIMessage(
@@ -1325,23 +1328,43 @@ fun parseStGenerationHookResult(
                     isSynthetic = isSyntheticFlag ?: false,
                 ),
                 originIdx,
-                roleRaw,
+                isSyntheticFlag,
             )
         }
         val hasOriginMapping = base != null && parsedItems.any { it.second != null }
         val merged = when {
-            base != null && hasOriginMapping -> parsedItems.map { (rewritten, originIdx, _) ->
-                val origin = originIdx?.takeIf { it in base.indices }?.let { base[it] }
-                if (origin != null) {
-                    mergeHookRewriteOntoBase(origin, rewritten)
-                } else {
-                    rewritten.copy(isSynthetic = true)
+            base != null && hasOriginMapping -> {
+                val usedOrigins = HashSet<Int>()
+                val unmatchedOriginIndices = base.indices.toMutableSet()
+                for ((_, oi, _) in parsedItems) {
+                    if (oi != null && oi in base.indices) unmatchedOriginIndices.remove(oi)
+                }
+                val unmatchedRealUserOrigins = unmatchedOriginIndices.filter { idx ->
+                    val m = base[idx]
+                    !m.isSynthetic && m.role == me.rerere.ai.core.MessageRole.USER
+                }
+                var unmatchedUserCursor = 0
+                parsedItems.map { (rewritten, originIdx, explicitSynthetic) ->
+                    val validOrigin = originIdx?.takeIf { it in base.indices && usedOrigins.add(it) }?.let { base[it] }
+                    when {
+                        validOrigin != null -> mergeHookRewriteOntoBase(validOrigin, rewritten)
+                        explicitSynthetic == true -> rewritten.copy(isSynthetic = true)
+                        rewritten.role == me.rerere.ai.core.MessageRole.USER &&
+                            unmatchedUserCursor < unmatchedRealUserOrigins.size -> {
+                            // Extension replaced a real user message without copying _rikkaOriginIdx
+                            val fallbackOrigin = base[unmatchedRealUserOrigins[unmatchedUserCursor++]]
+                            mergeHookRewriteOntoBase(fallbackOrigin, rewritten)
+                        }
+                        else -> rewritten.copy(isSynthetic = true)
+                    }
                 }
             }
             base != null && base.size == parsedItems.size && base.indices.all { base[it].role == parsedItems[it].first.role } -> {
                 parsedItems.mapIndexed { i, (rewritten, _, _) -> mergeHookRewriteOntoBase(base[i], rewritten) }
             }
-            else -> parsedItems.map { it.first }
+            else -> parsedItems.map { (rewritten, _, explicitSynthetic) ->
+                if (explicitSynthetic == false) rewritten else rewritten.copy(isSynthetic = true)
+            }
         }
         StGenerationHookResult(messages = merged, aborted = aborted)
     }.getOrNull()

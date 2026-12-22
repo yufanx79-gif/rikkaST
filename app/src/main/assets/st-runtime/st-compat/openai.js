@@ -170,7 +170,7 @@ export async function prepareOpenAIMessages(args, dryRun = false) {
                 .filter((m) => m && typeof m === 'object')
                 .map((m) => ({
                     role: m.role || 'system',
-                    content: m.content == null ? '' : String(m.content),
+                    content: Array.isArray(m.content) ? m.content : (m.content == null ? '' : String(m.content)),
                     ...(m.name ? { name: String(m.name) } : {}),
                     ...(Array.isArray(m.tool_calls) && m.tool_calls.length ? { tool_calls: m.tool_calls } : {}),
                 }));
@@ -185,11 +185,11 @@ export async function prepareOpenAIMessages(args, dryRun = false) {
                     if (promptManager && typeof promptManager.render === 'function') promptManager.render(false);
                 } catch (_e) { /* noop */ }
             }
-            // 事件带 dryRun 标记（ST openai.js:1618 的 eventData）
+            // 事件带 dryRun 标记（ST openai.js:1618 的 eventData），必须 await 以支持异步修改 chat
             try {
                 const es = (typeof window !== 'undefined' && window.eventSource) || null;
                 if (es && typeof es.emit === 'function') {
-                    es.emit('chat_completion_prompt_ready', { chat, dryRun });
+                    await es.emit('chat_completion_prompt_ready', { chat, dryRun });
                 }
             } catch (_e) { /* noop */ }
             return [chat, dryRun];

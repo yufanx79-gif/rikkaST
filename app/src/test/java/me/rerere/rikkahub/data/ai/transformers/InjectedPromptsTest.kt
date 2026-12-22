@@ -166,13 +166,16 @@ class InjectedPromptsTest {
     fun `unknown conversation or empty content is ignored`() {
         InjectedPromptStore.inject(
             "c1",
-            listOf(prompt(id = "blank", position = "in_chat", content = "   ")),
+            listOf(
+                prompt(id = "blank_once", position = "in_chat", content = "   ", once = true),
+                prompt(id = "blank_persist", position = "in_chat", content = "   ", once = false),
+            ),
         )
         assertEquals(1, InjectedPromptsTransformer.applyInjectedPrompts("c2", listOf(UIMessage.user("hi"))).size)
         val out = InjectedPromptsTransformer.applyInjectedPrompts("c1", listOf(UIMessage.user("hi")))
         assertEquals(1, out.size)
-        // 空内容 + once 也会被消费，避免残留
-        assertTrue(InjectedPromptStore.snapshot("c1").isEmpty())
+        // 空内容 + once 会被消费；persistent 空条目保留（对齐 M4 语义）
+        assertEquals(listOf("blank_persist"), InjectedPromptStore.snapshot("c1").map { it.id })
     }
 
 

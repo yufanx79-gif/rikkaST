@@ -905,20 +905,21 @@ internal fun collectInjections(
         it.enabled && effectiveLorebookIds.contains(it.id)
     }
     if (enabledLorebooks.isNotEmpty()) {
-        // 提取上下文用于匹配（只取真实非 SYSTEM 消息，及显式标记参与扫描的 JSR scan-only 注入）
-        val nonSystemMessages = messages.filter { msg ->
-            msg.role != MessageRole.SYSTEM && (
-                !msg.isSynthetic || msg.parts.filterIsInstance<UIMessagePart.Text>()
-                    .any { it.text.startsWith(JSR_INJECT_SCAN_MARKER) }
-                )
+        // 提取上下文用于匹配（只取真实聊天消息 + 显式标记参与扫描的 JSR scan-only 注入）
+        val realMessages = messages.filter { it.isRealChatMessageForSt() }
+        // sticky/cooldown/delay/maxDepth count strictly real chat turns, never synthetic scan markers
+        val nonSystemMessages = realMessages
+        val scanOnlyMarkers = messages.filter { msg ->
+            msg.isSynthetic && msg.parts.filterIsInstance<UIMessagePart.Text>()
+                .any { it.text.startsWith(JSR_INJECT_SCAN_MARKER) }
         }
 
-        // 官方 world-info.js：关键词扫描前先对消息内容执行正则（isMarkdown=false, isPrompt=true）
-        val scanMessages = if (regexScripts.isEmpty()) {
-            nonSystemMessages
+        // 官方 world-info.js：关键词扫描前先对真实聊天消息执行正则（isMarkdown=false, isPrompt=true），避免合成注入偏移 regexDepth
+        val regexedReal = if (regexScripts.isEmpty()) {
+            realMessages
         } else {
-            nonSystemMessages.mapIndexed { index, message ->
-                val regexDepth = nonSystemMessages.size - 1 - index
+            realMessages.mapIndexed { index, message ->
+                val regexDepth = realMessages.size - 1 - index
                 message.copy(
                     parts = message.parts.map { part ->
                         if (part is UIMessagePart.Text) {
@@ -944,6 +945,7 @@ internal fun collectInjections(
                 )
             }
         }
+        val scanMessages = if (scanOnlyMarkers.isEmpty()) regexedReal else regexedReal + scanOnlyMarkers
         // 官方 failedProbabilityChecks：本次扫描中概率未通过的条目，后续递归/补扫不再重新掷
         val failedProbabilityIds = mutableSetOf<Uuid>()
         // 官方 match_* 开关：按条目决定哪些角色卡字段纳入扫描（默认只扫聊天）
@@ -2058,8 +2060,10 @@ internal fun applyInjections(
     val topInjections = byPosition[InjectionPosition.TOP_OF_CHAT]
     if (!topInjections.isNullOrEmpty()) {
         // 重新计算索引（因为可能插入了系统消息）
-        var insertIndex = result.indexOfFirst { it.role == MessageRole.USER }
-            .takeIf { it >= 0 } ?: result.size
+        var insertIndex = result.indexOfFirst { it.role == MessageRole.USER && it.isRealChatMessageForSt() }
+            .takeIf { it >= 0 }
+            ?: result.indexOfFirst { it.role == MessageRole.USER }.takeIf { it >= 0 }
+            ?: result.size
         insertIndex = findSafeInsertIndex(result, insertIndex)
         createMergedInjectionMessages(topInjections).forEach { message ->
             result.add(insertIndex, message)

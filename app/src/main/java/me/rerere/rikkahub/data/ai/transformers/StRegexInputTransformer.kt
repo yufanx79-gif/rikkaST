@@ -103,16 +103,24 @@ internal fun applyStRegexInput(
             when (part) {
                 is UIMessagePart.Text -> {
                     val before = part.text
+                    val subCache = if (onUserMessageWiped != null && placement == RegexPlacement.USER_INPUT) HashMap<String, String>() else null
+                    val cachedSub: (String) -> String = if (subCache != null) {
+                        { raw -> subCache.getOrPut(raw) { substitute(raw) } }
+                    } else {
+                        substitute
+                    }
                     val after = RegexScriptEngine.getRegexedString(
                         rawString = before,
                         scripts = scripts,
                         placement = placement,
                         isPrompt = true,
                         depth = depth,
-                        substitute = substitute,
+                        substitute = cachedSub,
                     )
                     if (placement == RegexPlacement.USER_INPUT && before.isNotBlank() && after.isBlank() && onUserMessageWiped != null) {
-                        val offender = findFirstWipingScript(before, scripts, placement, depth, substitute)
+                        val offender = findFirstWipingScript(before, scripts, placement, depth) { raw ->
+                            subCache?.get(raw) ?: raw
+                        }
                         onUserMessageWiped(index, depth, offender, before.length)
                     }
                     part.copy(text = after)

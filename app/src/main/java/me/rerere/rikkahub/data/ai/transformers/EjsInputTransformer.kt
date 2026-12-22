@@ -17,6 +17,9 @@ object EjsInputTransformer : InputMessageTransformer {
         messages: List<UIMessage>,
     ): List<UIMessage> {
         if (!ctx.settings.tavernEjsRendering) return messages
+        if (TavernRuntimeManager.isStPromptTemplateHandlingGenerate(ctx.settings.tavernExtensionSettings)) {
+            return messages
+        }
 
         // 收集含 `<%` 的文本 part（记录坐标 [messageIndex, partIndex]）
         val targets = mutableListOf<IntArray>()

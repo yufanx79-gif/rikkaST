@@ -28,7 +28,11 @@ object HtmlPanelTierClassifier {
         RegexOption.IGNORE_CASE,
     )
     private val RUNTIME_API_RE = Regex(
-        """\b(Mvu|getMvuData|getVariables|replaceVariables|stat_data|mag_variable|TavernHelper|SillyTavern|eventOn|eventOnce|eventEmit|eventSource|triggerSlash|getChatMessages|createChatMessages|getWorldbook|substituteParams|send_but|send_textarea|RikkaBridge|RikkaPanel)\b""",
+        """\b(Mvu|getMvuData|getVariables|replaceVariables|stat_data|mag_variable|TavernHelper|SillyTavern|eventOn|eventOnce|eventEmit|eventSource|triggerSlash|STscript|callGenerate|loadExternalPage|updateTemplateVariables|getChatMessages|createChatMessages|getWorldbook|substituteParams|send_but|send_textarea|RikkaBridge|RikkaPanel)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val SCRIPT_OR_EVENT_RE = Regex(
+        """(<\s*script\b|\bon[a-z]{2,}\s*=|data-st-|javascript:)""",
         RegexOption.IGNORE_CASE,
     )
     private val HEAVY_VENDOR_RE = Regex(
@@ -40,7 +44,9 @@ object HtmlPanelTierClassifier {
         val trimmed = html.trim()
         if (trimmed.isEmpty()) return PanelRenderTier.STATIC_NATIVE
 
-        if (HEAVY_VENDOR_RE.containsMatchIn(trimmed) || RUNTIME_API_RE.containsMatchIn(trimmed)) {
+        if (HEAVY_VENDOR_RE.containsMatchIn(trimmed) ||
+            (SCRIPT_OR_EVENT_RE.containsMatchIn(trimmed) && RUNTIME_API_RE.containsMatchIn(trimmed))
+        ) {
             return PanelRenderTier.PANEL_FULL
         }
 

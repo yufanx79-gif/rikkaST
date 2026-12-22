@@ -299,7 +299,8 @@ const LOG_PREFIX = '[RikkaTavern]';
                 const bodyObj = JSON.parse((await readBody(url, options)) || '{}');
                 const format = String(bodyObj.format || 'png').replace(/[^a-zA-Z0-9]/g, '') || 'png';
                 const charFolder = String(bodyObj.ch_name || 'default').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
-                const filename = String(bodyObj.filename || (Date.now() + '.' + format));
+                const rawFilename = String(bodyObj.filename || (Date.now() + '.' + format));
+                const filename = /\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(rawFilename) ? rawFilename : (rawFilename + '.' + format);
                 const dataB64 = String(bodyObj.image || bodyObj.data || '').replace(/^data:[^;]+;base64,/, '');
                 const savedPath = callBridge('writeUserImageBase64', charFolder, filename, dataB64);
                 window.__rikkaMemImages = window.__rikkaMemImages || {};
@@ -515,7 +516,10 @@ const LOG_PREFIX = '[RikkaTavern]';
             try {
                 const idx = rawUrl.indexOf('/proxy/');
                 const after = idx >= 0 ? rawUrl.slice(idx + 7) : p.slice(7);
-                targetUrl = /^https?:%2F%2F/i.test(after) ? decodeURIComponent(after) : after;
+                targetUrl = after;
+                if (/^https?(?:%3A|:)%2F%2F/i.test(after)) {
+                    targetUrl = decodeURIComponent(after);
+                }
             } catch (_e) {
                 targetUrl = p.slice(7);
             }
@@ -734,7 +738,14 @@ const LOG_PREFIX = '[RikkaTavern]';
                 if (p === '/api/files/upload' && method === 'POST') return handleFilesUpload(url, options);
                 if (p === '/api/files/delete' && method === 'POST') return handleFilesDelete(url, options);
                 if (p.indexOf('/user/files/') === 0 && method === 'GET') {
-                    return handleUserFileGet(p).then((res) => res || (originalFetch ? originalFetch(url, options) : new Response('Not Found', { status: 404 })));
+                    if (originalFetch) {
+                        return originalFetch(url, options)
+                            .then((r) => (r && r.ok) ? r : handleUserFileGet(p).then((fb) => fb || r))
+                            .catch((err) => ((options && options.signal && options.signal.aborted)
+                                ? Promise.reject(err)
+                                : handleUserFileGet(p).then((fb) => fb || Promise.reject(err))));
+                    }
+                    return handleUserFileGet(p).then((res) => res || new Response('Not Found', { status: 404 }));
                 }
                 if (p === '/api/images/upload' && method === 'POST') return handleImagesUpload(url, options);
                 if (p === '/api/images/list') return handleImagesList(url, options);
@@ -755,7 +766,21 @@ const LOG_PREFIX = '[RikkaTavern]';
                 if (p === '/api/chats/get' || p === '/api/chats/group/get') {
                     let chatArr = [];
                     try { chatArr = JSON.parse(callBridge('getChatJson') || '[]'); } catch (_e) { chatArr = []; }
-                    return Promise.resolve(jsonResponse(Array.isArray(chatArr) ? chatArr : [], 200));
+                    const items = Array.isArray(chatArr) ? chatArr : [];
+                    const hasHeader = items.length > 0 && items[0] && typeof items[0] === 'object' && items[0].chat_metadata && typeof items[0].chat_metadata === 'object';
+                    if (hasHeader) {
+                        return Promise.resolve(jsonResponse(items, 200));
+                    }
+                    let metaObj = (typeof state !== 'undefined' && state.chatMetadata && typeof state.chatMetadata === 'object') ? state.chatMetadata : {};
+                    if (!metaObj || Object.keys(metaObj).length === 0) {
+                        try { metaObj = JSON.parse(callBridge('getChatMetadataJson') || '{}'); } catch (_em) { metaObj = {}; }
+                    }
+                    const header = {
+                        user_name: (typeof state !== 'undefined' && state.name1) ? String(state.name1) : 'User',
+                        character_name: (typeof state !== 'undefined' && state.name2) ? String(state.name2) : 'AI',
+                        chat_metadata: metaObj,
+                    };
+                    return Promise.resolve(jsonResponse([header, ...items], 200));
                 }
                 if ((p === '/api/chats/save' || p === '/api/chats/group/save') && method === 'POST') {
                     return readBody(url, options).then((bodyStr) => {
@@ -779,21 +804,127 @@ const LOG_PREFIX = '[RikkaTavern]';
                                         const dst = state.chat[i];
                                         if (!src || typeof src !== 'object' || !dst || typeof dst !== 'object') continue;
                                         if (src.mes !== undefined) dst.mes = src.mes;
-                                        if (Array.isArray(src.swipes)) dst.swipes = src.swipes.slice();
+                                        if (Array.isArray(src.swipes)) dst.swipes = src.swipes.map((s) => (typeof s === 'string' ? s : String(dst.mes == null ? '' : dst.mes)));
                                         if (typeof src.swipe_id === 'number') dst.swipe_id = src.swipe_id;
                                         if (src.is_system !== undefined) dst.is_system = !!src.is_system;
                                         if (src.name !== undefined) dst.name = src.name;
                                         if (Array.isArray(src.variables)) dst.variables = src.variables;
+                                        for (const ek of ['extra', 'hash_sheets', 'tableEditMatches', 'dataTable', 'uid', 'two_step_links', 'two_step_waiting', 'variables_initialized', 'is_ejs_processed', 'swipe_info']) {
+                                            if (src[ek] !== undefined) dst[ek] = src[ek];
+                                        }
                                     }
                                 }
                             }
                             if (typeof tChat !== 'undefined') clearTimeout(tChat);
                             if (typeof pushMessageVars === 'function') pushMessageVars();
                             if (typeof pushChatContent === 'function') pushChatContent();
+                            if (typeof pushMessageExtras === 'function') pushMessageExtras();
                             if (typeof pushChatVars === 'function') pushChatVars();
+                            if (typeof pushChatMetadataExtra === 'function') pushChatMetadataExtra();
                         } catch (_e) { /* noop */ }
                         return jsonResponse({ ok: true, result: 'ok' }, 200);
                     });
+                }
+                if (p === '/api/characters/edit' && method === 'POST') {
+                    return (async () => {
+                        try {
+                            const isSafeKey = (k) => Boolean(k && k !== '__proto__' && k !== 'constructor' && k !== 'prototype');
+                            const sanitizePlainObj = (obj) => {
+                                const clean = {};
+                                if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return clean;
+                                for (const k of Object.keys(obj)) {
+                                    if (!isSafeKey(k)) continue;
+                                    const v = obj[k];
+                                    clean[k] = (v && typeof v === 'object' && !Array.isArray(v)) ? sanitizePlainObj(v) : v;
+                                }
+                                return clean;
+                            };
+                            let avatar = '';
+                            let chName = '';
+                            let extRaw = null;
+                            let isFullReplace = false;
+                            const bodyObj = (options && options.body) || null;
+                            if (typeof FormData !== 'undefined' && bodyObj instanceof FormData) {
+                                avatar = String(bodyObj.get('avatar_url') || bodyObj.get('avatar') || '');
+                                chName = String(bodyObj.get('ch_name') || bodyObj.get('name') || '');
+                                extRaw = bodyObj.get('extensions');
+                                isFullReplace = true;
+                            } else if (typeof URLSearchParams !== 'undefined' && bodyObj instanceof URLSearchParams) {
+                                avatar = String(bodyObj.get('avatar_url') || bodyObj.get('avatar') || '');
+                                chName = String(bodyObj.get('ch_name') || bodyObj.get('name') || '');
+                                extRaw = bodyObj.get('extensions');
+                            } else if (typeof Request !== 'undefined' && url instanceof Request) {
+                                try {
+                                    const fd = await url.clone().formData();
+                                    avatar = String(fd.get('avatar_url') || fd.get('avatar') || '');
+                                    chName = String(fd.get('ch_name') || fd.get('name') || '');
+                                    extRaw = fd.get('extensions');
+                                    isFullReplace = true;
+                                } catch (_eReqFd) {
+                                    const bs = await url.clone().text();
+                                    if (bs) {
+                                        let parsed = null;
+                                        try { parsed = JSON.parse(bs); } catch (_ej) { parsed = null; }
+                                        if (parsed && typeof parsed === 'object') {
+                                            avatar = String(parsed.avatar_url || parsed.avatar || '');
+                                            chName = String(parsed.ch_name || parsed.name || '');
+                                            extRaw = parsed.extensions;
+                                        }
+                                    }
+                                }
+                            } else {
+                                const bs = (typeof Blob !== 'undefined' && bodyObj instanceof Blob)
+                                    ? await bodyObj.text()
+                                    : await readBody(url, options);
+                                if (bs) {
+                                    let parsed = null;
+                                    try { parsed = JSON.parse(bs); } catch (_ej) { parsed = null; }
+                                    if (parsed && typeof parsed === 'object') {
+                                        avatar = String(parsed.avatar_url || parsed.avatar || '');
+                                        chName = String(parsed.ch_name || parsed.name || '');
+                                        extRaw = parsed.extensions;
+                                    } else {
+                                        const params = new URLSearchParams(bs);
+                                        avatar = String(params.get('avatar_url') || params.get('avatar') || '');
+                                        chName = String(params.get('ch_name') || params.get('name') || '');
+                                        extRaw = params.get('extensions');
+                                    }
+                                }
+                            }
+                            let parsedExt = null;
+                            if (typeof extRaw === 'string' && extRaw.trim()) {
+                                try { parsedExt = JSON.parse(extRaw); } catch (_ep) { parsedExt = null; }
+                            } else if (extRaw && typeof extRaw === 'object') {
+                                parsedExt = extRaw;
+                            }
+                            if (typeof state !== 'undefined' && parsedExt && typeof parsedExt === 'object') {
+                                const chars = Array.isArray(state.characters) ? state.characters : [];
+                                let idx = -1;
+                                if (avatar) idx = chars.findIndex((c) => c && c.avatar === avatar);
+                                if (idx === -1 && chName) idx = chars.findIndex((c) => c && c.name === chName);
+                                if (idx === -1) {
+                                    return jsonResponse({ error: 'Character not found' }, 404);
+                                }
+                                const target = chars[idx];
+                                const keyId = target.avatar ? String(target.avatar) : String(idx);
+                                if (target && typeof target === 'object' && isSafeKey(keyId)) {
+                                    const cleanExt = sanitizePlainObj(parsedExt);
+                                    if (!target.data || typeof target.data !== 'object') target.data = {};
+                                    // FormData posts (JSR writeExtensionField) send the full extensions object, so replace to honor deletions
+                                    target.data.extensions = isFullReplace ? cleanExt : Object.assign(sanitizePlainObj(target.data.extensions), cleanExt);
+                                    if (!Object.prototype.hasOwnProperty.call(state.thirdPartySettings, '__extension_fields__') || !state.thirdPartySettings['__extension_fields__']) {
+                                        state.thirdPartySettings['__extension_fields__'] = Object.create(null);
+                                    }
+                                    const bucket = state.thirdPartySettings['__extension_fields__'];
+                                    bucket[keyId] = isFullReplace ? cleanExt : Object.assign(sanitizePlainObj(bucket[keyId]), cleanExt);
+                                    if (typeof pushThirdPartySettingsNow === 'function') pushThirdPartySettingsNow();
+                                }
+                            }
+                            return new Response('OK', { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+                        } catch (e) {
+                            return jsonResponse({ error: String((e && e.message) || e) }, 400);
+                        }
+                    })();
                 }
                 if (p === '/api/groups/all') {
                     const groupsList = (typeof stCtx !== 'undefined' && Array.isArray(stCtx.groups)) ? stCtx.groups : [];
@@ -1074,9 +1205,44 @@ function pullChat(force) {
 
     let mv = null;
     try { mv = JSON.parse(callBridge('getMessageVariablesJson') || '[]'); } catch (_e) { mv = null; }
+    const isCacheHit = (chat === state.chat);
+    let savedExtras = null;
+    if (!isCacheHit) {
+        try { savedExtras = JSON.parse(callBridge('getMessageExtrasJson') || '[]'); } catch (_e) { savedExtras = null; }
+    }
+    const savedExtrasById = new Map();
+    const savedExtrasArr = Array.isArray(savedExtras) ? savedExtras : [];
+    if (!Array.isArray(savedExtras) && savedExtras && typeof savedExtras === 'object') {
+        for (const ekId of Object.keys(savedExtras)) savedExtrasById.set(String(ekId), savedExtras[ekId]);
+    } else {
+        for (let si = 0; si < savedExtrasArr.length; si++) {
+            const se = savedExtrasArr[si];
+            if (se && typeof se === 'object' && se.__msgId != null) savedExtrasById.set(String(se.__msgId), se);
+        }
+    }
+    const prevChat = Array.isArray(state.chat) ? state.chat : [];
+    const prevById = new Map();
+    for (let pi = 0; pi < prevChat.length; pi++) {
+        const pm = prevChat[pi];
+        if (pm && pm.id != null) prevById.set(String(pm.id), pm);
+    }
+    const PRESERVE_KEYS = ['extra', 'hash_sheets', 'tableEditMatches', 'dataTable', 'uid', 'two_step_links', 'two_step_waiting', 'variables_initialized', 'is_ejs_processed', 'swipe_info'];
 
     chat.forEach((m, i) => {
         if (!m || typeof m !== 'object') return;
+        if (!isCacheHit) {
+            const hasMsgId = (m.id != null);
+            const diskExtra = hasMsgId
+                ? (savedExtrasById.get(String(m.id)) || null)
+                : ((savedExtrasArr[i] && typeof savedExtrasArr[i] === 'object' && savedExtrasArr[i].__msgId == null) ? savedExtrasArr[i] : null);
+            const prevMsg = hasMsgId ? (prevById.get(String(m.id)) || null) : (prevChat[i] || null);
+            for (const ek of PRESERVE_KEYS) {
+                if (m[ek] === undefined) {
+                    if (prevMsg && prevMsg !== m && prevMsg[ek] !== undefined) m[ek] = prevMsg[ek];
+                    else if (diskExtra && diskExtra[ek] !== undefined) m[ek] = diskExtra[ek];
+                }
+            }
+        }
         let vs = Array.isArray(mv) ? mv[i] : null;
         if (!Array.isArray(vs)) vs = Array.isArray(m.variables) ? m.variables : [];
         if (vs.length === 0) vs = [{}];
@@ -1090,6 +1256,10 @@ function pullChat(force) {
         } else {
             m.swipes = m.swipes.map((s) => (typeof s === 'string' ? s : mesText));
         }
+        if (!Array.isArray(m.swipe_info) || m.swipe_info.length < m.swipes.length) {
+            const existingInfo = Array.isArray(m.swipe_info) ? m.swipe_info : [];
+            m.swipe_info = m.swipes.map((_, si) => (existingInfo[si] && typeof existingInfo[si] === 'object') ? existingInfo[si] : {});
+        }
     });
     state.chat = chat;
     rebuildChatFingerprint();
@@ -1100,6 +1270,14 @@ function pullMetadata() {
     try { obj = JSON.parse(callBridge('getChatMetadataJson') || '{}'); } catch (_e) { obj = null; }
     if (!obj || typeof obj !== 'object') obj = {};
     if (!obj.variables || typeof obj.variables !== 'object' || Array.isArray(obj.variables)) obj.variables = {};
+    // 保留内存中尚未落盘的扩展字段（如 sheets / selected_sheets / sttts_vn_wear），不被 refreshAll 误抹
+    if (state.chatMetadata && typeof state.chatMetadata === 'object') {
+        for (const k of Object.keys(state.chatMetadata)) {
+            if (k !== 'variables' && obj[k] === undefined && state.chatMetadata[k] !== undefined) {
+                obj[k] = state.chatMetadata[k];
+            }
+        }
+    }
     state.chatMetadata = obj;
 }
 
@@ -1312,6 +1490,24 @@ function pullCharacter() {
         state.characters = char.name ? [char] : [];
     }
 
+    // Restore persisted character extension fields written via writeExtensionField / /api/characters/edit
+    try {
+        const extBucket = state.thirdPartySettings && state.thirdPartySettings['__extension_fields__'];
+        if (extBucket && typeof extBucket === 'object' && Array.isArray(state.characters)) {
+            for (let ci = 0; ci < state.characters.length; ci++) {
+                const c = state.characters[ci];
+                if (!c || typeof c !== 'object') continue;
+                const bucketKey = c.avatar ? String(c.avatar) : String(ci);
+                if (bucketKey === '__proto__' || bucketKey === 'constructor' || bucketKey === 'prototype') continue;
+                const saved = Object.prototype.hasOwnProperty.call(extBucket, bucketKey) ? extBucket[bucketKey] : null;
+                if (saved && typeof saved === 'object') {
+                    if (!c.data || typeof c.data !== 'object') c.data = {};
+                    c.data.extensions = Object.assign({}, c.data.extensions || {}, saved);
+                }
+            }
+        }
+    } catch (_ef) { /* noop */ }
+
     // [v208] 世界书名列表 + 全局启用书（P0-3：此前 world_names/selected_world_info 恒为空）
     try {
         const raw = callBridge('getWorldNamesJson');
@@ -1414,6 +1610,44 @@ function pushChatVars() {
     catch (e) { safeWarn('pushChatVars failed', e); }
 }
 
+function pushChatMetadataExtra(expectedConvId) {
+    try {
+        const extra = {};
+        if (state.chatMetadata && typeof state.chatMetadata === 'object') {
+            for (const k of Object.keys(state.chatMetadata)) {
+                if (k !== 'variables') extra[k] = state.chatMetadata[k];
+            }
+        }
+        const convId = expectedConvId || state.chatId || '';
+        if (convId && bridge && typeof bridge.saveChatMetadataExtraForConversationJson === 'function') {
+            callBridge('saveChatMetadataExtraForConversationJson', String(convId), JSON.stringify(extra));
+        } else {
+            callBridge('saveChatMetadataExtraJson', JSON.stringify(extra));
+        }
+    } catch (e) { safeWarn('pushChatMetadataExtra failed', e); }
+}
+
+function pushMessageExtras(expectedConvId) {
+    try {
+        const KEYS = ['extra', 'hash_sheets', 'tableEditMatches', 'dataTable', 'uid', 'two_step_links', 'two_step_waiting', 'variables_initialized', 'is_ejs_processed', 'swipe_info'];
+        const arr = (Array.isArray(state.chat) ? state.chat : []).map((m) => {
+            const out = {};
+            if (!m || typeof m !== 'object') return out;
+            if (m.id != null) out.__msgId = String(m.id);
+            for (const ek of KEYS) {
+                if (m[ek] !== undefined) out[ek] = m[ek];
+            }
+            return out;
+        });
+        const convId = expectedConvId || state.chatId || '';
+        if (convId && bridge && typeof bridge.saveMessageExtrasForConversationJson === 'function') {
+            callBridge('saveMessageExtrasForConversationJson', String(convId), JSON.stringify(arr));
+        } else {
+            callBridge('saveMessageExtrasJson', JSON.stringify(arr));
+        }
+    } catch (e) { safeWarn('pushMessageExtras failed', e); }
+}
+
 function pushGlobalVars() {
     try {
         ensureStStateShapes();
@@ -1436,9 +1670,19 @@ function pushThirdPartySettingsNow() {
     } catch (e) { safeWarn('pushThirdPartySettings failed', e); }
 }
 
+const saveChatWaiters = [];
 function saveChat() {
+    const convId = state.chatId || '';
     clearTimeout(tChat);
-    tChat = setTimeout(() => { pushMessageVars(); pushChatContent(); }, 800);
+    return new Promise((resolve) => {
+        saveChatWaiters.push(resolve);
+        tChat = setTimeout(() => {
+            tChat = null;
+            try { pushMessageVars(); pushChatContent(); pushMessageExtras(convId); pushChatMetadataExtra(convId); } catch (_e) { /* noop */ }
+            const waiters = saveChatWaiters.splice(0);
+            for (const w of waiters) { try { w(true); } catch (_ew) { /* noop */ } }
+        }, 120);
+    });
 }
 function rebuildChatFingerprint() {
     chatFingerprintParts = state.chat.map(chatFingerprintPart);
@@ -1480,7 +1724,15 @@ function pushChatContent() {
         safeWarn('pushChatContent failed', e);
     }
 }
-function saveMetadataDebounced() { clearTimeout(tMeta); tMeta = setTimeout(pushChatVars, 800); }
+function saveMetadataDebounced() {
+    const convId = state.chatId || '';
+    clearTimeout(tMeta);
+    tMeta = setTimeout(() => {
+        tMeta = null;
+        pushChatVars();
+        pushChatMetadataExtra(convId);
+    }, 200);
+}
 function saveSettingsDebounced() {
     thirdPartySettingsDirty = true;
     try {
@@ -2114,6 +2366,11 @@ window.__rikkaMessageFormatter = MessageFormatter;
 window.__rikkaRunMessageFormatterStage = function (seq, stage, text, contextJson) {
     let ctx = {};
     try { ctx = contextJson ? JSON.parse(contextJson) : {}; } catch (_e) { ctx = {}; }
+    if (!(typeof ctx.messageId === 'number' && ctx.messageId >= 0) &&
+        typeof ctx.depth === 'number' && ctx.depth >= 0 &&
+        Array.isArray(state.chat) && state.chat.length > 0) {
+        ctx.messageId = Math.max(0, state.chat.length - 1 - ctx.depth);
+    }
     const out = MessageFormatter.runStage(stage, String(text == null ? '' : text), ctx);
     try {
         callBridge('onMessageFormatterStageResult', seq, String(out));
@@ -2296,6 +2553,20 @@ const slashCommandParser = (() => {
             if (!cmd || !cmd.name) return cmd;
             commands[cmd.name] = cmd;
             if (Array.isArray(cmd.aliases)) for (const a of cmd.aliases) commands[String(a)] = cmd;
+            try {
+                if (typeof window !== 'undefined') {
+                    if (!window.__rikkaStSlashRegistry || typeof window.__rikkaStSlashRegistry.set !== 'function') {
+                        window.__rikkaStSlashRegistry = new Map();
+                    }
+                    window.__rikkaStSlashRegistry.set(String(cmd.name), cmd);
+                    if (Array.isArray(cmd.aliases)) {
+                        for (const a of cmd.aliases) window.__rikkaStSlashRegistry.set(String(a), cmd);
+                    }
+                    if (window.RikkaBridge && typeof window.RikkaBridge.emitEvent === 'function') {
+                        window.RikkaBridge.emitEvent('js_slash_commands_updated', JSON.stringify(Array.from(window.__rikkaStSlashRegistry.keys())));
+                    }
+                }
+            } catch (_eReg) { /* noop */ }
             syncFromRegistry();
             return cmd;
         },
@@ -2305,6 +2576,18 @@ const slashCommandParser = (() => {
             if (Array.isArray(aliases)) cmd.aliases = aliases;
             commands[cmd.name] = cmd;
             for (const a of cmd.aliases) commands[String(a)] = cmd;
+            try {
+                if (typeof window !== 'undefined') {
+                    if (!window.__rikkaStSlashRegistry || typeof window.__rikkaStSlashRegistry.set !== 'function') {
+                        window.__rikkaStSlashRegistry = new Map();
+                    }
+                    window.__rikkaStSlashRegistry.set(String(cmd.name), cmd);
+                    for (const a of cmd.aliases) window.__rikkaStSlashRegistry.set(String(a), cmd);
+                    if (window.RikkaBridge && typeof window.RikkaBridge.emitEvent === 'function') {
+                        window.RikkaBridge.emitEvent('js_slash_commands_updated', JSON.stringify(Array.from(window.__rikkaStSlashRegistry.keys())));
+                    }
+                }
+            } catch (_eReg) { /* noop */ }
             return cmd;
         },
         /** 供宿主/兼容层在扩展加载后同步 registry */
@@ -2500,14 +2783,16 @@ function cmrsPullProfiles() {
 
 class RikkaBuiltinQuickReplyApi {
     constructor() {
-        this._fallback = { isEnabled: true, sets: {}, globalSets: [], chatSets: [] };
+        this._fallback = { isEnabled: true, config: { setList: [] }, sets: {}, globalSets: [], chatSets: [] };
     }
     _store() {
         const ext = (typeof stCtx !== 'undefined' && stCtx.extensionSettings) ? stCtx.extensionSettings : null;
         if (ext) {
             if (!ext.quickReplyV2 || typeof ext.quickReplyV2 !== 'object') {
-                ext.quickReplyV2 = { isEnabled: true, sets: {}, globalSets: [], chatSets: [] };
+                ext.quickReplyV2 = { isEnabled: true, config: { setList: [] }, sets: {}, globalSets: [], chatSets: [] };
             }
+            if (!ext.quickReplyV2.config || typeof ext.quickReplyV2.config !== 'object') ext.quickReplyV2.config = { setList: [] };
+            if (!Array.isArray(ext.quickReplyV2.config.setList)) ext.quickReplyV2.config.setList = [];
             if (!ext.quickReplyV2.sets) ext.quickReplyV2.sets = {};
             if (!Array.isArray(ext.quickReplyV2.globalSets)) ext.quickReplyV2.globalSets = [];
             if (!Array.isArray(ext.quickReplyV2.chatSets)) ext.quickReplyV2.chatSets = [];
@@ -2981,7 +3266,54 @@ const stCtx = {
     Popup,
     registerMacro: stMacrosFacade.registerMacro,
     unregisterMacro: stMacrosFacade.unregisterMacro,
-    extensionPrompts: {},
+    extensionPrompts: (() => {
+        const g = typeof globalThis !== 'undefined' ? globalThis : window;
+        const target = (g.__rikkaExtensionPrompts && typeof g.__rikkaExtensionPrompts === 'object')
+            ? g.__rikkaExtensionPrompts
+            : {};
+        const syncEntry = (key, entry) => {
+            try {
+                const k = String(key == null ? '' : key).trim();
+                if (!k) return;
+                if (!entry || typeof entry !== 'object' || !entry.value) {
+                    shimInject.uninjectPrompts([k]);
+                    return;
+                }
+                const roleRaw = entry.role;
+                const roleStr = (roleRaw === 1 || roleRaw === 'user') ? 'user'
+                    : ((roleRaw === 2 || roleRaw === 'assistant') ? 'assistant' : 'system');
+                const p = entry.position;
+                const posStr = (p === -1 || p === 'none') ? 'none'
+                    : ((p === 0 || p === 'in_prompt') ? 'in_prompt'
+                        : ((p === 2 || p === 'before_prompt') ? 'before_prompt' : 'in_chat'));
+                const depthNum = Number.isFinite(Number(entry.depth)) ? Number(entry.depth) : 4;
+                shimInject.injectPrompts([{
+                    id: k,
+                    content: String(entry.value),
+                    position: posStr,
+                    depth: depthNum,
+                    role: roleStr,
+                    should_scan: !!entry.scan,
+                }]);
+            } catch (_e) { /* noop */ }
+        };
+        const proxied = new Proxy(target, {
+            set(obj, prop, value) {
+                obj[prop] = value;
+                if (typeof prop === 'string') syncEntry(prop, value);
+                return true;
+            },
+            deleteProperty(obj, prop) {
+                delete obj[prop];
+                if (typeof prop === 'string') {
+                    try { shimInject.uninjectPrompts([prop]); } catch (_e) { /* noop */ }
+                }
+                return true;
+            },
+        });
+        g.__rikkaExtensionPrompts = proxied;
+        return proxied;
+    })(),
     get extension_prompts() { return stCtx.extensionPrompts; },
     executeSlashCommandsWithOptions: async (text, _options) => {
         try {
@@ -3006,7 +3338,24 @@ const stCtx = {
     },
     // [P0 修复] 不要再把失败吞成空字符串：宿主拒绝（未选模型 / 无消息 / slashRunner 未接线）
     // 一律以 `(slash error: ...)` 返回，这里必须抛出去，让卡片的 `await generate()` 真的进 catch。
-    generate: async () => {
+    generate: async (type = 'normal', options = {}, dryRun = false) => {
+        if (dryRun === true) {
+            try {
+                const snapshot = (Array.isArray(state.chat) ? state.chat : []).map((m) => ({
+                    role: m && m.is_system ? 'system' : (m && m.is_user ? 'user' : 'assistant'),
+                    content: m && typeof m.mes === 'string' ? m.mes : '',
+                    mes: m && typeof m.mes === 'string' ? m.mes : '',
+                    is_user: Boolean(m && m.is_user),
+                    is_system: Boolean(m && m.is_system),
+                }));
+                if (options && options.quiet_prompt) {
+                    snapshot.push({ role: 'user', content: String(options.quiet_prompt), mes: String(options.quiet_prompt), is_user: true, is_system: false });
+                }
+                const evData = { type: String(type || 'normal'), options: options || {}, dryRun: true, prompt: snapshot, messages: snapshot, chat: snapshot };
+                await eventSource.emitAndWait(event_types.GENERATE_AFTER_DATA, evData, true);
+            } catch (_eDry) { /* noop */ }
+            return '';
+        }
         const raw = callBridge('triggerSlash', '/trigger');
         const text = raw == null ? '' : String(raw);
         if (text.startsWith('(slash error:') || text === '(slash runner not ready)') {
@@ -3014,10 +3363,53 @@ const stCtx = {
         }
         return text;
     },
-    generateRaw: async (opts) => {
+    generateRaw: async (opts, _api, _withInstruct, _force, legacySystemPrompt) => {
         try {
-            const prompt = typeof opts === 'string' ? opts : (opts && (opts.prompt || opts.quietPrompt) ? String(opts.prompt || opts.quietPrompt) : '');
-            const systemPrompt = (opts && typeof opts === 'object' && (opts.systemPrompt || opts.system)) ? String(opts.systemPrompt || opts.system) : '';
+            let promptInput = typeof opts === 'string' ? opts : (opts && (opts.prompt ?? opts.quietPrompt));
+            let systemPrompt = (opts && typeof opts === 'object' && (opts.systemPrompt || opts.system))
+                ? String(opts.systemPrompt || opts.system)
+                : (typeof legacySystemPrompt === 'string' ? legacySystemPrompt : '');
+            if (Array.isArray(promptInput)) {
+                const msgs = promptInput.filter((m) => m && typeof m === 'object');
+                if (msgs.length === 0) return '';
+                if (typeof window !== 'undefined' && typeof window.fetch === 'function') {
+                    try {
+                        const reqBody = {
+                            messages: msgs.map((m) => ({
+                                role: String(m.role || 'user'),
+                                content: typeof m.content === 'string' ? m.content : String(m.mes ?? ''),
+                            })),
+                            stream: false,
+                            max_tokens: (opts && Number(opts.responseLength)) || 1024,
+                        };
+                        if (systemPrompt) {
+                            reqBody.messages.unshift({ role: 'system', content: systemPrompt });
+                        }
+                        const resp = await window.fetch('/api/backends/chat-completions/generate', {
+                            method: 'POST',
+                            headers: { 'Content-Type': 'application/json' },
+                            body: JSON.stringify(reqBody),
+                        });
+                        if (resp && resp.ok) {
+                            const data = await resp.json();
+                            const c = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+                            if (typeof c === 'string') return c;
+                        }
+                    } catch (_eFetch) { /* fallback below */ }
+                }
+                const sysParts = [];
+                const bodyParts = [];
+                for (const m of msgs) {
+                    const role = String(m.role || 'user').toLowerCase();
+                    const text = typeof m.content === 'string' ? m.content : String(m.mes ?? '');
+                    if (!text) continue;
+                    if (role === 'system') sysParts.push(text);
+                    else bodyParts.push((role === 'assistant' ? 'Assistant: ' : 'User: ') + text);
+                }
+                if (sysParts.length > 0) systemPrompt = [systemPrompt, ...sysParts].filter(Boolean).join('\n\n');
+                promptInput = bodyParts.join('\n\n');
+            }
+            const prompt = promptInput == null ? '' : String(promptInput);
             if (!prompt) return '';
             if (window.RikkaBridge && typeof window.RikkaBridge.generateQuiet === 'function') {
                 return String(callBridge('generateQuiet', prompt, true, systemPrompt) || '');
@@ -3131,23 +3523,8 @@ const stCtx = {
             const k = String(key == null ? '' : key).trim();
             if (!k) return;
             const val = value == null ? '' : String(value);
+            // stCtx.extensionPrompts Proxy syncs directly into shimInject (avoids duplicate bridge calls)
             stCtx.extensionPrompts[k] = { value: val, position: position, depth: depth, scan: !!scan, role: role };
-            if (!val) {
-                shimInject.uninjectPrompts([k]);
-            } else {
-                const roleStr = (role === 1 || role === 'user') ? 'user'
-                    : ((role === 2 || role === 'assistant') ? 'assistant' : 'system');
-                const posStr = (position === -1 || position === 'none') ? 'none' : 'in_chat';
-                const depthNum = Number.isFinite(Number(depth)) ? Number(depth) : 4;
-                shimInject.injectPrompts([{
-                    id: k,
-                    content: val,
-                    position: posStr,
-                    depth: depthNum,
-                    role: roleStr,
-                    should_scan: !!scan,
-                }]);
-            }
         } catch (_e) { /* noop */ }
     },
     updateChatMetadata: (patch) => {
@@ -3160,10 +3537,31 @@ const stCtx = {
     // 宿主端卡数据在 Kotlin 侧，这里做“可读回、可持久化”的最小落点（thirdPartySettings 命名空间）。
     writeExtensionField: (characterId, key, value) => {
         try {
-            const bucket = state.thirdPartySettings['__extension_fields__'] || (state.thirdPartySettings['__extension_fields__'] = {});
-            const cid = String(characterId == null ? '' : characterId);
-            if (!bucket[cid] || typeof bucket[cid] !== 'object') bucket[cid] = {};
-            bucket[cid][String(key == null ? '' : key)] = value;
+            const k = String(key == null ? '' : key);
+            if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') return;
+            const rawCid = String(characterId == null ? '' : characterId);
+            const numIdx = Number(characterId);
+            const charObj = (Array.isArray(state.characters) && Number.isFinite(numIdx) && state.characters[numIdx])
+                ? state.characters[numIdx]
+                : (Array.isArray(state.characters) ? state.characters.find((c) => c && c.avatar === rawCid) : null);
+            const bucketKey = (charObj && charObj.avatar) ? String(charObj.avatar) : rawCid;
+            if (!bucketKey || bucketKey === '__proto__' || bucketKey === 'constructor' || bucketKey === 'prototype') return;
+            const isDelete = (value === undefined || value === ST_SYMBOL_UNSET);
+            if (charObj) {
+                if (!charObj.data || typeof charObj.data !== 'object') charObj.data = {};
+                if (!charObj.data.extensions || typeof charObj.data.extensions !== 'object') charObj.data.extensions = {};
+                if (isDelete) delete charObj.data.extensions[k];
+                else charObj.data.extensions[k] = value;
+            }
+            if (!Object.prototype.hasOwnProperty.call(state.thirdPartySettings, '__extension_fields__') || !state.thirdPartySettings['__extension_fields__']) {
+                state.thirdPartySettings['__extension_fields__'] = Object.create(null);
+            }
+            const bucket = state.thirdPartySettings['__extension_fields__'];
+            if (!Object.prototype.hasOwnProperty.call(bucket, bucketKey) || !bucket[bucketKey] || typeof bucket[bucketKey] !== 'object') {
+                bucket[bucketKey] = {};
+            }
+            if (isDelete) delete bucket[bucketKey][k];
+            else bucket[bucketKey][k] = value;
             pushThirdPartySettingsNow();
         } catch (_e) { /* noop */ }
     },
@@ -3397,17 +3795,42 @@ const stCtx = {
                 if (active && active.name) return String(active.name);
                 return String(state.activePresetName || '');
             },
+            getAllPresets: () => {
+                const active = readActivePresetObj();
+                const list = [];
+                if (state.presets && typeof state.presets === 'object') {
+                    for (const k of Object.keys(state.presets)) if (k) list.push(String(k));
+                }
+                if (active && active.name && !list.includes(String(active.name))) list.push(String(active.name));
+                if (list.length === 0 && state.activePresetName) list.push(String(state.activePresetName));
+                return list;
+            },
             getPresetList: () => {
-                const names = readPresets();
+                const active = readActivePresetObj();
                 const preset_names = {};
-                names.forEach((n, idx) => { preset_names[String(n)] = idx; });
-                return { presets: names, preset_names };
+                const presets = [];
+                const addEntry = (name, obj) => {
+                    const key = String(name || '');
+                    if (!key || Object.prototype.hasOwnProperty.call(preset_names, key)) return;
+                    preset_names[key] = presets.length;
+                    presets.push(obj && typeof obj === 'object' ? obj : { name: key });
+                };
+                if (state.presets && typeof state.presets === 'object') {
+                    for (const k of Object.keys(state.presets)) addEntry(k, state.presets[k]);
+                }
+                if (active && (active.name || state.activePresetName)) {
+                    addEntry(active.name || state.activePresetName, active);
+                }
+                if (presets.length === 0) {
+                    for (const n of readPresets()) addEntry(n, { name: String(n) });
+                }
+                return { presets, preset_names };
             },
             getCompletionPresetByName: (name) => {
                 if (state.presets && state.presets[name]) return state.presets[name];
                 const active = readActivePresetObj();
-                if (active && (!name || String(active.name || '') === String(name))) return active;
-                return {};
+                if (active && (!name || name === 'in_use' || String(active.name || '') === String(name))) return active;
+                return undefined;
             },
             savePreset: async (name, preset) => {
                 if (!state.presets) state.presets = {};
@@ -3755,10 +4178,14 @@ function syncPromptEnabledToOrder(preset) {
 }
 
 /** JSR replacePreset(preset)：把修改后的预设整体写回宿主。 */
-async function replacePreset(preset) {
+async function replacePreset(presetNameOrObj, maybePreset) {
+    const hasNameArg = (typeof presetNameOrObj === 'string' && maybePreset !== undefined);
+    const preset = hasNameArg ? maybePreset : presetNameOrObj;
     if (!preset || typeof preset !== 'object') throw new Error('replacePreset: preset must be an object');
     const synced = syncPromptEnabledToOrder(preset);
-    const name = String(synced.name ?? synced.presetName ?? 'in_use');
+    const name = hasNameArg && presetNameOrObj && presetNameOrObj !== 'in_use'
+        ? presetNameOrObj
+        : String(synced.name ?? synced.presetName ?? 'in_use');
     const ok = callBridge('saveTavernPreset', name, JSON.stringify(synced));
     invalidatePresetCache();
     if (ok === false) throw new Error('replacePreset: host rejected the update');
@@ -4137,11 +4564,23 @@ function mergeTavernHelperApi() {
             const oursBind = ours._bind;
             install(window);
             const upstream = window.TavernHelper || {};
-            const merged = { ...upstream, ...ours };
+            const oursFiltered = { ...ours };
+            // Let bundled rikkast-entry.js real implementations win over shim no-ops/fallbacks
+            for (const preferUpstreamKey of ['getTavernHelperVersion', 'getFrontendVersion', 'registerMacroLike', 'unregisterMacroLike']) {
+                if (typeof upstream[preferUpstreamKey] === 'function') {
+                    delete oursFiltered[preferUpstreamKey];
+                }
+            }
+            const merged = { ...upstream, ...oursFiltered };
             // _bind 单独合并：两边的 _bind 都要保留（裸全局依赖它）
             merged._bind = { ...(upstream._bind || {}), ...(oursBind || {}) };
             window.TavernHelper = merged;
             window.__mvu_shims__ = merged;
+            for (const preferUpstreamKey of ['getTavernHelperVersion', 'getFrontendVersion', 'registerMacroLike', 'unregisterMacroLike']) {
+                if (typeof upstream[preferUpstreamKey] === 'function') {
+                    try { window[preferUpstreamKey] = merged[preferUpstreamKey]; } catch (_ewg) { /* noop */ }
+                }
+            }
             // 音频 API 需要接到宿主 ExoPlayer，光有上游 store 不会发声
             try { installAudioBridge(merged); } catch (_e) { safeWarn('[audio] install failed', _e); }
             try { installProxyBridge(merged); } catch (_e) { safeWarn('[proxy] install failed', _e); }
@@ -4601,11 +5040,11 @@ window.__rikkaAbortActiveGeneration = function __rikkaAbortActiveGeneration(reas
                 } catch (_e) { /* noop */ }
             });
         }
-        if (window.__rikkaProxyPending) {
-            Object.keys(window.__rikkaProxyPending).forEach((reqId) => {
+        if (window.__rikkaProxyHttpPending) {
+            Object.keys(window.__rikkaProxyHttpPending).forEach((reqId) => {
                 try {
-                    const entry = window.__rikkaProxyPending[reqId];
-                    delete window.__rikkaProxyPending[reqId];
+                    const entry = window.__rikkaProxyHttpPending[reqId];
+                    delete window.__rikkaProxyHttpPending[reqId];
                     if (entry && typeof entry.resolve === 'function') {
                         entry.resolve({ aborted: true });
                     }
@@ -4671,24 +5110,120 @@ window.__rikkaRunGenerationHooks = async function __rikkaRunGenerationHooks(seq,
             return out;
         });
 
+        const genType = (!Array.isArray(parsedInput) && parsedInput && parsedInput.type) ? String(parsedInput.type) : 'normal';
         const isEpochAborted = () => (window.__rikkaGenerationAbortEpoch || 0) !== startEpoch;
         let aborted = isEpochAborted();
-        if (!aborted) {
-            const interceptRes = await runGenerationInterceptors(activeMessages, 32768, 'normal');
-            if ((interceptRes && interceptRes.aborted) || isEpochAborted()) {
-                aborted = true;
+        const eventData = {
+            type: genType,
+            chatId: state.chatId,
+            dryRun: false,
+        };
+        Object.defineProperty(eventData, 'messages', {
+            enumerable: true,
+            configurable: true,
+            get() { return activeMessages; },
+            set(v) { if (Array.isArray(v)) activeMessages = v; },
+        });
+        Object.defineProperty(eventData, 'chat', {
+            enumerable: true,
+            configurable: true,
+            get() { return activeMessages; },
+            set(v) { if (Array.isArray(v)) activeMessages = v; },
+        });
+        Object.defineProperty(eventData, 'prompt', {
+            enumerable: true,
+            configurable: true,
+            get() { return activeMessages; },
+            set(v) { if (Array.isArray(v)) activeMessages = v; },
+        });
+
+        // Align ST 1.19.0 (script.js:4321 -> 4564): GENERATION_AFTER_COMMANDS fires BEFORE runGenerationInterceptors
+        if (!aborted && !isEpochAborted()) {
+            try {
+                try { callBridge("log", "info", "[event] GENERATION_AFTER_COMMANDS " + JSON.stringify({ args: [genType, {}, false] })); } catch (_eLog) { /* noop */ }
+                await eventSource.emitAndWait(
+                    event_types.GENERATION_AFTER_COMMANDS,
+                    genType,
+                    (eventData && eventData.options) || {},
+                    Boolean(eventData && eventData.dryRun),
+                );
+            } catch (eAfter) {
+                console.error('[RikkaTavern] GENERATION_AFTER_COMMANDS handler failed:', (eAfter && eAfter.stack) || eAfter);
             }
         }
 
-        // Sync .mes <-> .content after generate_interceptor (e.g., ST-iPhonie stIphonieInterceptor mutates .mes)
+        if (!aborted && !isEpochAborted()) {
+            // Protect system/synthetic prompt messages from chat-history interceptors (e.g. ST-iPhonie stIphonieInterceptor)
+            const coreIndices = [];
+            const coreChat = [];
+            const preCoreByOrigin = new Map();
+            for (let i = 0; i < activeMessages.length; i++) {
+                const m = activeMessages[i];
+                if (m && m.role !== 'system' && !m.is_system && !m.is_synthetic) {
+                    const cloned = Object.assign({}, m);
+                    const prevText = (cloned && typeof cloned.mes === 'string' ? cloned.mes : (cloned && typeof cloned.content === 'string' ? cloned.content : ''));
+                    if (cloned._rikkaOriginIdx !== undefined) preCoreByOrigin.set(cloned._rikkaOriginIdx, { prevText, isUser: Boolean(cloned.is_user || cloned.role === 'user') });
+                    coreIndices.push(i);
+                    coreChat.push(cloned);
+                }
+            }
+            const preCoreSnapshot = coreChat.map((m) => ({
+                prevText: (m && typeof m.mes === 'string' ? m.mes : (m && typeof m.content === 'string' ? m.content : '')),
+                origIdx: m ? m._rikkaOriginIdx : undefined,
+                isUser: Boolean(m && (m.is_user || m.role === 'user')),
+            }));
+            const interceptRes = await runGenerationInterceptors(coreChat, 32768, genType);
+            if ((interceptRes && interceptRes.aborted) || isEpochAborted()) {
+                aborted = true;
+            }
+            const guardItem = (item, snap) => {
+                if (!item || typeof item !== 'object') return;
+                const ref = (item._rikkaOriginIdx !== undefined && preCoreByOrigin.has(item._rikkaOriginIdx))
+                    ? preCoreByOrigin.get(item._rikkaOriginIdx)
+                    : snap;
+                if (!ref) return;
+                if (item._rikkaOriginIdx === undefined && snap && snap.origIdx !== undefined) {
+                    item._rikkaOriginIdx = snap.origIdx;
+                }
+                const isUserItem = Boolean(item.is_user || item.role === 'user' || ref.isUser);
+                const curText = (item._origMes !== undefined && typeof item.mes === 'string' && item.mes !== item._origMes)
+                    ? item.mes
+                    : (typeof item.content === 'string' ? item.content : (typeof item.mes === 'string' ? item.mes : ''));
+                if (isUserItem && ref.prevText && ref.prevText.trim().length > 0 && String(curText).trim().length === 0) {
+                    try { callBridge('log', 'warn', '[hook-guard] interceptor emptied non-empty user message (originIdx=' + item._rikkaOriginIdx + '); preserving original'); } catch (_eLog) { /* noop */ }
+                    item.mes = ref.prevText;
+                    item.content = ref.prevText;
+                    item.is_user = true;
+                }
+            };
+            if (coreChat.length === coreIndices.length) {
+                for (let ci = 0; ci < coreIndices.length; ci++) {
+                    const item = coreChat[ci];
+                    guardItem(item, preCoreSnapshot[ci]);
+                    activeMessages[coreIndices[ci]] = item;
+                }
+            } else {
+                try { callBridge('log', 'warn', '[hook-guard] interceptor changed coreChat length from ' + coreIndices.length + ' to ' + coreChat.length + '; guarding surviving messages by _rikkaOriginIdx'); } catch (_eLen) { /* noop */ }
+                for (let ci = 0; ci < coreChat.length; ci++) {
+                    const item = coreChat[ci];
+                    if (item && item._rikkaOriginIdx !== undefined && preCoreByOrigin.has(item._rikkaOriginIdx)) {
+                        guardItem(item, preCoreByOrigin.get(item._rikkaOriginIdx));
+                        const targetPos = activeMessages.findIndex((am) => am && am._rikkaOriginIdx === item._rikkaOriginIdx);
+                        if (targetPos !== -1) activeMessages[targetPos] = item;
+                    }
+                }
+            }
+        }
+
+        // Sync .mes <-> .content after generate_interceptor (guard _origMes !== undefined!)
         for (let i = 0; i < activeMessages.length; i++) {
             const item = activeMessages[i];
             if (!item || typeof item !== 'object') continue;
-            if (typeof item.mes === 'string' && item.mes !== item._origMes) {
+            if (item._origMes !== undefined && typeof item.mes === 'string' && item.mes !== item._origMes) {
                 item.content = item.mes;
                 item._origContent = item.content;
                 item._origMes = item.mes;
-            } else if (typeof item.content === 'string' && item.content !== item._origContent) {
+            } else if (item._origContent !== undefined && typeof item.content === 'string' && item.content !== item._origContent) {
                 item.mes = item.content;
                 item._origContent = item.content;
                 item._origMes = item.mes;
@@ -4696,43 +5231,6 @@ window.__rikkaRunGenerationHooks = async function __rikkaRunGenerationHooks(seq,
         }
 
         if (!aborted) {
-            const eventData = {
-                type: '',
-                chatId: state.chatId,
-                dryRun: false,
-            };
-            Object.defineProperty(eventData, 'messages', {
-                enumerable: true,
-                configurable: true,
-                get() { return activeMessages; },
-                set(v) { if (Array.isArray(v)) activeMessages = v; },
-            });
-            Object.defineProperty(eventData, 'chat', {
-                enumerable: true,
-                configurable: true,
-                get() { return activeMessages; },
-                set(v) { if (Array.isArray(v)) activeMessages = v; },
-            });
-            Object.defineProperty(eventData, 'prompt', {
-                enumerable: true,
-                configurable: true,
-                get() { return activeMessages; },
-                set(v) { if (Array.isArray(v)) activeMessages = v; },
-            });
-
-            if (!isEpochAborted()) {
-                try {
-                    try { callBridge("log", "info", "[event] GENERATION_AFTER_COMMANDS " + JSON.stringify({ args: ["normal", {}, false] })); } catch (_eLog) { /* noop */ }
-                    await eventSource.emitAndWait(
-                        event_types.GENERATION_AFTER_COMMANDS,
-                        (eventData && eventData.type) || 'normal',
-                        (eventData && eventData.options) || {},
-                        Boolean(eventData && eventData.dryRun),
-                    );
-                } catch (eAfter) {
-                    console.error('[RikkaTavern] GENERATION_AFTER_COMMANDS handler failed:', (eAfter && eAfter.stack) || eAfter);
-                }
-            }
 
             if (!isEpochAborted()) {
                 try {
@@ -4805,13 +5303,17 @@ window.__rikkaRunGenerationHooks = async function __rikkaRunGenerationHooks(seq,
             }
             const role = String(m.role || (m.is_system ? 'system' : (m.is_user === false ? 'assistant' : 'user')));
             let content = '';
-            if (typeof m.content === 'string' && typeof m.mes === 'string' && m.mes !== m.content) {
-                content = (m.mes !== m._origMes) ? m.mes : m.content;
+            if (Array.isArray(m.content)) {
+                content = m.content;
+            } else if (typeof m.content === 'string' && typeof m.mes === 'string' && m.mes !== m.content) {
+                content = (m._origMes !== undefined && m.mes !== m._origMes) ? m.mes : m.content;
             } else {
                 content = typeof m.content === 'string' ? m.content : String(m.mes ?? '');
             }
             const outObj = { role, content };
             if (m.name) outObj.name = String(m.name);
+            if (m._rikkaOriginIdx !== undefined) outObj._rikkaOriginIdx = m._rikkaOriginIdx;
+            if (typeof m.is_synthetic === 'boolean') outObj.is_synthetic = m.is_synthetic;
             return outObj;
         });
 
@@ -4830,11 +5332,13 @@ window.__rikkaRunGenerationHooks = async function __rikkaRunGenerationHooks(seq,
                 return { role: 'user', content: String(m ?? '') };
             }
             const role = String(m.role || (m.is_system ? 'system' : (m.is_user === false ? 'assistant' : 'user')));
-            const content = typeof m.content === 'string'
+            const content = Array.isArray(m.content)
                 ? m.content
-                : String((m && m.mes) ?? '');
+                : (typeof m.content === 'string' ? m.content : String((m && m.mes) ?? ''));
             const outObj = { role, content };
             if (m.name) outObj.name = String(m.name);
+            if (m._rikkaOriginIdx !== undefined) outObj._rikkaOriginIdx = m._rikkaOriginIdx;
+            if (typeof m.is_synthetic === 'boolean') outObj.is_synthetic = m.is_synthetic;
             return outObj;
         });
         const contentChanged = aborted ||
@@ -4842,7 +5346,10 @@ window.__rikkaRunGenerationHooks = async function __rikkaRunGenerationHooks(seq,
             originalNormalized.some((m, i) => {
                 const n = normalized[i];
                 if (!n) return true;
-                return m.role !== n.role || m.content !== n.content || (m.name || '') !== (n.name || '');
+                const sameContent = (typeof m.content === 'string' && typeof n.content === 'string')
+                    ? m.content === n.content
+                    : JSON.stringify(m.content) === JSON.stringify(n.content);
+                return m.role !== n.role || !sameContent || (m.name || '') !== (n.name || '');
             });
 
         if (!contentChanged) {
@@ -4930,6 +5437,7 @@ window.__rikkaEmit = function __rikkaEmit(name, payload) {
         }
         if (name === 'settings_updated') {
             try {
+                const wasLocalDirty = !!thirdPartySettingsDirty;
                 const prevIphonieJson = JSON.stringify((state.thirdPartySettings && state.thirdPartySettings.stTtsDialogue) || null);
                 thirdPartySettingsDirty = false;
                 refreshSettings();
@@ -4946,7 +5454,7 @@ window.__rikkaEmit = function __rikkaEmit(name, payload) {
                     __pulledPromptBaseline = t;
                 } catch (_eDiag) { /* noop */ }
                 const nextIphonieJson = JSON.stringify((state.thirdPartySettings && state.thirdPartySettings.stTtsDialogue) || null);
-                if (prevIphonieJson !== nextIphonieJson && loadedExtensionHooks) {
+                if (!wasLocalDirty && prevIphonieJson !== nextIphonieJson && loadedExtensionHooks) {
                     const ipKey = Object.keys(loadedExtensionHooks).find((k) => k.toLowerCase().includes('iphonie'));
                     const ipEntry = ipKey ? loadedExtensionHooks[ipKey] : null;
                     const ipMod = ipEntry ? (ipEntry.mod || ipEntry) : null;
@@ -5750,7 +6258,7 @@ function injectThirdPartyModule(ext, js) {
     return Promise.resolve()
         .then(() => Promise.race([
             import(src),
-            new Promise((_, reject) => setTimeout(() => reject(new Error(`extension import timeout after 5000ms: ${src}`)), 5000)),
+            new Promise((_, reject) => setTimeout(() => reject(new Error(`extension import timeout after 20000ms: ${src}`)), 20000)),
         ]))
         .then(async (mod) => {
             loadedExtensionHooks[ext.folder] = {
@@ -5770,6 +6278,10 @@ function injectThirdPartyModule(ext, js) {
             }
             await invokeExtensionHook(ext.folder, 'enable');
             await invokeExtensionHook(ext.folder, 'activate');
+            if (String(ext.folder || '').toLowerCase().includes('st-prompt-template')) {
+                const ejsReady = Boolean(typeof globalThis !== 'undefined' && globalThis.EjsTemplate);
+                try { callBridge('setStPromptTemplateLoaded', ejsReady); } catch (_eStpt) { /* noop */ }
+            }
             try { callBridge('log', 'info', `[third-party] loaded ${ext.folder}/${js}`); } catch (_e) { /* noop */ }
         })
         .catch(async (err) => {
@@ -5901,6 +6413,9 @@ async function loadThirdPartyExtensions(force) {
 
 window.__rikkaOnExtensionDisabled = async function (folder) {
     const f = String(folder || '');
+    if (f.toLowerCase().includes('st-prompt-template')) {
+        try { callBridge('setStPromptTemplateLoaded', false); } catch (_eStpt) { /* noop */ }
+    }
     await invokeExtensionHook(f, 'disable');
     MessageFormatter.clearHooksByOwner(f);
     for (let i = loadedInterceptors.length - 1; i >= 0; i--) {
@@ -5910,6 +6425,9 @@ window.__rikkaOnExtensionDisabled = async function (folder) {
 
 window.__rikkaOnExtensionDeleted = async function (folder) {
     const f = String(folder || '');
+    if (f.toLowerCase().includes('st-prompt-template')) {
+        try { callBridge('setStPromptTemplateLoaded', false); } catch (_eStpt) { /* noop */ }
+    }
     await invokeExtensionHook(f, 'delete');
     MessageFormatter.clearHooksByOwner(f);
     delete loadedExtensionHooks[f];
@@ -8014,12 +8532,36 @@ function seedStIphonieRikkaHubImageBridgeIfNeeded() {
         const rawKeys = window.localStorage ? window.localStorage.getItem('st-iphonie-keys') : null;
         const keysObj = rawKeys ? JSON.parse(rawKeys) : {};
         const stSettings = (state.thirdPartySettings && state.thirdPartySettings.stTtsDialogue) || null;
+        const scope = String((window.location && window.location.origin) || 'default');
+        const legacyKeyName = 'sttts.keys.v1:' + encodeURIComponent(scope) + ':gpt';
         const hasNaiKey = Boolean(keysObj && keysObj.nai && String(keysObj.nai).trim());
-        const hasGptKey = Boolean(keysObj && keysObj.gpt && String(keysObj.gpt).trim());
+        const hasGptKey = Boolean((keysObj && keysObj.gpt && String(keysObj.gpt).trim()) || (window.localStorage && window.localStorage.getItem(legacyKeyName)));
         if (!hasNaiKey && !hasGptKey && window.localStorage) {
             const presetId = (stSettings && stSettings.draw && stSettings.draw.connections && stSettings.draw.connections.gpt && stSettings.draw.connections.gpt.active) || 'default';
-            keysObj.gpt = presetId + '\trikkahub-native-bridge';
+            const bridgeKeyVal = presetId + '\trikkahub-native-bridge';
+            keysObj.gpt = bridgeKeyVal;
             window.localStorage.setItem('st-iphonie-keys', JSON.stringify(keysObj));
+            window.localStorage.setItem(legacyKeyName, bridgeKeyVal);
+            try {
+                if (typeof indexedDB !== 'undefined' && indexedDB && typeof indexedDB.open === 'function') {
+                    const req = indexedDB.open('st-iphonie-keys');
+                    req.onupgradeneeded = () => {
+                        const db = req.result;
+                        if (!db.objectStoreNames.contains('keys')) db.createObjectStore('keys', { keyPath: 'id' });
+                    };
+                    req.onsuccess = () => {
+                        const db = req.result;
+                        try {
+                            if (!db.objectStoreNames.contains('keys')) { db.close(); return; }
+                            const tx = db.transaction('keys', 'readwrite');
+                            tx.oncomplete = () => { try { db.close(); } catch (_ec) {} };
+                            tx.onerror = () => { try { db.close(); } catch (_ec) {} };
+                            tx.onabort = () => { try { db.close(); } catch (_ec) {} };
+                            tx.objectStore('keys').put({ id: scope + ':gpt', scope, engine: 'gpt', key: bridgeKeyVal });
+                        } catch (_eTx) { try { db.close(); } catch (_ec) {} }
+                    };
+                }
+            } catch (_eIdb) { /* noop */ }
             if (stSettings && stSettings.draw) {
                 const origin = (window.location && window.location.origin && window.location.origin !== 'null')
                     ? window.location.origin
@@ -8601,22 +9143,22 @@ function installUniversalFloatingAndTtsBridge() {
             '#pt_enabled': { name: 'enabled', value: true },
             '#pt_generate_enabled': { name: 'generate_enabled', value: true },
             '#pt_generate_loader_enabled': { name: 'generate_loader_enabled', value: true },
-            '#pt_inject_loader_enabled': { name: 'inject_loader_enabled', value: true },
+            '#pt_inject_loader_enabled': { name: 'inject_loader_enabled', value: false },
             '#pt_render_enabled': { name: 'render_enabled', value: true },
             '#pt_render_loader_enabled': { name: 'render_loader_enabled', value: true },
-            '#pt_code_blocks': { name: 'code_blocks', value: true },
-            '#pt_permanent_evaluation': { name: 'permanent_evaluation', value: false },
-            '#pt_filter_chat_message': { name: 'filter_chat_message', value: false },
-            '#pt_chat_depth': { name: 'chat_depth', value: -1 },
+            '#pt_code_blocks': { name: 'code_blocks_enabled', value: true },
+            '#pt_permanent_evaluation': { name: 'raw_message_evaluation_enabled', value: true },
+            '#pt_filter_chat_message': { name: 'filter_message_enabled', value: true },
+            '#pt_chat_depth': { name: 'depth_limit', value: -1 },
             '#pt_autosave_enabled': { name: 'autosave_enabled', value: false },
-            '#pt_preload_worldinfo': { name: 'preload_worldinfo', value: true },
+            '#pt_preload_worldinfo': { name: 'preload_worldinfo_enabled', value: true },
             '#pt_with_context_disabled': { name: 'with_context_disabled', value: false },
             '#pt_debug_enabled': { name: 'debug_enabled', value: false },
-            '#pt_invert_enabled': { name: 'invert_enabled', value: false },
+            '#pt_invert_enabled': { name: 'invert_enabled', value: true },
             '#pt_compile_workers': { name: 'compile_workers', value: false },
             '#pt_sandbox': { name: 'sandbox', value: false },
             '#pt_cache_enabled': { name: 'cache_enabled', value: 0 },
-            '#pt_cache_size': { name: 'cache_size', value: 128 },
+            '#pt_cache_size': { name: 'cache_size', value: 64 },
             '#pt_cache_hasher': { name: 'cache_hasher', value: 'h32ToString' },
         };
 
@@ -8684,6 +9226,9 @@ function installUniversalFloatingAndTtsBridge() {
                     for (const [, meta] of Object.entries(STPT_DEFAULTS)) {
                         cfg[meta.name] = meta.value;
                     }
+                    if (globalThis.EjsTemplate && typeof globalThis.EjsTemplate.resetFeatures === 'function') {
+                        try { globalThis.EjsTemplate.resetFeatures(); } catch (_eRst) { /* noop */ }
+                    }
                     bindStptSettingsDom();
                     pushThirdPartySettingsNow();
                 });
@@ -8700,7 +9245,7 @@ function installUniversalFloatingAndTtsBridge() {
             card.innerHTML = `
                 <h3>🧪 EJS 模板实时测试台 (ST-Prompt-Template)</h3>
                 <div class="notes" style="margin-bottom:8px;">支持直接测试 <code>&lt;% ... %&gt;</code>、<code>getvar()</code> / <code>setvar()</code> 与角色上下文变量，点击下方按钮立即求值：</div>
-                <textarea id="rikka-stpt-test-input" rows="4" style="width:100%;font-family:monospace;" placeholder="示例：当前角色：<%= char %>，用户：<%= user %>，HP=<%= getvar('hp') || 100 %>">当前角色：<%= char %> | 用户：<%= user %> | 楼层数：<%= lastMessageId %></textarea>
+                <textarea id="rikka-stpt-test-input" rows="4" style="width:100%;font-family:monospace;" placeholder="示例：当前角色：<%= charName %>，用户：<%= userName %>，HP=<%= getvar('hp') || 100 %>">当前角色：<%= charName %> | 用户：<%= userName %> | 楼层数：<%= lastMessageId %></textarea>
                 <div class="flex-container" style="margin-top:8px;">
                     <button type="button" id="rikka-stpt-run-btn" class="menu_button">▶ 立即执行 EJS 模板</button>
                     <button type="button" id="rikka-stpt-vars-btn" class="menu_button">📊 查看当前会话/全局变量</button>
@@ -8949,7 +9494,25 @@ function installUniversalFloatingAndTtsBridge() {
                 bindToggle('#rk_mem_read', 'isAiReadTable', '#table_read_switch', true);
                 bindToggle('#rk_mem_write', 'isAiWriteTable', '#table_edit_switch', true);
                 bindToggle('#rk_mem_to_chat', 'isTableToChat', '#table_to_chat', false);
-                bindToggle('#rk_mem_step', 'step_by_step', '#fill_table_time', false);
+                // #fill_table_time is a <select> ('after' = step_by_step true, 'chat' = false), not a checkbox
+                (() => {
+                    const stepEl = card.querySelector('#rk_mem_step');
+                    if (!stepEl) return;
+                    if (cfg.step_by_step === undefined) cfg.step_by_step = false;
+                    stepEl.checked = !!cfg.step_by_step;
+                    stepEl.addEventListener('change', () => {
+                        cfg.step_by_step = !!stepEl.checked;
+                        const nativeSel = document.querySelector('#fill_table_time');
+                        if (nativeSel) {
+                            const nextVal = stepEl.checked ? 'after' : 'chat';
+                            if (nativeSel.value !== nextVal) {
+                                nativeSel.value = nextVal;
+                                try { $(nativeSel).trigger('change'); } catch (_e) { /* noop */ }
+                            }
+                        }
+                        markImmediateSaved(badge);
+                    });
+                })();
                 bindToggle('#rk_mem_use_main_api', 'use_main_api', '#use_main_api', true);
 
                 const modeSel = card.querySelector('#rk_mem_inject_mode');
@@ -9493,6 +10056,7 @@ function installUniversalFloatingAndTtsBridge() {
                 try { await window.__rikkaWebViewStorageRestorePromise; } catch (_e) {}
             }
             // 先立即挂载直接可交互的设置面板（0ms 首屏可见，绝不白屏）
+            try { window.dispatchEvent(new Event('rikka-st-refresh')); } catch (_eRf) { /* noop */ }
             await ensureExtensionSettingsUiMounted(extFolder);
             normalizeExtensionSettingsDom();
             await loadThirdPartyExtensions(false);
@@ -9589,6 +10153,27 @@ function installUniversalFloatingAndTtsBridge() {
 // 页面卸载前冲刷变量
 window.addEventListener('pagehide', () => { try { flushAll(); } catch (_e) { /* noop */ } });
 
+
+// [LWB / Ny 预设兼容] 统一暴露 STscript / stscript（非阻塞异步走 triggerSlashAsync，避免 JavaBridge 重入死锁）
+if (typeof window.STscript !== 'function') {
+    window.STscript = async function STscript(command) {
+        const raw = String(command == null ? '' : command).trim();
+        if (!raw) return '';
+        const normalized = raw.startsWith('/') ? raw : ('/' + raw);
+        if (typeof stCtx !== 'undefined' && stCtx && typeof stCtx.triggerSlashAsync === 'function') {
+            const res = await stCtx.triggerSlashAsync(normalized);
+            if (res && typeof res === 'object') {
+                if (res.ok === false) throw new Error(res.error || 'STscript execution failed');
+                if ('result' in res) return res.result;
+            }
+            return res == null ? '' : String(res);
+        }
+        return callBridge('triggerSlash', normalized);
+    };
+}
+if (typeof window.stscript !== 'function') {
+    window.stscript = window.STscript;
+}
 
 // JS SlashCommandParser 自定义命令回退执行桥（供宿主 StSlashExecutor 调用）
 if (typeof window.__rikkaExecuteJsSlashCommand !== 'function') {

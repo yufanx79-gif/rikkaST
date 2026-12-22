@@ -1419,7 +1419,7 @@ enum class PanelClass {
 }
 
 private val PANEL_SEND_RE = Regex(
-    """(?:triggerSlash|RikkaBridge\s*\.\s*(?:send|trigger|emit)|sendMessage|sendTextMessage|createChatMessages|TavernHelper\s*\.\s*trigger|data-st-send|/send\s)""",
+    """(?:triggerSlash|\bSTscript\s*\(|RikkaBridge\s*\.\s*(?:send|trigger|emit)|sendMessage|sendTextMessage|createChatMessages|TavernHelper\s*\.\s*trigger|data-st-send|(?:^|[\s"'`>])/(?:send(?=\s|$)|setinput\b|sendas\b|trigger\b))""",
     RegexOption.IGNORE_CASE,
 )
 private val PANEL_BIG_SCROLL_RE = Regex(

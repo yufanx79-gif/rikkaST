@@ -312,12 +312,119 @@ object TavernRuntimeManager {
         _messageFormatterVersionFlow.value = next
     }
 
+    /**
+     * 判断 ST-Prompt-Template 第三方扩展是否已加载且正在接管生成期 EJS 渲染，
+     * 避免 Kotlin `EjsInputTransformer` 与 ST-PT `CHAT_COMPLETION_SETTINGS_READY` 双重执行模板与变量副作用。
+     */
+    @Volatile var stPromptTemplateLoaded: Boolean = false
+    @Volatile private var lastCharMsgRenderedKey: String? = null
+    @Volatile private var lastCharMsgRenderedAtMs: Long = 0L
+
+    fun markCharacterMessageRendered(conversationId: String?, messageIndex: Int) {
+        if (conversationId.isNullOrBlank() || messageIndex < 0) return
+        lastCharMsgRenderedKey = "$conversationId:$messageIndex"
+        lastCharMsgRenderedAtMs = System.currentTimeMillis()
+    }
+
+    private fun shouldEmitPanelRendered(conversationId: String?, messageIndex: Int): Boolean {
+        if (conversationId.isNullOrBlank() || messageIndex < 0) return false
+        val key = "$conversationId:$messageIndex"
+        val now = System.currentTimeMillis()
+        if (lastCharMsgRenderedKey == key && now - lastCharMsgRenderedAtMs < 5_000L) {
+            return false
+        }
+        lastCharMsgRenderedKey = key
+        lastCharMsgRenderedAtMs = now
+        return true
+    }
+
+    fun isStPromptTemplateHandlingGenerate(tavernExtensionSettingsJson: String?): Boolean {
+        if (!stPromptTemplateLoaded) return false
+        // If the runtime WebView isn't ready, runGenerationHooks won't execute — let Kotlin EJS run as fallback.
+        if (webView != null && !pageReady) return false
+        if (tavernExtensionSettingsJson.isNullOrBlank()) return true
+        return runCatching {
+            val root = kotlinx.serialization.json.Json.parseToJsonElement(tavernExtensionSettingsJson)
+                as? kotlinx.serialization.json.JsonObject ?: return false
+            val cfg = (root["EjsTemplate"] as? kotlinx.serialization.json.JsonObject)
+                ?: (root["ST_Prompt_Template"] as? kotlinx.serialization.json.JsonObject)
+                ?: return true
+            fun parseFlag(el: kotlinx.serialization.json.JsonElement?): Boolean {
+                val content = (el as? kotlinx.serialization.json.JsonPrimitive)?.content?.trim()?.lowercase()
+                    ?: return true
+                return when (content) {
+                    "false", "0", "off", "no" -> false
+                    else -> true
+                }
+            }
+            parseFlag(cfg["enabled"]) && parseFlag(cfg["generate_enabled"])
+        }.getOrDefault(false)
+    }
+
+    private val pluginStateLock = Any()
+
+    private fun pluginStateFile(conversationId: String, createDir: Boolean = true): File? {
+        val ctx = appContext ?: return null
+        val trimmed = conversationId.trim()
+        val sanitized = trimmed.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .takeIf { it.isNotEmpty() && it != "." && it != ".." } ?: return null
+        val safeId = if (sanitized == trimmed) {
+            sanitized
+        } else {
+            val hash = trimmed.hashCode().toUInt().toString(16)
+            "${sanitized}_$hash"
+        }
+        val dir = File(ctx.filesDir, "tavern-user/plugin-state")
+        if (createDir && !dir.exists()) dir.mkdirs()
+        return File(dir, "$safeId.json")
+    }
+
+    private fun loadConversationPluginState(conversationId: String): JSONObject = synchronized(pluginStateLock) {
+        val file = pluginStateFile(conversationId, createDir = false) ?: return@synchronized JSONObject()
+        if (!file.isFile) return@synchronized JSONObject()
+        return@synchronized runCatching { JSONObject(file.readText(Charsets.UTF_8)) }.getOrElse { e ->
+            appendLog("warn", "[plugin-state] unreadable state file ${file.name}: ${e.message}")
+            JSONObject()
+        }
+    }
+
+    private fun updateConversationPluginState(conversationId: String, mutate: (JSONObject) -> Unit): Boolean = synchronized(pluginStateLock) {
+        val file = pluginStateFile(conversationId, createDir = true) ?: return@synchronized false
+        val root = if (file.isFile) {
+            try {
+                JSONObject(file.readText(Charsets.UTF_8))
+            } catch (e: Exception) {
+                val backup = File(file.parentFile, "${file.name}.corrupt.${System.currentTimeMillis()}")
+                runCatching { file.copyTo(backup, overwrite = true) }
+                appendLog("warn", "[plugin-state] backed up corrupt ${file.name} to ${backup.name}: ${e.message}")
+                JSONObject()
+            }
+        } else {
+            JSONObject()
+        }
+        mutate(root)
+        return@synchronized runCatching {
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(root.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(root.toString(), Charsets.UTF_8)
+                tmp.delete()
+            }
+            true
+        }.getOrElse { e ->
+            appendLog("error", "[plugin-state] failed to persist ${file.name}: ${e.message}")
+            false
+        }
+    }
+
     suspend fun runMessageFormatterStageAsync(
         stage: String,
         text: String,
         characterName: String = "",
         isUser: Boolean = false,
         timeoutMs: Long = 1_500L,
+        messageId: Int = -1,
+        depth: Int? = null,
     ): String {
         if (!hasMessageFormatterHooks) return text
         if (isInJavaBridgeCall()) return text
@@ -328,14 +435,16 @@ object TavernRuntimeManager {
                 } ?: text
             }.getOrDefault(text)
         }
-        // WebView 可能比消息文本晚就绪：短暂等待而不是立刻把原文当成最终结果。
+        val overallDeadline = System.currentTimeMillis() + timeoutMs.coerceAtLeast(100L)
+        // WebView 可能比消息文本晚就绪：短暂等待并与总超时共享同一个 deadline。
         if (!pageReady) {
-            val deadline = System.currentTimeMillis() + timeoutMs.coerceAtMost(1_500L)
-            while (!pageReady && System.currentTimeMillis() < deadline) {
+            while (!pageReady && System.currentTimeMillis() < overallDeadline) {
                 delay(80)
             }
         }
         if (!pageReady) return text
+        val remainingMs = (overallDeadline - System.currentTimeMillis()).coerceAtLeast(1L)
+        if (remainingMs <= 1L) return text
         val wv = webView ?: return text
         val seq = formatterStageSeqCounter.incrementAndGet()
         val deferred = CompletableDeferred<String>()
@@ -345,10 +454,15 @@ object TavernRuntimeManager {
             put("ch_name", characterName)
             put("isSystem", false)
             put("isUser", isUser)
-            put("messageId", -1)
+            put("messageId", messageId)
+            if (depth != null) put("depth", depth)
             put("isReasoning", false)
         }.toString()
         mainHandler.post {
+            if (webView !== wv) {
+                pendingFormatterStages.remove(seq)?.complete(text)
+                return@post
+            }
             runCatching {
                 wv.evaluateJavascript(
                     "window.__rikkaRunMessageFormatterStage && window.__rikkaRunMessageFormatterStage($seq, ${JSONObject.quote(stage)}, ${JSONObject.quote(text)}, ${JSONObject.quote(ctxJson)});",
@@ -359,7 +473,7 @@ object TavernRuntimeManager {
             }
         }
         return try {
-            withTimeoutOrNull(timeoutMs) { deferred.await() } ?: text
+            withTimeoutOrNull(remainingMs) { deferred.await() } ?: text
         } catch (_: Exception) {
             text
         } finally {
@@ -373,13 +487,15 @@ object TavernRuntimeManager {
         characterName: String = "",
         isUser: Boolean = false,
         timeoutMs: Long = 1_500L,
+        messageId: Int = -1,
+        depth: Int? = null,
     ): String {
         if (!hasMessageFormatterHooks) return text
         val isMain = runCatching { Looper.myLooper() == Looper.getMainLooper() && Looper.getMainLooper() != null }.getOrDefault(false)
         if (isMain && customMessageFormatterEvaluator == null) return text
         return try {
             kotlinx.coroutines.runBlocking(Dispatchers.IO) {
-                runMessageFormatterStageAsync(stage, text, characterName, isUser, timeoutMs)
+                runMessageFormatterStageAsync(stage, text, characterName, isUser, timeoutMs, messageId, depth)
             }
         } catch (_: Exception) {
             text
@@ -1674,13 +1790,17 @@ object TavernRuntimeManager {
                 val target = obj.optString("target", "iphonie").ifBlank { "iphonie" }
                 requestOpenFloatingWindow(target)
             }
-            // [v218.1] 面板渲染完成 → 主运行时补发 ST 的 RENDERED 事件。
+            // [v218.1] 面板渲染完成 → 主运行时补发 ST 的 RENDERED 事件（防与 ChatService 重复双发）。
             "panel_rendered" -> runCatching {
                 val obj = JSONObject(payloadJson)
                 val id = obj.optInt("messageId", -1)
                 if (id >= 0) {
-                    val evt = if (obj.optBoolean("isUser")) "user_message_rendered" else "character_message_rendered"
-                    fireEvent(evt, "{\"args\":[$id]}")
+                    val isUser = obj.optBoolean("isUser")
+                    if (isUser) {
+                        fireEvent("user_message_rendered", "{\"args\":[$id]}")
+                    } else if (shouldEmitPanelRendered(activeConversationId, id)) {
+                        fireEvent("character_message_rendered", "{\"args\":[$id,\"normal\"]}")
+                    }
                 }
             }
         }
@@ -1752,6 +1872,7 @@ object TavernRuntimeManager {
         appContext = context
         webviewCreateAtMs = System.currentTimeMillis()
         _isBootReadyFlow.value = false
+        stPromptTemplateLoaded = false
         val wv = WebView(context)
         // [P1-2] 离屏主运行时 WebView 永不需要输入焦点，禁止其抢夺软键盘焦点
         wv.isFocusable = false
@@ -1888,10 +2009,34 @@ object TavernRuntimeManager {
             }
             return notFound()
         }
-        // 0.3) [Req 3] ST `/thumbnail` 角色头像缩略图端点（如 `/thumbnail?type=avatar&file=xxx.png`）
+        // 0.3) [Req 3] ST `/thumbnail` 头像缩略图端点（`/thumbnail?type=avatar|persona&file=xxx.png`）
         if (path == "/thumbnail") {
             val ctx = appContext ?: return notFound()
+            val typeParam = uri.getQueryParameter("type")?.trim()?.lowercase().orEmpty()
             val fileParam = uri.getQueryParameter("file")?.trim().orEmpty()
+            if (typeParam == "persona") {
+                if (fileParam.isNotEmpty()) {
+                    val safeFile = fileParam.replace(Regex("[^a-zA-Z0-9._\\u4e00-\\u9fa5-]"), "_")
+                    if (safeFile != "." && safeFile != "..") {
+                        val baseDirs = listOf(
+                            File(ctx.filesDir, "tavern-user/avatars"),
+                            File(ctx.filesDir, "tavern-user/images/personas"),
+                            File(ctx.filesDir, "tavern-user/files"),
+                        )
+                        val found = baseDirs.firstNotNullOfOrNull { dir ->
+                            val candidate = File(dir, safeFile)
+                            val dirCan = runCatching { dir.canonicalPath }.getOrNull() ?: return@firstNotNullOfOrNull null
+                            val fileCan = runCatching { candidate.canonicalPath }.getOrNull() ?: return@firstNotNullOfOrNull null
+                            if (candidate.isFile && fileCan.startsWith(dirCan + File.separator)) candidate else null
+                        }
+                        if (found != null) {
+                            return openFileResponse(found) ?: notFound()
+                        }
+                    }
+                }
+                openAsset("icons/tavern.png")?.let { return it }
+                return notFound()
+            }
             if (fileParam.isNotEmpty()) {
                 resolveLocalCharacterAssetFile(ctx, "characters/$fileParam")?.let {
                     return openFileResponse(it) ?: notFound()
@@ -2649,6 +2794,7 @@ object TavernRuntimeManager {
 
     /** 重新扫描并通知主运行时与辅助 WebView 重载第三方扩展。 */
     fun reloadThirdPartyExtensions() {
+        stPromptTemplateLoaded = false
         broadcast("window.__rikkaReloadThirdPartyExtensions && window.__rikkaReloadThirdPartyExtensions();")
         fireEvent(EVENT_SETTINGS_UPDATED, "{}")
     }
@@ -3973,13 +4119,94 @@ object TavernRuntimeManager {
             }
         }
 
-        /** ST `chat_metadata`（含 variables）。 */
+        /** ST `chat_metadata`（含 variables 与扩展持久化键如 sheets / selected_sheets / sttts_vn_wear）。 */
         @JavascriptInterface
         fun getChatMetadataJson(): String {
             val id = activeConversationId ?: return "{}"
-            return buildJsonObject {
+            val base = buildJsonObject {
                 put("variables", TavernVariableStore.getChat(id))
-            }.toString()
+            }.toMutableMap()
+            val extra = loadConversationPluginState(id).optJSONObject("metadataExtra")
+            if (extra != null) {
+                val keys = extra.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    if (k == "variables") continue
+                    runCatching {
+                        base[k] = kotlinx.serialization.json.Json.parseToJsonElement(
+                            org.json.JSONObject.wrap(extra.opt(k))?.let {
+                                when (it) {
+                                    is org.json.JSONObject -> it.toString()
+                                    is org.json.JSONArray -> it.toString()
+                                    is String -> org.json.JSONObject.quote(it)
+                                    org.json.JSONObject.NULL -> "null"
+                                    else -> it.toString()
+                                }
+                            } ?: "null"
+                        )
+                    }
+                }
+            }
+            return kotlinx.serialization.json.JsonObject(base).toString()
+        }
+
+        @JavascriptInterface
+        fun saveChatMetadataExtraJson(extraJson: String): Boolean {
+            val id = activeConversationId ?: return false
+            return saveChatMetadataExtraForConversationJson(id, extraJson)
+        }
+
+        @JavascriptInterface
+        fun saveChatMetadataExtraForConversationJson(conversationId: String, extraJson: String): Boolean {
+            val targetId = conversationId.trim().ifEmpty { return false }
+            val active = activeConversationId
+            if (active != null && targetId != active) {
+                appendLog("warn", "[plugin-state] rejected stale metadataExtra write for conv=$targetId (active=$active)")
+                return false
+            }
+            return runCatching {
+                val parsed = JSONObject(extraJson.ifBlank { "{}" })
+                parsed.remove("variables")
+                updateConversationPluginState(targetId) { root ->
+                    root.put("metadataExtra", parsed)
+                }
+            }.getOrDefault(false)
+        }
+
+        @JavascriptInterface
+        fun getMessageExtrasJson(): String {
+            val id = activeConversationId ?: return "[]"
+            return runCatching {
+                loadConversationPluginState(id).optJSONArray("messageExtras")?.toString() ?: "[]"
+            }.getOrDefault("[]")
+        }
+
+        @JavascriptInterface
+        fun saveMessageExtrasJson(extrasArrayJson: String): Boolean {
+            val id = activeConversationId ?: return false
+            return saveMessageExtrasForConversationJson(id, extrasArrayJson)
+        }
+
+        @JavascriptInterface
+        fun saveMessageExtrasForConversationJson(conversationId: String, extrasArrayJson: String): Boolean {
+            val targetId = conversationId.trim().ifEmpty { return false }
+            val active = activeConversationId
+            if (active != null && targetId != active) {
+                appendLog("warn", "[plugin-state] rejected stale messageExtras write for conv=$targetId (active=$active)")
+                return false
+            }
+            return runCatching {
+                val arr = org.json.JSONArray(extrasArrayJson.ifBlank { "[]" })
+                updateConversationPluginState(targetId) { root ->
+                    root.put("messageExtras", arr)
+                }
+            }.getOrDefault(false)
+        }
+
+        @JavascriptInterface
+        fun setStPromptTemplateLoaded(loaded: Boolean) {
+            stPromptTemplateLoaded = loaded
+            appendLog("info", "[ejs] ST-Prompt-Template active=$loaded (kotlin EjsInputTransformer ${if (loaded) "yields" else "fallback"})")
         }
 
         /**
@@ -4989,6 +5216,22 @@ object TavernRuntimeManager {
                 }
             }
 
+            fun matchSingleKey(k: String, corpus: String, caseSensitive: Boolean): Boolean {
+                return if (k.startsWith("/") && k.lastIndexOf('/') > 0) {
+                    val lastSlash = k.lastIndexOf('/')
+                    val pat = k.substring(1, lastSlash)
+                    val flags = k.substring(lastSlash + 1)
+                    val opts = mutableSetOf<RegexOption>()
+                    // Per ST world-info.js:339-342, explicit /regex/flags overrides entry caseSensitive
+                    if ('i' in flags) opts += RegexOption.IGNORE_CASE
+                    if ('m' in flags) opts += RegexOption.MULTILINE
+                    if ('s' in flags) opts += RegexOption.DOT_MATCHES_ALL
+                    runCatching { Regex(pat, opts).containsMatchIn(corpus) }.getOrDefault(false)
+                } else {
+                    corpus.contains(k, ignoreCase = !caseSensitive)
+                }
+            }
+
             fun matchesEntry(entryObj: JSONObject, corpus: String): Boolean {
                 if (entryObj.optBoolean("disable", false) || !entryObj.optBoolean("enabled", true)) return false
                 if (entryObj.optBoolean("constant", false)) return true
@@ -4996,19 +5239,7 @@ object TavernRuntimeManager {
                 val caseSensitive = entryObj.optBoolean("caseSensitive", false)
                 val primaryHits = (0 until keysArr.length()).mapNotNull { keysArr.optString(it, "").takeIf { k -> k.isNotBlank() } }
                 if (primaryHits.isEmpty()) return false
-                val primaryMatched = primaryHits.any { k ->
-                    if (k.startsWith("/") && k.lastIndexOf('/') > 0) {
-                        val lastSlash = k.lastIndexOf('/')
-                        val pat = k.substring(1, lastSlash)
-                        val flags = k.substring(lastSlash + 1)
-                        val opts = mutableSetOf<RegexOption>()
-                        if ('i' in flags || !caseSensitive) opts += RegexOption.IGNORE_CASE
-                        runCatching { Regex(pat, opts).containsMatchIn(corpus) }.getOrDefault(false)
-                    } else {
-                        corpus.contains(k, ignoreCase = !caseSensitive)
-                    }
-                }
-                if (!primaryMatched) return false
+                if (!primaryHits.any { k -> matchSingleKey(k, corpus, caseSensitive) }) return false
                 val secArr = entryObj.optJSONArray("keysecondary") ?: entryObj.optJSONArray("secondary_keys")
                 val secKeys = if (secArr != null) {
                     (0 until secArr.length()).mapNotNull { secArr.optString(it, "").takeIf { k -> k.isNotBlank() } }
@@ -5016,48 +5247,61 @@ object TavernRuntimeManager {
                 if (!entryObj.optBoolean("selective", true) || secKeys.isEmpty()) return true
                 val logic = entryObj.optInt("selectiveLogic", entryObj.optInt("selective_logic", 0))
                 return when (logic) {
-                    1 -> !secKeys.all { k -> corpus.contains(k, ignoreCase = !caseSensitive) } // NOT_ALL
-                    2 -> secKeys.none { k -> corpus.contains(k, ignoreCase = !caseSensitive) } // NOT_ANY
-                    3 -> secKeys.all { k -> corpus.contains(k, ignoreCase = !caseSensitive) }  // AND_ALL
-                    else -> secKeys.any { k -> corpus.contains(k, ignoreCase = !caseSensitive) } // AND_ANY (0)
+                    1 -> !secKeys.all { k -> matchSingleKey(k, corpus, caseSensitive) } // NOT_ALL
+                    2 -> secKeys.none { k -> matchSingleKey(k, corpus, caseSensitive) } // NOT_ANY
+                    3 -> secKeys.all { k -> matchSingleKey(k, corpus, caseSensitive) }  // AND_ALL
+                    else -> secKeys.any { k -> matchSingleKey(k, corpus, caseSensitive) } // AND_ANY (0)
                 }
             }
 
-            // Also inspect activeAssistant.tavernData.embeddedBook if bookJsons is empty
-            val embeddedEntries = activeAssistant?.tavernData?.embeddedBook?.entries.orEmpty()
-            for (eb in embeddedEntries) {
-                if (eb.disable) continue
-                val entryJson = JSONObject().apply {
-                    put("uid", eb.id)
-                    put("comment", eb.comment)
-                    put("content", eb.content)
-                    put("constant", eb.constant)
-                    put("selective", eb.selective)
-                    put("selectiveLogic", eb.selectiveLogic)
-                    put("position", eb.position)
-                    put("order", eb.priority)
-                    put("depth", eb.depth)
-                    put("outletName", eb.outletName)
-                    put("caseSensitive", eb.caseSensitive)
-                    put("key", org.json.JSONArray(eb.keys))
-                    put("keysecondary", org.json.JSONArray(eb.secondaryKeys))
-                }
-                if (matchesEntry(entryJson, scanCorpus)) {
-                    activatedEntries.put(entryJson)
-                    when (eb.position) {
-                        0 -> beforeParts += eb.content
-                        1 -> afterParts += eb.content
-                        2 -> anBeforeParts += eb.content
-                        3 -> anAfterParts += eb.content
-                        4 -> depthParts.put(JSONObject().put("depth", eb.depth).put("content", eb.content))
-                        5, 6 -> emParts.put(eb.content)
-                        7 -> outletParts.put(JSONObject().put("outletName", eb.outletName).put("content", eb.content))
-                        else -> afterParts += eb.content
+            data class MatchedWiItem(
+                val order: Int,
+                val position: Int,
+                val depth: Int,
+                val role: Int,
+                val outletName: String,
+                val content: String,
+                val json: JSONObject,
+            )
+
+            val matchedItems = mutableListOf<MatchedWiItem>()
+            val loadedBookNames = bookJsons.mapNotNull {
+                it.optString("name", "").ifBlank { it.optString("world", "") }.takeIf { n -> n.isNotBlank() }
+            }.toSet()
+
+            // Only scan embeddedBook if not already included in bookJsons (avoid duplicate activations)
+            val curAssistant = activeAssistant
+            val embeddedBookName = curAssistant?.tavernData?.embeddedBook?.name?.ifBlank { curAssistant.name }.orEmpty()
+            if (embeddedBookName !in loadedBookNames) {
+                val embeddedEntries = curAssistant?.tavernData?.embeddedBook?.entries.orEmpty()
+                for (eb in embeddedEntries) {
+                    if (eb.disable || eb.content.isBlank()) continue
+                    val roleNum = roleToStNumber(eb.role)
+                    val entryJson = JSONObject().apply {
+                        put("uid", eb.id)
+                        put("comment", eb.comment)
+                        put("content", eb.content)
+                        put("constant", eb.constant)
+                        put("selective", eb.selective)
+                        put("selectiveLogic", eb.selectiveLogic)
+                        put("position", eb.position)
+                        put("order", eb.priority)
+                        put("depth", eb.depth)
+                        put("role", roleNum)
+                        put("outletName", eb.outletName)
+                        put("caseSensitive", eb.caseSensitive)
+                        put("world", embeddedBookName)
+                        put("key", org.json.JSONArray(eb.keys))
+                        put("keysecondary", org.json.JSONArray(eb.secondaryKeys))
+                    }
+                    if (matchesEntry(entryJson, scanCorpus)) {
+                        matchedItems += MatchedWiItem(eb.priority, eb.position, eb.depth, roleNum, eb.outletName, eb.content, entryJson)
                     }
                 }
             }
 
             for (bookObj in bookJsons) {
+                val bookName = bookObj.optString("name", "").ifBlank { bookObj.optString("world", "") }
                 val entriesNode = bookObj.opt("entries")
                 val entryList = mutableListOf<JSONObject>()
                 when (entriesNode) {
@@ -5078,19 +5322,45 @@ object TavernRuntimeManager {
                     if (matchesEntry(eObj, scanCorpus)) {
                         val content = eObj.optString("content", "")
                         if (content.isBlank()) continue
-                        activatedEntries.put(eObj)
-                        when (eObj.optInt("position", 0)) {
-                            0 -> beforeParts += content
-                            1 -> afterParts += content
-                            2 -> anBeforeParts += content
-                            3 -> anAfterParts += content
-                            4 -> depthParts.put(JSONObject().put("depth", eObj.optInt("depth", 4)).put("content", content))
-                            5, 6 -> emParts.put(content)
-                            7 -> outletParts.put(JSONObject().put("outletName", eObj.optString("outletName", "")).put("content", content))
-                            else -> beforeParts += content
+                        if (eObj.optString("world", "").isBlank() && bookName.isNotEmpty()) {
+                            eObj.put("world", bookName)
                         }
+                        val roleNum = roleToStNumber(eObj.opt("role")?.toString())
+                        val pos = eObj.optInt("position", 0)
+                        val depth = eObj.optInt("depth", 4)
+                        val order = eObj.optInt("order", eObj.optInt("insertion_order", 100))
+                        matchedItems += MatchedWiItem(order, pos, depth, roleNum, eObj.optString("outletName", ""), content, eObj)
                     }
                 }
+            }
+
+            val depthGrouped = linkedMapOf<Pair<Int, Int>, MutableList<String>>()
+            fun addDepth(depth: Int, role: Int, content: String) {
+                val key = depth to role
+                depthGrouped.getOrPut(key) { mutableListOf() }.add(content)
+            }
+            // Sort by ST order ascending (consistent deterministic order)
+            for (item in matchedItems.sortedBy { it.order }) {
+                activatedEntries.put(item.json)
+                when (item.position) {
+                    0 -> beforeParts += item.content
+                    1 -> afterParts += item.content
+                    2 -> anBeforeParts += item.content
+                    3 -> anAfterParts += item.content
+                    4 -> addDepth(item.depth, item.role, item.content)
+                    5 -> emParts.put(JSONObject().put("position", 0).put("content", item.content))
+                    6 -> emParts.put(JSONObject().put("position", 1).put("content", item.content))
+                    7 -> outletParts.put(JSONObject().put("outletName", item.outletName).put("content", item.content))
+                    else -> beforeParts += item.content
+                }
+            }
+            for ((depthRole, list) in depthGrouped) {
+                depthParts.put(
+                    JSONObject()
+                        .put("depth", depthRole.first)
+                        .put("role", depthRole.second)
+                        .put("entries", org.json.JSONArray(list))
+                )
             }
 
             val beforeStr = beforeParts.joinToString("\n")

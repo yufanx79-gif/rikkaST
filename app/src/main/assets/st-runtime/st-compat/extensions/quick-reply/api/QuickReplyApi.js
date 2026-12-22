@@ -26,9 +26,11 @@ export class QuickReplyApi {
         const ext = ctx.extensionSettings || ctx.extension_settings || null;
         if (ext) {
             if (!ext.quickReplyV2 || typeof ext.quickReplyV2 !== 'object') {
-                ext.quickReplyV2 = { isEnabled: true, sets: {}, globalSets: [], chatSets: [] };
+                ext.quickReplyV2 = { isEnabled: true, config: { setList: [] }, sets: {}, globalSets: [], chatSets: [] };
             }
             const qr = ext.quickReplyV2;
+            if (!qr.config || typeof qr.config !== 'object') qr.config = { setList: [] };
+            if (!Array.isArray(qr.config.setList)) qr.config.setList = [];
             if (!qr.sets || typeof qr.sets !== 'object') qr.sets = {};
             if (!Array.isArray(qr.globalSets)) qr.globalSets = [];
             if (!Array.isArray(qr.chatSets)) qr.chatSets = [];

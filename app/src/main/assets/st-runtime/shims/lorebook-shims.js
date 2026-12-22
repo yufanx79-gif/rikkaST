@@ -701,7 +701,7 @@ export async function setChatLorebook(name) {
             if (typeof ctx.saveMetadataDebounced === 'function') ctx.saveMetadataDebounced();
         }
     } catch (_e) { /* noop */ }
-    return bridgeHandled || true;
+    return bridgeHandled;
 }
 
 export async function getOrCreateChatWorldbook(name) {
@@ -738,15 +738,17 @@ export async function setCurrentCharLorebooks(books) {
             ctx.world_info.charLore = names;
         }
     } catch (_e) { /* noop */ }
-    return bridgeHandled || true;
+    return bridgeHandled;
 }
 
 export async function rebindCharWorldbooks(...args) {
-    return setCurrentCharLorebooks(args[0]);
+    const books = args.length >= 2 ? args[1] : args[0];
+    return setCurrentCharLorebooks(books);
 }
 
 export async function rebindChatWorldbook(...args) {
-    return setChatLorebook(args[0]);
+    const bookName = args.length >= 2 ? args[1] : args[0];
+    return setChatLorebook(bookName);
 }
 
 export async function rebindGlobalWorldbooks(...args) {
@@ -770,5 +772,5 @@ export async function rebindGlobalWorldbooks(...args) {
             }
         }
     } catch (_e) { /* noop */ }
-    return bridgeHandled || true;
+    return bridgeHandled;
 }

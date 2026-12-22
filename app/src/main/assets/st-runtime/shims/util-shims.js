@@ -4,8 +4,8 @@
 
 import { eventEmit, eventOn } from './event-shims.js';
 
-// 伪装版本号（>= 4.0.14 以启用所有 MVU 功能）
-const SPOOFED_VERSION = '4.7.7';
+// 版本号对齐内置 rikkast-entry.js（4.12.1）
+const SPOOFED_VERSION = '4.12.1';
 
 export function getTavernHelperVersion() {
     return SPOOFED_VERSION;
@@ -13,9 +13,9 @@ export function getTavernHelperVersion() {
 
 export function getTavernVersion() {
     try {
-        return window.SillyTavern.getContext().getVersion?.() ?? '1.13.4';
+        return window.SillyTavern.getContext().getVersion?.() ?? '1.19.0';
     } catch {
-        return '1.13.4';
+        return '1.19.0';
     }
 }
 
@@ -40,16 +40,15 @@ export function getLastMessageId() {
 
 // 批次十三：面板 WebView 也要知道「我是哪条消息」。
 // Kotlin 侧（MessageHtmlBlock）在挂 HTML 前把对应 MessageNode.id 写进
-// window.__rikkaPanelMessageKey；runtime.js 把它换算成 chat 数组下标后存到
-// window.__rikkaPanelMessageKeyIndex。这里返回该下标，而不是写死的 -1。
-// msg_id=-1 在 JSR 里的含义是「最后一条非系统消息」，对单条消息的面板没意义。
+// window.__rikkaPanelMessageKey（多面板场景会带 `#pN` 后缀）；这里剥离 `#p\d+` 后匹配 chat[i].id。
 export function getCurrentMessageId() {
     try {
         const k = window.__rikkaPanelMessageKey;
         if (k) {
+            const baseKey = String(k).replace(/#p\d+$/, '');
             const chat = (window.SillyTavern.getContext().chat) || [];
             for (let i = 0; i < chat.length; i++) {
-                if (chat[i] && String(chat[i].id) === String(k)) {
+                if (chat[i] && (String(chat[i].id) === baseKey || String(chat[i].id) === String(k))) {
                     window.__rikkaPanelMessageKeyIndex = i;
                     return i;
                 }
@@ -299,19 +298,31 @@ export function getCharacterIds() {
     return list.map((_, i) => i);
 }
 
-/** JSR `getCharData()`：返回当前角色卡的 ST 形态（宿主 buildCharacterJson 已产出完整形态）。 */
-export function getCharData() {
+/** JSR `getCharData(name)`：支持按角色名查找，缺省返回当前角色卡。 */
+export function getCharData(name) {
     const ctx = __rikkaCtx();
     const list = Array.isArray(ctx.characters) ? ctx.characters : [];
+    if (typeof name === 'string' && name && name !== 'current') {
+        const hit = list.find((ch) => ch && (ch.name === name || ch.avatar === name));
+        if (hit) return hit;
+    }
     const id = ctx.characterId;
-    const c = (id !== undefined && id !== null) ? list[id] : list[0];
+    const idx = (id !== undefined && id !== null && id !== '') ? Number(id) : 0;
+    const c = Number.isFinite(idx) && list[idx] ? list[idx] : list[0];
     return c || null;
 }
 
 // ---------------------------------------------------------------- 常用别名（JSR 里是同一份实现，这里保持同义）
 
-/** JSR `getMessageId` === `getCurrentMessageId`（见 JSR function/index.ts 的 _getCurrentMessageId 绑定）。 */
-export function getMessageId() {
+/** JSR `getMessageId(iframe_name)`：优先解析 TH-message--<id>--... 命名格式，否则回退 getCurrentMessageId()。 */
+export function getMessageId(iframeName) {
+    try {
+        const target = typeof iframeName === 'string' && iframeName
+            ? iframeName
+            : (typeof window !== 'undefined' && typeof window.name === 'string' ? window.name : '');
+        const match = /^TH-message--(\d+)--\d+(?:_\d+)?$/.exec(target);
+        if (match) return Number(match[1]);
+    } catch (_e) { /* noop */ }
     return getCurrentMessageId();
 }
 

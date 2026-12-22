@@ -29,7 +29,14 @@ export let name1 = 'User';
 export let name2 = 'AI';
 export let this_chid = 0;
 export let chat_metadata = {};
-export let extension_prompts = {};
+const sharedExtensionPrompts = (() => {
+    const g = typeof globalThis !== 'undefined' ? globalThis : rootWin();
+    if (!g.__rikkaExtensionPrompts || typeof g.__rikkaExtensionPrompts !== 'object') {
+        g.__rikkaExtensionPrompts = {};
+    }
+    return g.__rikkaExtensionPrompts;
+})();
+export let extension_prompts = sharedExtensionPrompts;
 export let extension_settings = {};
 export let user_avatar = '';
 export let online_status = 'no_connection';
@@ -51,10 +58,18 @@ function __refresh() {
         if (Array.isArray(c.characters)) characters = c.characters;
         if (typeof c.name1 === 'string' && c.name1) name1 = c.name1;
         if (typeof c.name2 === 'string' && c.name2) name2 = c.name2;
-        this_chid = (typeof c.characterId === 'number') ? c.characterId : 0;
+        this_chid = (c.characterId !== undefined && c.characterId !== null && c.characterId !== '')
+            ? String(c.characterId)
+            : undefined;
         if (c.chatMetadata && typeof c.chatMetadata === 'object') chat_metadata = c.chatMetadata;
         if (c.extensionSettings && typeof c.extensionSettings === 'object') extension_settings = c.extensionSettings;
+        if (c.extensionPrompts && typeof c.extensionPrompts === 'object') extension_prompts = c.extensionPrompts;
         if (c.streamingProcessor !== undefined) streamingProcessor = c.streamingProcessor;
+        if (typeof c.userAvatar === 'string') user_avatar = c.userAvatar;
+        else if (typeof c.user_avatar === 'string') user_avatar = c.user_avatar;
+        if (typeof c.onlineStatus === 'string') online_status = c.onlineStatus;
+        if (c.selected_group !== undefined) selected_group = c.selected_group;
+        else if (c.groupId !== undefined) selected_group = c.groupId;
         // [今晚 P1] groups 必须同步，否则 script.js 导出的 groups 与 getContext().groups 分裂
         // （L4 身份问题：插件 import { groups } 拿到的是一份、ctx.groups 是另一份）。
         // 上游 group-chats.js:114 是同一份 `let groups`。
@@ -534,7 +549,7 @@ export async function processCommands(commandText) {
     return '';
 }
 
-export const doNavbarIconClick = () => {};
+export let doNavbarIconClick = undefined;
 
 // ---- [ST 1.19.0 Full Export Parity] ----
 export const ANIMATION_DURATION_DEFAULT = 125;

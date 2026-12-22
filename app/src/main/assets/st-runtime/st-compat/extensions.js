@@ -150,22 +150,45 @@ export async function doExtrasFetch(url, options = {}) {
  */
 export async function writeExtensionField(characterId, key, value) {
     try {
+        const k = String(key ?? '');
+        if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') return;
         const c = st();
         const chars = c.characters || [];
-        const character = chars[Number(characterId)];
+        const rawCid = String(characterId ?? '');
+        const numIdx = Number(characterId);
+        const character = (Number.isFinite(numIdx) && chars[numIdx])
+            ? chars[numIdx]
+            : chars.find((ch) => ch && ch.avatar === rawCid);
         if (!character) {
             // 与 ST 一致：只 warn 不抛错
             try { console.warn('writeExtensionField: character not found', characterId); } catch (_e) { /* noop */ }
             return;
         }
+        const isDelete = (value === UNSET_VALUE || value === undefined || (c.symbols && value === c.symbols.unset));
         if (!character.data) character.data = {};
         if (!character.data.extensions) character.data.extensions = {};
-        if (value === UNSET_VALUE) {
-            delete character.data.extensions[key];
+        if (isDelete) {
+            delete character.data.extensions[k];
         } else {
-            character.data.extensions[key] = value;
+            character.data.extensions[k] = value;
         }
+        try {
+            const liveExt = (c && c.extensionSettings && typeof c.extensionSettings === 'object') ? c.extensionSettings : extension_settings;
+            const cid = character.avatar ? String(character.avatar) : rawCid;
+            if (cid && cid !== '__proto__' && cid !== 'constructor' && cid !== 'prototype') {
+                if (!Object.prototype.hasOwnProperty.call(liveExt, '__extension_fields__') || typeof liveExt['__extension_fields__'] !== 'object' || !liveExt['__extension_fields__']) {
+                    liveExt['__extension_fields__'] = Object.create(null);
+                }
+                const bucket = liveExt['__extension_fields__'];
+                if (!Object.prototype.hasOwnProperty.call(bucket, cid) || typeof bucket[cid] !== 'object' || !bucket[cid]) {
+                    bucket[cid] = {};
+                }
+                if (isDelete) delete bucket[cid][k];
+                else bucket[cid][k] = value;
+            }
+        } catch (_eb) { /* noop */ }
         try { saveMetadataDebounced(); } catch (_e) { /* noop */ }
+        try { if (typeof c.saveSettingsDebounced === 'function') c.saveSettingsDebounced(); } catch (_es) { /* noop */ }
     } catch (_e) { /* noop */ }
 }
 

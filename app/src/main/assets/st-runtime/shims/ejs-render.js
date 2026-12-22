@@ -14,12 +14,10 @@ import * as shimUtil from './util-shims.js';
 
 const ejsLib = (typeof window !== 'undefined' && window.ejs) ? window.ejs : null;
 
-/** XML 转义（对齐 EJS escapeXML；带纯 JS fallback）。 */
-const escapeXml = (ejsLib && typeof ejsLib.escapeXML === 'function')
-    ? ejsLib.escapeXML
-    : (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '"', "'": '&#39;',
-    }[c]));
+/** ST-Prompt-Template 不做 XML 转义（src/function/ejs.ts:635-638 恒等函数）。 */
+const escapeIdentity = (s) => (s == null ? '' : String(s));
+
+const ESCAPE_REASONING_RE = /<(think|thinking|reasoning|escape-ejs)\b[^>]*>[\s\S]*?<\/\1>/gi;
 
 /** include 暂不支持（rikkaST 无文件系统视图）；给出明确报错而非静默。 */
 function includer() {
@@ -35,7 +33,7 @@ export function containsEjs(text) {
 /** 是否已装载 EJS 库。 */
 export function isEjsAvailable() { return !!ejsLib; }
 
-// ── 变量 API（ST-Prompt-Template 风格 scope 语义：local=聊天 / global / message）──
+// ── 变量 API（ST-Prompt-Template 风格 scope 语义：cache / local=聊天 / global / message）──
 
 function _scopeOption(scope, messageId) {
     switch (scope) {
@@ -61,7 +59,19 @@ function _setByPath(obj, path, value) {
 
 export function getVar(key, opts = {}) {
     try {
-        const store = shimVariable.getVariables(_scopeOption(opts.scope || 'local', opts.message_id));
+        const scope = opts.scope || 'cache';
+        let store;
+        if (scope === 'cache') {
+            const g = shimVariable.getVariables({ type: 'global' }) || {};
+            const c = shimVariable.getVariables({ type: 'chat' }) || {};
+            let m = {};
+            try {
+                m = shimVariable.getVariables({ type: 'message', message_id: opts.message_id }) || {};
+            } catch (_em) { m = {}; }
+            store = Object.assign({}, g, c, m);
+        } else {
+            store = shimVariable.getVariables(_scopeOption(scope, opts.message_id));
+        }
         let v = _getByPath(store, key);
         if (v === undefined && opts.defaults !== undefined) v = opts.defaults;
         return v;
@@ -70,7 +80,7 @@ export function getVar(key, opts = {}) {
 
 export function setVar(key, value, opts = {}) {
     try {
-        shimVariable.updateVariablesWith(v => _setByPath(v, key, value), _scopeOption(opts.scope || 'local', opts.message_id));
+        shimVariable.updateVariablesWith(v => _setByPath(v, key, value), _scopeOption(opts.scope || 'message', opts.message_id));
     } catch (_e) { /* noop */ }
     return value;
 }
@@ -149,6 +159,13 @@ export function createEjsApi(extras = {}) {
 export async function renderEjsText(content, data) {
     if (!ejsLib) return content;
     if (!containsEjs(content)) return content;
+    const shielded = [];
+    const working = String(content).replace(ESCAPE_REASONING_RE, (m) => {
+        const idx = shielded.length;
+        shielded.push(m);
+        return `\u0000__RIKKA_EJS_SHIELD_${idx}__\u0000`;
+    });
+    if (!containsEjs(working)) return content;
     const options = {
         async: true,
         outputFunctionName: 'print',
@@ -156,7 +173,14 @@ export async function renderEjsText(content, data) {
         localsName: 'locals',
         client: true,
     };
-    const func = ejsLib.compile(content, options);
-    const result = await func.call(data, data, escapeXml, includer, rethrow);
-    return (result === undefined || result === null) ? '' : String(result);
+    const func = ejsLib.compile(working, options);
+    let result = await func.call(data, data, escapeIdentity, includer, rethrow);
+    if (result === undefined || result === null) return '';
+    let out = String(result);
+    if (shielded.length > 0) {
+        shielded.forEach((orig, idx) => {
+            out = out.replace(`\u0000__RIKKA_EJS_SHIELD_${idx}__\u0000`, () => orig);
+        });
+    }
+    return out;
 }

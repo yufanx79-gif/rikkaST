@@ -114,6 +114,10 @@ export function createEventApi(perIframe) {
 
     function eventOnce(eventType, listener) {
         const es = getEventSource();
+        const wrapperMap = getOrCreateWrapperMap(listener);
+        if (wrapperMap.has(eventType)) {
+            return { stop: () => eventRemoveListener(eventType, listener) };
+        }
         const wrapper = createWrapper(eventType, listener);
 
         const onceWrapper = function (...args) {
@@ -121,7 +125,6 @@ export function createEventApi(perIframe) {
             return wrapper.apply(this, args);
         };
 
-        const wrapperMap = getOrCreateWrapperMap(listener);
         wrapperMap.set(eventType, onceWrapper);
         allRegistrations.push({ eventType, listener, wrapper: onceWrapper });
 

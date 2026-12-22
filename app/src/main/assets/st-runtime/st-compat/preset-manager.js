@@ -128,7 +128,7 @@ class PresetManager {
                         });
                     });
                 }
-                const bridge = window.RikkaTavernBridge;
+                const bridge = window.RikkaBridge;
                 if (bridge && typeof bridge.saveTavernPreset === "function") {
                     bridge.saveTavernPreset(String(name), JSON.stringify(payload));
                 }

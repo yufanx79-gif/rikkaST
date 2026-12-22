@@ -172,6 +172,9 @@ internal fun convertUnhandledDrawTagsToHtml(text: String): String {
  * 若当前文本不包含任何扩展多媒体/协议标签且未注入测试 evaluator，则无需跨线程等待 WebView IPC 往返，
  * 直接在 Kotlin 侧同步执行 `RegexScriptEngine`（耗时 < 2ms），彻底消除「正在应用显示正则与预设排版规则…」长等待！
  */
+private val IMG_TAG_BOUNDARY_RE = Regex("""<img\b""", RegexOption.IGNORE_CASE)
+private val AMBIENCE_TAG_BOUNDARY_RE = Regex("""<ambience\b""", RegexOption.IGNORE_CASE)
+
 internal fun shouldInvokeWebViewMessageFormatter(rawText: String): Boolean {
     if (!TavernRuntimeManager.hasMessageFormatterHooks) return false
     if (TavernRuntimeManager.customMessageFormatterEvaluator != null) return true
@@ -179,8 +182,10 @@ internal fun shouldInvokeWebViewMessageFormatter(rawText: String): Boolean {
     if (rawText.contains("<tts", ignoreCase = true) ||
         rawText.contains("</tts>", ignoreCase = true) ||
         rawText.contains("<pic", ignoreCase = true) ||
+        IMG_TAG_BOUNDARY_RE.containsMatchIn(rawText) ||
         rawText.contains("<bgm", ignoreCase = true) ||
         rawText.contains("<sfx", ignoreCase = true) ||
+        AMBIENCE_TAG_BOUNDARY_RE.containsMatchIn(rawText) ||
         rawText.contains("<phone", ignoreCase = true) ||
         rawText.contains("[出图]") ||
         rawText.contains("[/出图]") ||
@@ -666,7 +671,7 @@ internal fun computeStRegexedText(
     val isUserMsg = (placement == 1)
     val invokeFormatter = shouldInvokeWebViewMessageFormatter(text)
     val beforeRegexText = if (invokeFormatter) {
-        TavernRuntimeManager.runMessageFormatterStageBlocking("beforeRegex", text, charName, isUserMsg)
+        TavernRuntimeManager.runMessageFormatterStageBlocking("beforeRegex", text, charName, isUserMsg, depth = depth)
     } else {
         text
     }
@@ -681,7 +686,7 @@ internal fun computeStRegexedText(
         substitute = sub,
     )
     val afterFormatter = if (invokeFormatter || shouldInvokeWebViewMessageFormatter(regexed)) {
-        TavernRuntimeManager.runMessageFormatterStageBlocking("afterRegex", regexed, charName, isUserMsg)
+        TavernRuntimeManager.runMessageFormatterStageBlocking("afterRegex", regexed, charName, isUserMsg, depth = depth)
     } else {
         regexed
     }
@@ -732,7 +737,7 @@ internal suspend fun computeStRegexedTextAsync(
     val isUserMsg = (placement == 1)
     val invokeFormatter = shouldInvokeWebViewMessageFormatter(cleanedText)
     val beforeRegexText = if (invokeFormatter) {
-        TavernRuntimeManager.runMessageFormatterStageAsync("beforeRegex", cleanedText, charName, isUserMsg)
+        TavernRuntimeManager.runMessageFormatterStageAsync("beforeRegex", cleanedText, charName, isUserMsg, depth = depth)
     } else {
         cleanedText
     }
@@ -747,7 +752,7 @@ internal suspend fun computeStRegexedTextAsync(
         substitute = sub,
     )
     val afterFormatter = if (invokeFormatter || shouldInvokeWebViewMessageFormatter(regexed)) {
-        TavernRuntimeManager.runMessageFormatterStageAsync("afterRegex", regexed, charName, isUserMsg)
+        TavernRuntimeManager.runMessageFormatterStageAsync("afterRegex", regexed, charName, isUserMsg, depth = depth)
     } else {
         regexed
     }

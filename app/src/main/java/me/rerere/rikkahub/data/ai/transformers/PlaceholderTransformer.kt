@@ -149,8 +149,11 @@ object DefaultPlaceholderProvider : PlaceholderProvider {
             it.lastRealMessage(MessageRole.USER)?.let(::textOf) ?: ""
         }
         placeholder("lastMessage", { Text(stringResource(R.string.placeholder_last_message)) }) {
-            it.messages.lastOrNull { msg -> !msg.isInjectedBlock() && msg.annotations.none { a -> a is UIMessageAnnotation.ExampleMessage } }
-                ?.let(::textOf) ?: ""
+            it.messages.lastOrNull { msg ->
+                !msg.isSynthetic && !msg.isInjectedBlock() && msg.annotations.none { a ->
+                    a is UIMessageAnnotation.ExampleMessage || a is UIMessageAnnotation.CharacterCardData
+                }
+            }?.let(::textOf) ?: ""
         }
         placeholder("firstMessage", { Text(stringResource(R.string.placeholder_first_message)) }) {
             it.assistant.tavernData?.firstMessage ?: ""

@@ -225,6 +225,7 @@
     // 导入中途失败或中断时保留快照供下次重启重试；旧桥环境优雅回退 consumePendingWebViewStorageSnapshot。
     root.__rikkaWebViewStorageRestorePromise = (async function () {
         try {
+            if (root.__RIKKA_EXT_SETTINGS_MODE__) return null;
             const bridge = root.RikkaBridge;
             if (!bridge) return null;
             const hasTwoPhase =

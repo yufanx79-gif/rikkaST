@@ -107,7 +107,9 @@ function normalizePrompt(raw, once) {
     }
     return {
         id,
-        position: raw.position === 'none' ? 'none' : 'in_chat',
+        position: (raw.position === 'none' || raw.position === 'in_prompt' || raw.position === 'before_prompt')
+            ? raw.position
+            : 'in_chat',
         depth: Number.isFinite(depthRaw) && depthRaw >= 0 ? Math.floor(depthRaw) : 0,
         role: (raw.role === 'user' || raw.role === 'assistant') ? raw.role : 'system',
         content: String(raw.content == null ? '' : raw.content),

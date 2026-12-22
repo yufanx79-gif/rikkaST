@@ -526,7 +526,7 @@ class ChatService(
                     presetMaxTokens = presetCfg.maxTokens,
                     presetPrompts = rawPreset?.get("prompts") as? kotlinx.serialization.json.JsonArray,
                     presetPromptOrder = rawPreset?.get("prompt_order") as? kotlinx.serialization.json.JsonArray,
-                    presetExtensions = (rawPreset?.get("extensions") as? kotlinx.serialization.json.JsonObject)?.get("SPreset") as? kotlinx.serialization.json.JsonObject,
+                    presetExtensions = rawPreset?.get("extensions") as? kotlinx.serialization.json.JsonObject,
                 )
             }.getOrElse { "{}" }
         }
@@ -2384,7 +2384,7 @@ class ChatService(
                     conversation.currentMessages.lastOrNull()?.let { last ->
                         last.role == MessageRole.ASSISTANT && last.getTools().any { it.canResumeExecution }
                     } == true,
-            ).onCompletion {
+            ).onCompletion { cause ->
                 // 取消前台服务与待刷新的流式节流任务；通知由 ChatNotificationManager 通过 AppEventBus 消费
                 initFgJob?.cancel()
                 fgJob?.cancel()
@@ -2409,20 +2409,35 @@ class ChatService(
                         saveConversation(conversationId, conversation)
                     }
 
-                    // 酒馆事件桥：AI 回复已完成 → 通知 JS 运行时（MVU/脚本解析 <UpdateVariable>）
+                    // 酒馆事件桥：仅在成功完成时派发消息接收/渲染事件，避免错误/中止/工具消息误触并对齐 ST generationType
                     if (TavernRuntimeManager.activeConversationId == conversationId.toString()) {
                         val tavernLast = updatedConversation.currentMessages.lastOrNull()
-                        if (tavernLast != null) {
-                            val evt = if (tavernLast.role == MessageRole.USER) "message_sent" else "message_received"
-                            val evtPayload = if (evt == "message_received") {
-                                "{\"args\":[${updatedConversation.currentMessages.lastIndex},\"normal\"]}"
-                            } else {
-                                "{\"args\":[${updatedConversation.currentMessages.lastIndex}]}"
+                        val stGenType = generationType.value
+                        val isImpersonate = generationType == GenerationType.IMPERSONATE
+                        if (cause == null && tavernLast != null && !isImpersonate) {
+                            when (tavernLast.role) {
+                                MessageRole.USER -> {
+                                    TavernRuntimeManager.fireEvent(
+                                        "message_sent",
+                                        "{\"args\":[${updatedConversation.currentMessages.lastIndex}]}",
+                                    )
+                                }
+                                MessageRole.ASSISTANT -> {
+                                    val msgIdx = updatedConversation.currentMessages.lastIndex
+                                    TavernRuntimeManager.fireEvent(
+                                        "message_received",
+                                        "{\"args\":[$msgIdx,\"$stGenType\"]}",
+                                    )
+                                    // [R7] ST 顺序 MESSAGE_RECEIVED → CHARACTER_MESSAGE_RENDERED → GENERATION_ENDED
+                                    TavernRuntimeManager.markCharacterMessageRendered(conversationId.toString(), msgIdx)
+                                    TavernRuntimeManager.fireEvent(
+                                        "character_message_rendered",
+                                        "{\"args\":[$msgIdx,\"$stGenType\"]}",
+                                    )
+                                }
+                                else -> Unit
                             }
-                            TavernRuntimeManager.fireEvent(evt, evtPayload)
                         }
-
-                        // [R7] ST 顺序 CHARACTER_MESSAGE_RENDERED → GENERATION_ENDED；排在 message_received 之后
                         fireTavernEvent(
                             conversationId,
                             TavernRuntimeManager.EVENT_GENERATION_ENDED,

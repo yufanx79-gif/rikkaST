@@ -120,8 +120,8 @@ fun mergeRegexScripts(
     // 两份都会保留 → 同一条正则在同一次消息里跑两遍（第二遍在折叠后的 HTML 上再命中，输出膨胀）。
     val snapshotGroups = HashSet<String>()
     for (script in scopedGlobal) {
-        val g = script.sourcePresetGroup
-        if (!g.isNullOrBlank()) snapshotGroups.add(g)
+        val g = script.sourcePresetGroup?.trim()
+        if (!g.isNullOrEmpty()) snapshotGroups.add(g)
     }
     val seenKeys = HashSet<String>(scopedGlobal.size + preset.size + cardList.size)
     return buildList(scopedGlobal.size + preset.size + cardList.size) {
@@ -132,7 +132,7 @@ fun mergeRegexScripts(
         }
         if (presetByGroup.isNotEmpty()) {
             for ((group, scripts) in presetByGroup) {
-                if (group in snapshotGroups) continue
+                if (group.trim() in snapshotGroups) continue
                 val tag = "preset:$group"
                 for (script in scripts) {
                     if (seenKeys.add(dedupKey(tag, script))) {
@@ -142,8 +142,8 @@ fun mergeRegexScripts(
             }
         } else {
             for (script in preset) {
-                val g = script.sourcePresetGroup
-                if (g != null && g in snapshotGroups) continue
+                val g = script.sourcePresetGroup?.trim()
+                if (!g.isNullOrEmpty() && g in snapshotGroups) continue
                 if (seenKeys.add(dedupKey("preset", script))) {
                     add(script)
                 }

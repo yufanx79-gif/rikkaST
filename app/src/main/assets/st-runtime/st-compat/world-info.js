@@ -121,14 +121,19 @@ export async function saveWorldInfo(name, data, immediately = false) {
     if (!name || !data || typeof data !== 'object') return false;
     try {
         const c = st();
+        let ok = false;
         if (typeof c.saveWorldInfo === 'function') {
-            return await c.saveWorldInfo(name, data, immediately);
-        }
-        if (typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.createOrReplaceLorebook === 'function') {
+            ok = Boolean(await c.saveWorldInfo(name, data, immediately));
+        } else if (typeof window !== 'undefined' && window.RikkaBridge && typeof window.RikkaBridge.createOrReplaceLorebook === 'function') {
             const entriesObj = (data.entries && typeof data.entries === 'object') ? data.entries : {};
             const entriesArr = Object.values(entriesObj).filter((e) => e && typeof e === 'object');
-            return Boolean(window.RikkaBridge.createOrReplaceLorebook(String(name), JSON.stringify(entriesArr)));
+            ok = Boolean(window.RikkaBridge.createOrReplaceLorebook(String(name), JSON.stringify(entriesArr)));
         }
+        if (ok && c && c.eventSource && typeof c.eventSource.emit === 'function') {
+            const evName = (c.event_types && c.event_types.WORLDINFO_UPDATED) || 'worldinfo_updated';
+            try { await c.eventSource.emit(evName, String(name), data); } catch (_evErr) { /* noop */ }
+        }
+        return ok;
     } catch (_e) { /* noop */ }
     return false;
 }

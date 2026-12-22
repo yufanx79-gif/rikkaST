@@ -31,7 +31,75 @@ object StSlashParser {
     /** 切分片段（含 `||` 标志）。 */
     data class Part(val text: String, val noPipeInject: Boolean)
 
-    /** 按 `|` 切分（引号/括号感知），返回非空片段（含 `||` 标志）。 */
+    /**
+     * Find the index right after the matching `%>` for an EJS block starting at `start` (`<%`).
+     * Respects JS single/double/template strings (with backslash escapes) and line or block comments.
+     * Returns `-1` when unclosed.
+     */
+    private fun findEjsEnd(s: String, start: Int): Int {
+        var i = start + 2
+        val n = s.length
+        var inSingle = false
+        var inDouble = false
+        var inTemplate = false
+        var inLineComment = false
+        var inBlockComment = false
+        while (i < n) {
+            val c = s[i]
+            val next = if (i + 1 < n) s[i + 1] else '\u0000'
+            when {
+                inLineComment -> {
+                    if (c == '\n') inLineComment = false
+                    i++
+                }
+                inBlockComment -> {
+                    if (c == '*' && next == '/') {
+                        inBlockComment = false
+                        i += 2
+                    } else {
+                        i++
+                    }
+                }
+                inSingle -> {
+                    if (c == '\\' && i + 1 < n) i += 2
+                    else {
+                        if (c == '\'') inSingle = false
+                        i++
+                    }
+                }
+                inDouble -> {
+                    if (c == '\\' && i + 1 < n) i += 2
+                    else {
+                        if (c == '"') inDouble = false
+                        i++
+                    }
+                }
+                inTemplate -> {
+                    if (c == '\\' && i + 1 < n) i += 2
+                    else {
+                        if (c == '`') inTemplate = false
+                        i++
+                    }
+                }
+                c == '%' && next == '>' -> return i + 2
+                c == '/' && next == '/' -> {
+                    inLineComment = true
+                    i += 2
+                }
+                c == '/' && next == '*' -> {
+                    inBlockComment = true
+                    i += 2
+                }
+                c == '\'' -> { inSingle = true; i++ }
+                c == '"' -> { inDouble = true; i++ }
+                c == '`' -> { inTemplate = true; i++ }
+                else -> i++
+            }
+        }
+        return -1
+    }
+
+    /** 按 `|` 切分（引号/括号/EJS感知），返回非空片段（含 `||` 标志）。 */
     fun splitParts(text: String): List<Part> {
         val out = mutableListOf<Part>()
         val sb = StringBuilder()
@@ -44,6 +112,18 @@ object StSlashParser {
         var i = 0
         while (i < text.length) {
             val c = text[i]
+            if (!inDouble && !inSingle && c == '<' && i + 1 < text.length && text[i + 1] == '%') {
+                val endIdx = findEjsEnd(text, i)
+                if (endIdx != -1) {
+                    sb.append(text, i, endIdx)
+                    i = endIdx
+                    continue
+                }
+                // Unclosed `<%`: treat literally so broken text doesn't swallow the rest of a pipeline
+                sb.append("<%")
+                i += 2
+                continue
+            }
             // 转义字符：反斜杠后接引号或竖线时跳过（原样保留）
             if (c == '\\' && i + 1 < text.length &&
                 (text[i + 1] == '"' || text[i + 1] == '\'' || text[i + 1] == '|')
@@ -118,6 +198,18 @@ object StSlashParser {
         while (i < n) {
             while (i < n && args[i].isWhitespace()) i++
             if (i >= n) break
+            if (i + 1 < n && args[i] == '<' && args[i + 1] == '%') {
+                val endIdx = findEjsEnd(args, i)
+                if (endIdx != -1) {
+                    rest.append(args, i, endIdx)
+                    if (endIdx < n && args[endIdx].isWhitespace()) rest.append(' ')
+                    i = endIdx
+                    continue
+                }
+                // Unclosed `<%`: consume remaining tail literally so assignments inside aren't stripped
+                rest.append(args, i, n)
+                break
+            }
             if (i + 1 < n && args[i] == '{' && (args[i + 1] == ':' || args[i + 1] == '|')) {
                 val span = StClosureSyntax.findClosureSpan(args, i)
                 if (span != null && span.first == i) {
@@ -136,7 +228,8 @@ object StSlashParser {
                 i = next
             } else {
                 // 非命名参数（普通 token）落入其余文本
-                rest.append(args, start, i).append(' ')
+                rest.append(args, start, i)
+                if (i < n && args[i].isWhitespace()) rest.append(' ')
             }
         }
         return named to rest.toString().trim()
@@ -156,18 +249,35 @@ object StSlashParser {
 
     /**
      * 裸值读取：
-     * - 带引号 → 读到配对引号（支持 \\ 转义）；
+     * - 带引号 → 读到配对引号（支持 \\ 转义及内部 `<% ... %>`）；
+     * - EJS 块 `<% ... %>` → 按 JS 词法读到配对 `%>`；
      * - 闭包字面量 `{: ... :}` / `{| ... |}` → 按栈式配对读完整段闭包；
      * - 方括号数组 `[...]` → 忽略内部引号与空白，按括号深度读到配对 `]`（如 `labels=["Option A", "Option B"]`）；
      * - 否则读到空白。
      */
     private fun readValue(args: String, from: Int): Pair<String, Int> {
         var i = from
+        if (i + 1 < args.length && args[i] == '<' && args[i + 1] == '%') {
+            val endIdx = findEjsEnd(args, i)
+            return if (endIdx != -1) {
+                args.substring(i, endIdx) to endIdx
+            } else {
+                args.substring(i) to args.length
+            }
+        }
         if (i < args.length && (args[i] == '"' || args[i] == '\'')) {
             val quote = args[i]
             val sb = StringBuilder()
             i++
             while (i < args.length && args[i] != quote) {
+                if (args[i] == '<' && i + 1 < args.length && args[i + 1] == '%') {
+                    val endIdx = findEjsEnd(args, i)
+                    if (endIdx != -1) {
+                        sb.append(args, i, endIdx)
+                        i = endIdx
+                        continue
+                    }
+                }
                 if (args[i] == '\\' && i + 1 < args.length) {
                     sb.append(args[i + 1])
                     i += 2
@@ -176,7 +286,7 @@ object StSlashParser {
                     i++
                 }
             }
-            if (i < args.length) i++ // 跳过闭合引号
+            if (i < args.length) i++ // 跳过收尾引号
             return sb.toString() to i
         }
         if (i + 1 < args.length && args[i] == '{' && (args[i + 1] == ':' || args[i + 1] == '|')) {
