@@ -135,6 +135,9 @@ class RikkaHubApp : Application() {
         // sync upload files to DB
         syncManagedFiles()
 
+        // 清理回不去的新会话留下的输入草稿
+        pruneChatDrafts()
+
         // 修复「指向别的包名」的绝对路径（旧版本恢复官方备份后头像/背景/附件会全部空白）。
         // 幂等：路径已是本机包名、或目标文件不存在时都不动。
         healBackupPaths()
@@ -299,6 +302,19 @@ class RikkaHubApp : Application() {
                 get<FilesManager>().syncFolder()
             }.onFailure {
                 Log.e(TAG, "syncManagedFiles failed", it)
+            }
+        }
+    }
+
+    private fun pruneChatDrafts() {
+        get<AppScope>().launch(Dispatchers.IO) {
+            runCatching {
+                val conversationRepo = get<me.rerere.rikkahub.data.repository.ConversationRepository>()
+                get<me.rerere.rikkahub.data.files.ChatDraftStore>().pruneUnsaved {
+                    conversationRepo.existsConversationById(it)
+                }
+            }.onFailure {
+                Log.e(TAG, "pruneChatDrafts failed", it)
             }
         }
     }

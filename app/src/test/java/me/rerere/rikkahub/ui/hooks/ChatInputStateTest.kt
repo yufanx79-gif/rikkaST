@@ -77,4 +77,39 @@ class ChatInputStateTest {
 
         assertNull(state.editingReasoning)
     }
+
+    @Test
+    fun `exitEditing keeps new text and added attachments while dropping original attachments`() {
+        val originalImage = UIMessagePart.Image("file:///original.png")
+        val addedImage = UIMessagePart.Image("file:///added.png")
+        val state = editing(listOf(UIMessagePart.Text("old"), originalImage))
+
+        state.setMessageText("new draft")
+        state.messageContent = state.messageContent + addedImage
+        state.exitEditing()
+
+        assertNull(state.editingMessage)
+        assertNull(state.editingReasoning)
+        assertEquals("new draft", state.textContent.text.toString())
+        assertEquals(listOf(addedImage), state.messageContent)
+        assertEquals(true, state.shouldDeleteFileOnRemove(addedImage))
+        assertEquals(false, state.toDraft().editingMessageId != null)
+    }
+
+    @Test
+    fun `toDraft and restoreDraft preserve text attachments and editable reasoning`() {
+        val reasoning = UIMessagePart.Reasoning("thought")
+        val state = editing(listOf(reasoning, UIMessagePart.Text("answer")))
+        val id = state.editingMessage
+        state.editingReasoning!!.setTextAndPlaceCursorAtEnd("edited thought")
+        state.setMessageText("edited answer")
+
+        val draft = state.toDraft()
+        val restored = ChatInputState().apply { restoreDraft(draft) }
+
+        assertEquals(id, restored.editingMessage)
+        assertEquals("edited answer", restored.textContent.text.toString())
+        assertEquals("edited thought", restored.editingReasoning?.text?.toString())
+        assertEquals(draft, restored.toDraft())
+    }
 }

@@ -183,7 +183,6 @@ fun ChatPage(
             parametersOf(id.toString())
         }
     )
-    val filesManager: FilesManager = koinInject()
     // [v248] ST 翻译扩展的落点（TavernRuntimeManager.textTranslator）需要它。
     // 单例，与 ChatService 内部用的是同一个实例，不产生第二份状态。
     val translationHandler: me.rerere.rikkahub.data.ai.TranslationHandler = koinInject()
@@ -759,32 +758,9 @@ fun ChatPage(
 
     val inputState = vm.inputState
 
-    // 初始化输入状态（处理传入的 files 和 text 参数）
+    // 处理传入的 files 和 text 参数，和草稿的先后由 VM 决定
     LaunchedEffect(files, text) {
-        if (files.isNotEmpty()) {
-            val localFiles = filesManager.createChatFilesByContents(files)
-            val contentTypes = files.mapNotNull { file ->
-                filesManager.getFileMimeType(file)
-            }
-            val parts = buildList {
-                localFiles.forEachIndexed { index, file ->
-                    val type = contentTypes.getOrNull(index)
-                    if (type?.startsWith("image/") == true) {
-                        add(UIMessagePart.Image(url = file.toString()))
-                    } else if (type?.startsWith("video/") == true) {
-                        add(UIMessagePart.Video(url = file.toString()))
-                    } else if (type?.startsWith("audio/") == true) {
-                        add(UIMessagePart.Audio(url = file.toString()))
-                    }
-                }
-            }
-            inputState.messageContent = parts
-        }
-        text?.base64Decode()?.let { decodedText ->
-            if (decodedText.isNotEmpty()) {
-                inputState.setMessageText(decodedText)
-            }
-        }
+        vm.applyIncomingContent(files, text?.base64Decode())
     }
 
     LaunchedEffect(nodeId, conversation.messageNodes.size) {
@@ -1924,7 +1900,7 @@ private fun ChatPageContent(
                     vm.saveConversationAsync()
                 },
                 onClickSuggestion = { suggestion ->
-                    inputState.editingMessage = null
+                    inputState.exitEditing()
                     inputState.setMessageText(suggestion)
                 },
                 onTranslate = { message, locale ->

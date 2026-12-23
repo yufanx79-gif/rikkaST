@@ -105,6 +105,7 @@ val appModule = module {
             knowledgeBaseTransformer = get(),
             folderRepository = get(),
             memoryConsolidationScheduler = get(),
+            draftStore = get(),
         )
     }
     single {

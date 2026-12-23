@@ -333,6 +333,7 @@ class ChatService(
     private val knowledgeBaseTransformer: KnowledgeBaseTransformer,
     private val folderRepository: FolderRepository,
     private val memoryConsolidationScheduler: MemoryConsolidationScheduler? = null,
+    private val draftStore: me.rerere.rikkahub.data.files.ChatDraftStore,
 ) {
     // workspace 系统提示注入 (依赖 workspaceRepository, 故在类内构造)
     private val workspaceReminderTransformer = WorkspaceReminderTransformer(workspaceRepository)
@@ -401,6 +402,14 @@ class ChatService(
     // 生成完成流
     private val _generationDoneFlow = MutableSharedFlow<Uuid>()
     val generationDoneFlow: SharedFlow<Uuid> = _generationDoneFlow.asSharedFlow()
+
+    // 会话被删除后发出，还开着这个会话的页面据此清空输入框（草稿和附件已经删掉了）
+    private val _conversationDeletedFlow = MutableSharedFlow<Uuid>(extraBufferCapacity = 16)
+    val conversationDeletedFlow: SharedFlow<Uuid> = _conversationDeletedFlow.asSharedFlow()
+
+    /** 会话是否已经落库；内存里没有这个会话时按已落库处理 */
+    fun isConversationPersisted(conversationId: Uuid): Boolean =
+        sessionManager.snapshot().firstOrNull { it.id == conversationId }?.existsInDatabase ?: true
 
     // 前台状态管理
     private val _isForeground = MutableStateFlow(false)
@@ -4068,6 +4077,8 @@ class ChatService(
             }
         }.onFailure { Log.w(TAG, "deleteConversation: cleanup tavern state failed", it) }
         sessionManager.removeIfIdle(session)
+        draftStore.discard(conversationId)
+        _conversationDeletedFlow.emit(conversationId)
     }
 
     suspend fun restoreConversation(conversation: Conversation) {

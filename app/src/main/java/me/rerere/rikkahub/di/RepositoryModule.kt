@@ -96,6 +96,10 @@ val repositoryModule = module {
     }
 
     single {
+        me.rerere.rikkahub.data.files.ChatDraftStore(get(), get())
+    }
+
+    single {
         SkillManager(get(), get())
     }
 
