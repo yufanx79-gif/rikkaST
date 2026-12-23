@@ -158,14 +158,14 @@ class RootfsPatcher {
     }
 
     private fun ensureTempDirs(linuxDir: File) {
+        // 必须带粘滞位: 所有人可写又没有粘滞位的 /tmp 会被视为不安全，Claude Code 等工具拒绝在里面建 socket
         listOf(
             File(linuxDir, "tmp"),
             File(linuxDir, "var/tmp"),
         ).forEach { dir ->
             dir.mkdirs()
-            dir.setReadable(true, false)
-            dir.setWritable(true, false)
-            dir.setExecutable(true, false)
+            // Rootfs 里可能是指向绝对路径的软链接，在宿主机上解析不到，失败时跳过
+            runCatching { Files.setAttribute(dir.toPath(), "unix:mode", TEMP_DIR_MODE) }
         }
     }
 
@@ -196,6 +196,8 @@ class RootfsPatcher {
 
     companion object {
         val DEFAULT_NAMESERVERS = listOf("1.1.1.1", "8.8.8.8")
+        /** 八进制 1777 */
+        private const val TEMP_DIR_MODE = 0b001_111_111_111
         private val LOOPBACK_NAMESERVERS = setOf("127.0.0.1", "127.0.0.53", "::1")
         private val ANDROID_GROUP_NAMES = mapOf(
             0 to "root",
