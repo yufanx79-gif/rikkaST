@@ -101,7 +101,7 @@ class ChatCompletionsAPI(
             .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
 
-        Log.i(TAG, "generateText: ${json.encodeToString(requestBody)}")
+        me.rerere.ai.util.logRequestBody(TAG, "generateText") { json.encodeToString(requestBody) }
 
         val response = client.newCall(request).await()
         if (!response.isSuccessful) {
@@ -159,7 +159,7 @@ class ChatCompletionsAPI(
             .configureSessionHeaders(providerSetting.baseUrl, params.sessionId)
             .build()
 
-        Log.i(TAG, "streamText: ${json.encodeToString(requestBody)}")
+        me.rerere.ai.util.logRequestBody(TAG, "streamText") { json.encodeToString(requestBody) }
 
         // just for debugging response body
         // println(client.newCall(request).await().body?.string())
@@ -181,7 +181,7 @@ class ChatCompletionsAPI(
                 type: String?,
                 data: String
             ) {
-                Log.d(TAG, "onEvent: $data")
+                me.rerere.ai.util.logResponseContent(TAG) { "onEvent: $data" }
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
                     sendChunks(result.chunks)
@@ -214,13 +214,13 @@ class ChatCompletionsAPI(
                             sendChunks(decoder.onClosed())
                             handledNonStreamSuccess = true
                         } else {
-                            println(bodyElement)
+                            me.rerere.ai.util.logResponseContent(TAG) { "onFailure: $bodyElement" }
                             exception = bodyElement.parseErrorDetail()
                             Log.i(TAG, "onFailure: $exception")
                         }
                     }
                 } catch (e: Throwable) {
-                    Log.w(TAG, "onFailure: failed to parse from $bodyRaw")
+                    me.rerere.ai.util.logResponseContent(TAG) { "onFailure: failed to parse from $bodyRaw" }
                     e.printStackTrace()
                     exception = e
                 } finally {

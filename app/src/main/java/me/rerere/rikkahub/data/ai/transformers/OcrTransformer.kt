@@ -156,7 +156,7 @@ object OcrTransformer : InputMessageTransformer, KoinComponent {
             ),
         )
         val content = result.message.toText().ifBlank { "[ERROR, OCR failed]" }
-        Log.i(TAG, "performOcr: $content")
+        Log.i(TAG, "performOcr: ${content.length} chars")
         val ocrResult = """
             <image_file_ocr>
                $content

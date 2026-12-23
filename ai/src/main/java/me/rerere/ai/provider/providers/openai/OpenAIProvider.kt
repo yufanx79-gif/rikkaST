@@ -208,7 +208,7 @@ class OpenAIProvider(
                 .mergeCustomBody(params.customBody)
         )
 
-        Log.i(TAG, "generateImage: $requestBody")
+        me.rerere.ai.util.logRequestBody(TAG, "generateImage") { requestBody.toString() }
 
         val request = Request.Builder()
             .url("${providerSetting.baseUrl}/images/generations")

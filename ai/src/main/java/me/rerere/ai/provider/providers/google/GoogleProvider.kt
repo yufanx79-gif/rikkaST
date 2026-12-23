@@ -149,26 +149,32 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
             val response = client.newCall(request).await()
             if (response.isSuccessful) {
                 val body = response.body?.string() ?: error("empty body")
-                Log.d(TAG, "listModels: $body")
+                me.rerere.ai.util.logResponseContent(TAG) { "listModels: $body" }
                 val bodyObject = json.parseToJsonElement(body).jsonObject
                 val models = bodyObject["models"]?.jsonArray ?: return@withContext emptyList()
 
                 models.mapNotNull {
                     val modelObject = it.jsonObject
 
-                    // 忽略非chat/embedding模型
+                    // 部分兼容接口不返回 supportedGenerationMethods 或 name，缺字段直接跳过避免 NPE
                     val supportedGenerationMethods =
-                        modelObject["supportedGenerationMethods"]!!.jsonArray
-                            .map { method -> method.jsonPrimitive.content }
+                        modelObject["supportedGenerationMethods"]?.jsonArray
+                            ?.mapNotNull { method -> method.jsonPrimitiveOrNull?.contentOrNull }
+                            ?: return@mapNotNull null
                     if ("generateContent" !in supportedGenerationMethods && "embedContent" !in supportedGenerationMethods) {
                         return@mapNotNull null
                     }
 
+                    val name = modelObject["name"]?.jsonPrimitiveOrNull?.contentOrNull
+                        ?.substringAfter("/")
+                        ?.takeIf { id -> id.isNotBlank() }
+                        ?: return@mapNotNull null
+
                     Model(
-                        modelId = modelObject["name"]!!.jsonPrimitive.content.substringAfter("/"),
+                        modelId = name,
                         displayName = modelObject["displayName"]?.jsonPrimitiveOrNull?.contentOrNull
-                            ?.takeIf { it.isNotBlank() }
-                            ?: modelObject["name"]!!.jsonPrimitive.content.substringAfter("/"),
+                            ?.takeIf { label -> label.isNotBlank() }
+                            ?: name,
                         type = if ("generateContent" in supportedGenerationMethods) ModelType.CHAT else ModelType.EMBEDDING,
                     )
                 }
@@ -268,7 +274,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 .build()
         )
 
-        Log.i(TAG, "streamText: ${json.encodeToString(requestBody)}")
+        me.rerere.ai.util.logRequestBody(TAG, "streamText") { json.encodeToString(requestBody) }
 
         val responseId = Uuid.random().toString()
         val decoder = GoogleStreamDecoder(responseId, params.model.modelId)
@@ -288,7 +294,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 type: String?,
                 data: String
             ) {
-                Log.i(TAG, "onEvent: $data")
+                me.rerere.ai.util.logResponseContent(TAG) { "onEvent: $data" }
 
                 try {
                     val result = decoder.accept(SseEvent(id = id, event = type, data = data))
@@ -327,7 +333,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                                 sendChunks(decoder.onClosed())
                                 handledNonStreamSuccess = true
                             } else {
-                                println(bodyElement)
+                                me.rerere.ai.util.logResponseContent(TAG) { "onFailure: $bodyElement" }
                                 if (bodyElement is JsonObject) {
                                     exception = Exception(
                                         bodyElement["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
@@ -562,7 +568,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
         val parts = parseMessageParts(content["parts"]?.jsonArray)
 
         val groundingMetadata = message["groundingMetadata"]?.jsonObject
-        Log.i(TAG, "parseMessage: $groundingMetadata")
+        me.rerere.ai.util.logResponseContent(TAG) { "parseMessage: $groundingMetadata" }
         val annotations = parseSearchGroundingMetadata(groundingMetadata)
 
         return UIMessage(
@@ -584,7 +590,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 url = uri
             )
         }
-        Log.i(TAG, "parseSearchGroundingMetadata: $chunks")
+        me.rerere.ai.util.logResponseContent(TAG) { "parseSearchGroundingMetadata: $chunks" }
         return chunks
     }
 
