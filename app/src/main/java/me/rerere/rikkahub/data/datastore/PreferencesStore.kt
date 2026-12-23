@@ -1284,6 +1284,18 @@ enum class ResourceFetchMode {
     VPN,
 }
 
+/** 发送消息后聊天列表的滚动方式；见 [DisplaySetting.chatScrollMode]。 */
+@Serializable
+enum class ChatScrollMode {
+    /** 滚到底部并跟随回复输出（默认，与既有行为一致，继续受 [DisplaySetting.enableAutoScroll] 控制）。 */
+    @SerialName("follow_reply")
+    FOLLOW_REPLY,
+
+    /** 用户消息停在顶部，回复在下方展开不跟随滚动。 */
+    @SerialName("pin_message")
+    PIN_MESSAGE,
+}
+
 /** 页面转场动效档位；见 [DisplaySetting.transitMotion]。 */
 @Serializable
 enum class TransitMotion {
@@ -1326,6 +1338,7 @@ data class DisplaySetting(
     val pasteLongTextThreshold: Int = 1000,
     val sendOnEnter: Boolean = false,
     val enableAutoScroll: Boolean = true,
+    val chatScrollMode: ChatScrollMode = ChatScrollMode.FOLLOW_REPLY,
     val enableLatexRendering: Boolean = false,
     val enableRichTextEngine: Boolean = false,
     val enableBlurEffect: Boolean = true,

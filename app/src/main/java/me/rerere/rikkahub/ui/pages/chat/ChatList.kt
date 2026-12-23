@@ -153,6 +153,7 @@ fun ChatList(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
+    scrollAnchor: ChatScrollAnchorState? = null,
 ) {
     AnimatedContent(
         targetState = previewMode,
@@ -201,6 +202,7 @@ fun ChatList(
                 onToolAnswer = onToolAnswer,
                 onToggleFavorite = onToggleFavorite,
                 onConversationSystemPromptChange = onConversationSystemPromptChange,
+                scrollAnchor = scrollAnchor,
             )
         }
     }
@@ -283,6 +285,7 @@ private fun ChatListNormal(
     onToolAnswer: ((toolCallId: String, answer: String) -> Unit)? = null,
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
+    scrollAnchor: ChatScrollAnchorState? = null,
 ) {
     val scope = rememberCoroutineScope()
     val loadingState by rememberUpdatedState(loading)
@@ -386,8 +389,18 @@ private fun ChatListNormal(
     var selecting by remember { mutableStateOf(false) }
     var showExportSheet by remember { mutableStateOf(false) }
 
+    val pinMode = scrollAnchor != null && !scrollAnchor.followReply
+    val lastNodeMinHeight = scrollAnchor?.rememberLastNodeMinHeight(
+        listState = state,
+        nodes = conversation.messageNodes,
+        bottomKey = ScrollBottomKey,
+    )
+
     // 自动跟随键盘滚动
-    ImeLazyListAutoScroller(lazyListState = state)
+    ImeLazyListAutoScroller(
+        lazyListState = state,
+        allowScroll = { delta -> scrollAnchor?.allowsImeScroll(delta) ?: true },
+    )
 
     val assistant = remember(
         settings.assistants,
@@ -443,7 +456,7 @@ private fun ChatListNormal(
                 }
             } ?: 0
         }
-        if (settings.displaySetting.enableAutoScroll) {
+        if (settings.displaySetting.enableAutoScroll && !pinMode) {
             LaunchedEffect(conversationUpdated.messageNodes.size, streamingTailSignature) {
                 userDisengagedFollow = ChatAutoScrollPolicy.resolveDisengagedAfterStateCheck(
                     wasDisengaged = userDisengagedFollow,
@@ -509,69 +522,100 @@ private fun ChatListNormal(
                 key = { index, item -> item.id },
                 contentType = { _, item -> item.currentMessage.role.name },
             ) { index, node ->
-                Column {
-                    ListSelectableItem(
-                        key = node.id,
-                        onSelectChange = {
-                            if (!selectedItems.contains(node.id)) {
-                                selectedItems.add(node.id)
-                            } else {
-                                selectedItems.remove(node.id)
-                            }
-                        },
-                        selectedKeys = selectedItems,
-                        enabled = selecting,
+                val isLast = index == lastMessageIndex
+                val isAnchor = pinMode && node.id == scrollAnchor.nodeId
+                val columnModifier = if (pinMode && isLast && lastNodeMinHeight != null) {
+                    Modifier.chatAnchorMinHeight(lastNodeMinHeight)
+                } else {
+                    Modifier
+                }
+                Column(modifier = columnModifier) {
+                    Box(
+                        modifier = if (isAnchor) Modifier.chatAnchorMessage(scrollAnchor) else Modifier,
                     ) {
-                        ChatMessage(
-                            node = node,
-                            model = node.currentMessage.modelId?.let(modelById::get)
-                                ?: node.currentMessage.snapshotModel(),
-                            assistant = assistant,
-                            extraModeInjectionIds = conversation.modeInjectionIds,
-                            loading = loading && index == lastMessageIndex,
-                            onRegenerate = {
-                                onRegenerate(node.currentMessage)
-                            },
-                            onImpersonate = onImpersonate?.let { callback -> { callback(node.currentMessage) } },
-                            onEdit = {
-                                onEdit(node.currentMessage)
-                            },
-                            onFork = {
-                                onForkMessage(node.currentMessage)
-                            },
-                            onDelete = {
-                                onDelete(node.currentMessage)
-                            },
-                            onDeleteSwipe = onDeleteSwipe?.let { callback -> { callback(node) } },
-                            onCreateCheckpoint = onCreateCheckpointMessage?.let { callback -> { callback(node.currentMessage) } },
-                            onToggleHidden = onToggleHidden?.let { callback -> { callback(node) } },
-                            onShare = {
-                                selecting = true
-                                selectedItems.clear()
-                                val currentNodes = conversationUpdated.messageNodes
-                                val idx = currentNodes.indexOfFirst { it.id == node.id }
-                                if (idx >= 0) {
-                                    selectedItems.addAll(currentNodes.subList(0, idx + 1).map { it.id })
+                        ListSelectableItem(
+                            key = node.id,
+                            onSelectChange = {
+                                if (!selectedItems.contains(node.id)) {
+                                    selectedItems.add(node.id)
+                                } else {
+                                    selectedItems.remove(node.id)
                                 }
                             },
-                            onUpdate = {
-                                onUpdateMessage(it)
-                            },
-                            isFavorite = node.isFavorite,
-                            onToggleFavorite = {
-                                onToggleFavorite?.invoke(node)
-                            },
-                            onTranslate = onTranslate,
-                            onClearTranslation = onClearTranslation,
-                            onToolApproval = onToolApproval,
-                            onToolAnswer = onToolAnswer,
-                            lastMessage = index == lastMessageIndex,
-                            isHistoricalFloor = !me.rerere.rikkahub.ui.components.message.PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(
-                                assistantRecencyRanks.getOrElse(index) { -1 },
-                            ),
-                            messageDepth = (lastMessageIndex - index).coerceAtLeast(0),
-                            messageIndex = index,
-                        )
+                            selectedKeys = selectedItems,
+                            enabled = selecting,
+                        ) {
+                            ChatMessage(
+                                node = node,
+                                model = node.currentMessage.modelId?.let(modelById::get)
+                                    ?: node.currentMessage.snapshotModel(),
+                                assistant = assistant,
+                                extraModeInjectionIds = conversation.modeInjectionIds,
+                                loading = loading && isLast,
+                                onRegenerate = {
+                                    onRegenerate(node.currentMessage)
+                                },
+                                onImpersonate = onImpersonate?.let { callback -> { callback(node.currentMessage) } },
+                                onEdit = {
+                                    onEdit(node.currentMessage)
+                                },
+                                onFork = {
+                                    onForkMessage(node.currentMessage)
+                                },
+                                onDelete = {
+                                    onDelete(node.currentMessage)
+                                },
+                                onDeleteSwipe = onDeleteSwipe?.let { callback -> { callback(node) } },
+                                onCreateCheckpoint = onCreateCheckpointMessage?.let { callback -> { callback(node.currentMessage) } },
+                                onToggleHidden = onToggleHidden?.let { callback -> { callback(node) } },
+                                onShare = {
+                                    selecting = true
+                                    selectedItems.clear()
+                                    val currentNodes = conversationUpdated.messageNodes
+                                    val idx = currentNodes.indexOfFirst { it.id == node.id }
+                                    if (idx >= 0) {
+                                        selectedItems.addAll(currentNodes.subList(0, idx + 1).map { it.id })
+                                    }
+                                },
+                                onUpdate = {
+                                    onUpdateMessage(it)
+                                },
+                                isFavorite = node.isFavorite,
+                                onToggleFavorite = {
+                                    onToggleFavorite?.invoke(node)
+                                },
+                                onTranslate = onTranslate,
+                                onClearTranslation = onClearTranslation,
+                                onToolApproval = onToolApproval,
+                                onToolAnswer = onToolAnswer,
+                                lastMessage = isLast,
+                                isHistoricalFloor = !me.rerere.rikkahub.ui.components.message.PanelKeepAlivePolicy.isWithinAssistantKeepAliveWindow(
+                                    assistantRecencyRanks.getOrElse(index) { -1 },
+                                ),
+                                messageDepth = (lastMessageIndex - index).coerceAtLeast(0),
+                                messageIndex = index,
+                            )
+                        }
+                    }
+                    if (pinMode && loading && isLast) {
+                        Row(
+                            modifier = Modifier.padding(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            ContainedLoadingIndicator(
+                                modifier = Modifier.size(28.dp)
+                            )
+                            AnimatedVisibility(
+                                visible = processingStatus != null,
+                            ) {
+                                Text(
+                                    text = processingStatus ?: "",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -585,7 +629,7 @@ private fun ChatListNormal(
                 }
             }
 
-            if (loading) {
+            if (loading && (!pinMode || conversation.messageNodes.isEmpty())) {
                 item(LoadingIndicatorKey) {
                     Row(
                         modifier = Modifier.padding(8.dp),

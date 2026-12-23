@@ -8,6 +8,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -28,6 +31,7 @@ import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.BlurStrength
 import me.rerere.rikkahub.data.datastore.BlurStyle
 import me.rerere.rikkahub.data.datastore.BackgroundEffectType
+import me.rerere.rikkahub.data.datastore.ChatScrollMode
 import me.rerere.rikkahub.data.datastore.DisplaySetting
 import me.rerere.rikkahub.data.datastore.MessageBubbleStyle
 import me.rerere.rikkahub.data.datastore.MessageStyleSetting
@@ -170,17 +174,48 @@ fun SettingPreferencesGeneralPage(vm: SettingVM = koinViewModel()) {
                         )
                     }
                     item(
-                        headlineContent = { Text(stringResource(R.string.setting_display_page_enable_auto_scroll_title)) },
-                        supportingContent = { Text(stringResource(R.string.setting_display_page_enable_auto_scroll_desc)) },
-                        trailingContent = {
-                            Switch(
-                                checked = displaySetting.enableAutoScroll,
-                                onCheckedChange = {
-                                    updateDisplaySetting(displaySetting.copy(enableAutoScroll = it))
+                        headlineContent = { Text(stringResource(R.string.setting_display_page_chat_scroll_mode_title)) },
+                        supportingContent = {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Text(stringResource(R.string.setting_display_page_chat_scroll_mode_desc))
+                                SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                                    ChatScrollMode.entries.forEachIndexed { index, mode ->
+                                        SegmentedButton(
+                                            selected = displaySetting.chatScrollMode == mode,
+                                            onClick = {
+                                                updateDisplaySetting(displaySetting.copy(chatScrollMode = mode))
+                                            },
+                                            shape = SegmentedButtonDefaults.itemShape(
+                                                index = index,
+                                                count = ChatScrollMode.entries.size,
+                                            ),
+                                        ) {
+                                            Text(
+                                                when (mode) {
+                                                    ChatScrollMode.FOLLOW_REPLY -> stringResource(R.string.setting_display_page_chat_scroll_mode_follow)
+                                                    ChatScrollMode.PIN_MESSAGE -> stringResource(R.string.setting_display_page_chat_scroll_mode_pin)
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
-                            )
+                            }
                         },
                     )
+                    if (displaySetting.chatScrollMode == ChatScrollMode.FOLLOW_REPLY) {
+                        item(
+                            headlineContent = { Text(stringResource(R.string.setting_display_page_enable_auto_scroll_title)) },
+                            supportingContent = { Text(stringResource(R.string.setting_display_page_enable_auto_scroll_desc)) },
+                            trailingContent = {
+                                Switch(
+                                    checked = displaySetting.enableAutoScroll,
+                                    onCheckedChange = {
+                                        updateDisplaySetting(displaySetting.copy(enableAutoScroll = it))
+                                    }
+                                )
+                            },
+                        )
+                    }
                     item(
                         headlineContent = { Text("DeepSeek缓存优化") },
                         supportingContent = { Text("动态上下文（日期/记忆）移至请求末尾，最大化前缀缓存命中率（省钱）；关闭则恢复旧行为") },

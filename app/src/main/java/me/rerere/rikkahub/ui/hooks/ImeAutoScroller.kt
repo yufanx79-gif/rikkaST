@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalDensity
 @Composable
 fun ImeLazyListAutoScroller(
     lazyListState: LazyListState,
+    allowScroll: (Int) -> Boolean = { true },
 ) {
     val ime = WindowInsets.ime
     val localDensity = LocalDensity.current
@@ -30,7 +31,7 @@ fun ImeLazyListAutoScroller(
             // 软键盘收起（如点击发送后 keyboardController.hide()）时清零高度，绝不反向抢占 scroll MutatorMutex，
             // 防止在长消息中间点击发送时与 requestScrollToItem 发生滚动锁争用导致卡顿或吞滚动。
             val delta = keyboardHeight - previousHeight
-            if (keyboardHeight > 0 && delta > 0 && !lazyListState.isScrollInProgress && lazyListState.canScrollForward) {
+            if (keyboardHeight > 0 && delta > 0 && allowScroll(delta) && !lazyListState.isScrollInProgress && lazyListState.canScrollForward) {
                 runCatching {
                     lazyListState.scrollBy(delta.toFloat())
                 }

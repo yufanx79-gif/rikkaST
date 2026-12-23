@@ -204,6 +204,12 @@ fun ChatPage(
 
     // 酒馆运行时：注册当前会话上下文（变量 / MVU / 脚本宿主）
     val chatListState = rememberLazyListState()
+    val chatScrollMode = setting.displaySetting.chatScrollMode
+    val scrollAnchor = remember(id, chatScrollMode) {
+        ChatScrollAnchorState(
+            followReply = chatScrollMode == me.rerere.rikkahub.data.datastore.ChatScrollMode.FOLLOW_REPLY,
+        )
+    }
     val scrollToBottomRequestId = vm.scrollToBottomRequestId
     LaunchedEffect(scrollToBottomRequestId) {
         if (scrollToBottomRequestId > 0) {
@@ -590,14 +596,20 @@ fun ChatPage(
                 conversationId = tavernLatestConversation.value.id.toString(),
                 detail = "source=panel_sendUserMessage textLen=${text.length}",
             )
-            val shouldScroll = ChatAutoScrollPolicy.shouldAutoScrollOnSend(
+            val shouldScroll = scrollAnchor.followReply && ChatAutoScrollPolicy.shouldAutoScrollOnSend(
                 vm.latestSettingsSnapshot().displaySetting.enableAutoScroll
             )
+            if (!scrollAnchor.followReply) {
+                scrollAnchor.anchorNextUserMessage(vm.conversation.value.messageNodes)
+            }
             val sent = vm.handleMessageSend(
                 content = listOf(UIMessagePart.Text(text)),
                 answer = answer,
                 onPersisted = { persisted ->
                     onPersisted(persisted)
+                    if (!persisted && !scrollAnchor.followReply) {
+                        scrollAnchor.cancelPendingAnchor()
+                    }
                     if (persisted && shouldScroll) {
                         val targetIdx = vm.conversation.value.messageNodes.lastIndex.coerceAtLeast(0)
                         TavernRuntimeManager.recordSendDiagnostic(
@@ -609,7 +621,10 @@ fun ChatPage(
                     }
                 },
             )
-            if (!sent) onPersisted(false)
+            if (!sent) {
+                if (!scrollAnchor.followReply) scrollAnchor.cancelPendingAnchor()
+                onPersisted(false)
+            }
             sent
         }
         TavernRuntimeManager.assistantMessageInserter = { text ->
@@ -851,6 +866,7 @@ fun ChatPage(
                     navController = navController,
                     vm = vm,
                     chatListState = chatListState,
+                    scrollAnchor = scrollAnchor,
                     enableWebSearch = enableWebSearch,
                     currentChatModel = currentChatModel,
                     bigScreen = true,
@@ -885,6 +901,7 @@ fun ChatPage(
                     navController = navController,
                     vm = vm,
                     chatListState = chatListState,
+                    scrollAnchor = scrollAnchor,
                     enableWebSearch = enableWebSearch,
                     currentChatModel = currentChatModel,
                     bigScreen = false,
@@ -910,6 +927,7 @@ private fun ChatPageContent(
     navController: Navigator,
     vm: ChatVM,
     chatListState: LazyListState,
+    scrollAnchor: ChatScrollAnchorState,
     enableWebSearch: Boolean,
     currentChatModel: Model?,
     errors: List<ChatError>,
@@ -1463,9 +1481,12 @@ private fun ChatPageContent(
                             val draftSnapshot = contents
                             // 严格遵循用户的「自动滚动到底部」开关：
                             // 开启时无论当前在几楼发送都直达最底部；关闭时正常收发但完全不滚动。
-                            val shouldAutoScroll = ChatAutoScrollPolicy.shouldAutoScrollOnSend(
+                            val shouldAutoScroll = scrollAnchor.followReply && ChatAutoScrollPolicy.shouldAutoScrollOnSend(
                                 vm.latestSettingsSnapshot().displaySetting.enableAutoScroll
                             )
+                            if (!scrollAnchor.followReply) {
+                                scrollAnchor.anchorNextUserMessage(vm.conversation.value.messageNodes)
+                            }
                             sendPending = true
                             val sent = vm.handleMessageSend(contents, onPersisted = { persisted ->
                                 sendPending = false
@@ -1485,6 +1506,9 @@ private fun ChatPageContent(
                                         vm.requestScrollToBottom()
                                     }
                                 } else {
+                                    if (!scrollAnchor.followReply) {
+                                        scrollAnchor.cancelPendingAnchor()
+                                    }
                                     // 失败时恢复草稿（仅当用户没有继续输入新内容）。
                                     if (inputState.getContents() == draftSnapshot || inputState.isEmpty()) {
                                         inputState.setContents(draftSnapshot)
@@ -1493,6 +1517,7 @@ private fun ChatPageContent(
                                 }
                             })
                             if (!sent) {
+                                if (!scrollAnchor.followReply) scrollAnchor.cancelPendingAnchor()
                                 sendPending = false
                                 toaster.show("发送失败，草稿已保留", type = ToastType.Error)
                             } else {
@@ -1733,19 +1758,26 @@ private fun ChatPageContent(
                             if (currentChatModel == null) {
                                 toaster.show(context.getString(R.string.slash_toast_no_model), type = ToastType.Error)
                             } else {
-                                val shouldScroll = ChatAutoScrollPolicy.shouldAutoScrollOnSend(
+                                val shouldScroll = scrollAnchor.followReply && ChatAutoScrollPolicy.shouldAutoScrollOnSend(
                                     vm.latestSettingsSnapshot().displaySetting.enableAutoScroll
                                 )
-                                vm.handleMessageSend(
+                                if (!scrollAnchor.followReply) {
+                                    scrollAnchor.anchorNextUserMessage(vm.conversation.value.messageNodes)
+                                }
+                                val sent = vm.handleMessageSend(
                                     listOf(UIMessagePart.Text(content)),
                                     onPersisted = { persisted ->
                                         if (persisted && shouldScroll) {
                                             vm.requestScrollToBottom()
                                         } else if (!persisted) {
+                                            if (!scrollAnchor.followReply) scrollAnchor.cancelPendingAnchor()
                                             toaster.show("发送失败，请重试", type = ToastType.Error)
                                         }
                                     },
                                 )
+                                if (!sent && !scrollAnchor.followReply) {
+                                    scrollAnchor.cancelPendingAnchor()
+                                }
                             }
                         }
                     },
@@ -1828,7 +1860,13 @@ private fun ChatPageContent(
                 errors = errors,
                 onDismissError = onDismissError,
                 onClearAllErrors = onClearAllErrors,
-                onRegenerate = { vm.regenerateAtMessage(it) },
+                onRegenerate = { msg ->
+                    if (!scrollAnchor.followReply) {
+                        scrollAnchor.anchorTurnOf(vm.conversation.value.messageNodes, msg.id)
+                    }
+                    vm.regenerateAtMessage(msg)
+                },
+                scrollAnchor = scrollAnchor,
                 onImpersonate = { msg ->
                     inputState.setMessageText(msg.toText())
                 },
