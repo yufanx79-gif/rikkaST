@@ -118,12 +118,12 @@ class DocumentImportParserTest {
     }
 
     @Test
-    fun `pdf parser needs native mupdf which is absent on plain jvm`() {
+    fun `pdf parser rejects malformed empty pdf on plain jvm without native library`() {
         val file = File.createTempFile("c2-pdf-", ".pdf")
         try {
             file.writeBytes("%PDF-1.4\n%fake\n".toByteArray(Charsets.US_ASCII))
             val outcome = runCatching { PdfParser.parserPdf(file) }
-            assertTrue("JVM 上 MuPDF native .so 应不可用（真机验证项）: $outcome", outcome.isFailure)
+            assertTrue("纯 Kotlin PDF 解析器应对无页面 PDF 返回失败: $outcome", outcome.isFailure)
         } finally {
             file.delete()
         }
