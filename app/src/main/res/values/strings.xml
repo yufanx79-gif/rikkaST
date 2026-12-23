@@ -653,6 +653,7 @@
   <string name="safe_mode_enter_app">Enter App</string>
   <string name="safe_mode_switch_assistant">Switch Assistant</string>
   <string name="safe_mode_title">Safe Mode</string>
+  <string name="safe_mode_report_hint">You can copy the error details below and report them to the developer.</string>
   <string name="search_ability_scrape">Scrape</string>
   <string name="search_ability_search">Search</string>
   <string name="search_detail_api_key">API Key</string>

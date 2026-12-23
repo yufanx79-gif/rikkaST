@@ -634,6 +634,7 @@
   <string name="safe_mode_description">应用上次启动时崩溃了。您可以切换到其他助手来解决此问题。</string>
   <string name="safe_mode_switch_assistant">切换助手</string>
   <string name="safe_mode_title">安全模式</string>
+  <string name="safe_mode_report_hint">可以复制下方的报错信息，报告给作者。</string>
   <string name="search_ability_scrape">抓取</string>
   <string name="search_ability_search">搜索</string>
   <string name="search_detail_api_key">API密钥</string>
