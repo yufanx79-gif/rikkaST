@@ -181,7 +181,7 @@ class ExampleUnitTest {
             RootfsPatchOptions(
                 nameservers = listOf("9.9.9.9", "8.8.8.8"),
                 hostname = "workspace-test",
-                groupIds = listOf(3003, 9997),
+                groupIds = setOf(3003, 9997),
             )
         )
 
