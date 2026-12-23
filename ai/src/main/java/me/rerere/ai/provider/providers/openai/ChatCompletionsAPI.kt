@@ -57,8 +57,9 @@ import me.rerere.ai.util.encodeBase64
 import me.rerere.ai.util.json
 import me.rerere.ai.util.mergeCustomBody
 import me.rerere.ai.util.mergeCustomHeaders
-import me.rerere.ai.util.parseErrorDetail
+import me.rerere.ai.util.sseFailure
 import me.rerere.ai.util.stringSafe
+import me.rerere.ai.util.toHttpException
 import me.rerere.common.http.await
 import me.rerere.common.http.jsonArrayOrNull
 import me.rerere.common.http.jsonObjectOrNull
@@ -105,7 +106,8 @@ class ChatCompletionsAPI(
 
         val response = client.newCall(request).await()
         if (!response.isSuccessful) {
-            throw Exception("Failed to get response: ${response.code} ${response.body?.string()}")
+            val body = response.body.string()
+            throw response.toHttpException(body, "Failed to get response: ${response.code} $body")
         }
 
         val bodyStr = response.body?.string() ?: ""
@@ -192,44 +194,29 @@ class ChatCompletionsAPI(
             }
 
             override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                var exception = t
-
                 t?.printStackTrace()
                 println("[onFailure] 发生错误: ${t?.javaClass?.name} ${t?.message} / $response")
 
-                val bodyRaw = response?.body?.stringSafe()
-                var handledNonStreamSuccess = false
-                try {
-                    if (!bodyRaw.isNullOrBlank()) {
-                        val bodyElement = Json.parseToJsonElement(bodyRaw)
-                        if (response?.isSuccessful == true &&
-                            bodyElement is JsonObject &&
-                            bodyElement["choices"] != null &&
-                            bodyElement["error"] == null
-                        ) {
-                            // 兼容抗截断等上游反代：对 stream=true 请求返回 200 OK + application/json 完整整包
-                            Log.i(TAG, "onFailure: received 200 JSON non-stream reply, decoding directly")
-                            val decoded = decoder.accept(SseEvent(id = null, event = null, data = bodyRaw))
-                            sendChunks(decoded.chunks)
-                            sendChunks(decoder.onClosed())
-                            handledNonStreamSuccess = true
-                        } else {
-                            me.rerere.ai.util.logResponseContent(TAG) { "onFailure: $bodyElement" }
-                            exception = bodyElement.parseErrorDetail()
-                            Log.i(TAG, "onFailure: $exception")
-                        }
-                    }
-                } catch (e: Throwable) {
-                    me.rerere.ai.util.logResponseContent(TAG) { "onFailure: failed to parse from $bodyRaw" }
-                    e.printStackTrace()
-                    exception = e
-                } finally {
-                    if (handledNonStreamSuccess) {
+                val bodyRaw = runCatching { response?.body?.stringSafe() }.getOrNull()
+                if (response?.isSuccessful == true && !bodyRaw.isNullOrBlank()) {
+                    val bodyElement = runCatching { Json.parseToJsonElement(bodyRaw) }.getOrNull()
+                    if (bodyElement is JsonObject &&
+                        bodyElement["choices"] != null &&
+                        bodyElement["error"] == null
+                    ) {
+                        // 兼容抗截断等上游反代：对 stream=true 请求返回 200 OK + application/json 完整整包
+                        Log.i(TAG, "onFailure: received 200 JSON non-stream reply, decoding directly")
+                        val decoded = decoder.accept(SseEvent(id = null, event = null, data = bodyRaw))
+                        sendChunks(decoded.chunks)
+                        sendChunks(decoder.onClosed())
                         close()
-                    } else {
-                        close(exception)
+                        return
                     }
                 }
+
+                val exception = sseFailure(t, response, bodyRaw)
+                me.rerere.ai.util.logResponseContent(TAG) { "onFailure: $exception" }
+                close(exception)
             }
 
             override fun onClosed(eventSource: EventSource) {
