@@ -260,11 +260,6 @@ dependencies {
     // Image metadata extractor
     implementation(libs.metadata.extractor)
 
-    // floatingx
-    implementation(libs.floatingx)
-    implementation(libs.floatingx.app)
-    implementation(libs.floatingx.compose)
-
     // haze
     implementation(libs.haze)
     implementation(libs.haze.blur)

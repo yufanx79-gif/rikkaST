@@ -354,7 +354,6 @@ class RouteActivity : ComponentActivity() {
                     alignment = Alignment.TopCenter,
                     showCloseButton = true,
                 )
-                TTSController()
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -748,6 +747,7 @@ class RouteActivity : ComponentActivity() {
                             }
                         }
                     )
+                    TTSController(modifier = Modifier.matchParentSize())
                     if (BuildConfig.DEBUG) {
                         Text(
                             text = "[开发模式]",
