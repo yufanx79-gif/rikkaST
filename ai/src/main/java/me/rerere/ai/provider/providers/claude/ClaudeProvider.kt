@@ -361,7 +361,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         me.rerere.ai.util.logRequestBody(TAG, "streamText") { json.encodeToString(requestBody) }
 
         requestBody["messages"]!!.jsonArray.forEach {
-            me.rerere.ai.util.logRequestBody(TAG, "streamText") { it }
+            me.rerere.ai.util.logRequestBody(TAG, "streamText") { it.toString() }
         }
 
         val decoder = ClaudeStreamDecoder()
