@@ -53,12 +53,14 @@ import me.rerere.rikkahub.BuildConfig
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.datastore.ResourceFetchMode
 import me.rerere.rikkahub.data.remote.toProxyOrNull
+import me.rerere.rikkahub.di.FORCE_HTTP1_PREFERENCE
 import me.rerere.rikkahub.data.st.runtime.TavernResourceRoute
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.ui.CardGroup
 import me.rerere.rikkahub.ui.components.ui.Select
 import me.rerere.rikkahub.ui.components.ui.switchItem
 import me.rerere.rikkahub.ui.context.LocalToaster
+import me.rerere.rikkahub.ui.hooks.rememberSharedPreferenceBoolean
 import me.rerere.rikkahub.ui.theme.CustomColors
 import me.rerere.rikkahub.utils.plus
 import okhttp3.OkHttpClient
@@ -96,6 +98,7 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
     val resources = LocalResources.current
     val toaster = LocalToaster.current
     var proxyTesting by remember { mutableStateOf(false) }
+    var forceHttp1 by rememberSharedPreferenceBoolean(FORCE_HTTP1_PREFERENCE, false)
     val context = LocalContext.current
     var resourceProbeText by remember { mutableStateOf("") }
     var resourceProbing by remember { mutableStateOf(false) }
@@ -301,6 +304,16 @@ fun SettingPreferencesNetworkPage(vm: SettingVM = koinViewModel()) {
                         },
                         headlineContent = {
                             Text(stringResource(R.string.setting_page_preferences_network_auto_retry))
+                        },
+                    )
+                    switchItem(
+                        checked = forceHttp1,
+                        onCheckedChange = { forceHttp1 = it },
+                        supportingContent = {
+                            Text(stringResource(R.string.setting_page_preferences_network_force_http1_desc))
+                        },
+                        headlineContent = {
+                            Text(stringResource(R.string.setting_page_preferences_network_force_http1))
                         },
                     )
                 }
