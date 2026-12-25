@@ -96,7 +96,7 @@ val repositoryModule = module {
     }
 
     single {
-        me.rerere.rikkahub.data.files.ChatDraftStore(get(), get())
+        me.rerere.rikkahub.data.files.ChatDraftStore(context = get(), filesManager = get())
     }
 
     single {
