@@ -279,15 +279,23 @@ object SpresetCompat {
 
         var message = messages[index]
         if (p.script.isNotBlank() && message.parts.any { it is UIMessagePart.Text }) {
+            val beforeText = message.toText()
             val processed = processOutput(
                 p = p,
-                buffer = message.toText(),
+                buffer = beforeText,
                 final = true,
                 stateJson = "{}",
             )
             if (processed != null) {
+                val afterText = processed.resolvedFinalOutput()
+                if (beforeText.isNotBlank() && afterText.isBlank()) {
+                    me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager.appendLog(
+                        "warn",
+                        "[spreset] outputPreprocessing wiped non-empty text to empty (beforeLen=${beforeText.length})",
+                    )
+                }
                 message = message.copy(
-                    parts = replaceTextParts(message.parts, processed.resolvedFinalOutput())
+                    parts = replaceTextParts(message.parts, afterText)
                 )
             }
         }

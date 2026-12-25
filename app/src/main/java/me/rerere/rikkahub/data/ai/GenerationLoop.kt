@@ -1565,6 +1565,7 @@ class GenerationLoop(
                     var attemptMessages = responseBaseMessages
                     var rawChunkCount = 0
                     var firstChunkLogged = false
+                    var lastFinishReason: String? = null
                     suspend fun applyCoalescedChunk(coalesced: me.rerere.ai.ui.StreamChunk) {
                         if (retryCount > 0) {
                             processingStatus.value = null
@@ -1599,6 +1600,9 @@ class GenerationLoop(
                         ).collect { chunk ->
                             try {
                                 rawChunkCount++
+                                if (chunk is me.rerere.ai.ui.StreamChunk.Finish) {
+                                    lastFinishReason = chunk.finishReason ?: lastFinishReason
+                                }
                                 if (!firstChunkLogged) {
                                     firstChunkLogged = true
                                     TavernRuntimeManager.appendLog(
@@ -1619,21 +1623,43 @@ class GenerationLoop(
                         deltaBatcher.flush { coalesced ->
                             applyCoalescedChunk(coalesced)
                         }
-                        val finalTextLen = attemptMessages.lastOrNull()?.parts
+                        val hasNewAssistant = attemptMessages.size > responseBaseMessages.size ||
+                            (attemptMessages.lastOrNull()?.role == MessageRole.ASSISTANT &&
+                                responseBaseMessages.lastOrNull()?.role == MessageRole.ASSISTANT)
+                        val finalAssistant = if (hasNewAssistant) attemptMessages.lastOrNull() else null
+                        val finalTextLen = finalAssistant?.parts
                             ?.filterIsInstance<UIMessagePart.Text>()?.sumOf { it.text.length } ?: 0
-                        val finalReasonLen = attemptMessages.lastOrNull()?.parts
+                        val finalReasonLen = finalAssistant?.parts
                             ?.filterIsInstance<UIMessagePart.Reasoning>()?.sumOf { it.reasoning.length } ?: 0
                         TavernRuntimeManager.appendLog(
                             "info",
-                            "[stream] done rawChunks=$rawChunkCount textLen=$finalTextLen reasoningLen=$finalReasonLen",
+                            "[stream] done rawChunks=$rawChunkCount textLen=$finalTextLen reasoningLen=$finalReasonLen finishReason=${lastFinishReason ?: "none"}",
                         )
+                        val preFinalizeMessages = attemptMessages
                         messages = runCatching {
                             SpresetCompat.finalizeAssistantOutput(
-                                messages = attemptMessages,
+                                messages = preFinalizeMessages,
                                 config = spresetCfg,
                                 toolCallsAlreadyFormatted = true,
                             )
-                        }.getOrDefault(attemptMessages)
+                        }.getOrDefault(preFinalizeMessages)
+                        val emptyReason = EmptyResponseGuard.diagnoseMessage(
+                            messages = messages,
+                            finishReason = lastFinishReason,
+                            rawChunks = rawChunkCount,
+                            hasNewAssistantMessage = hasNewAssistant,
+                        )
+                        if (emptyReason != null) {
+                            TavernRuntimeManager.appendLog(
+                                "warn",
+                                "[stream] EMPTY_RESPONSE model=${model.modelId} finishReason=${lastFinishReason ?: "none"} " +
+                                    "rawChunks=$rawChunkCount textLen=$finalTextLen reasoningLen=$finalReasonLen reason=$emptyReason",
+                            )
+                            if (finalReasonLen > 0) {
+                                onUpdateMessages(messages)
+                            }
+                            throw StreamChunkHandlingException(IllegalStateException(emptyReason))
+                        }
                         onUpdateMessages(messages)
                         break
                     } catch (error: Throwable) {
@@ -1671,6 +1697,22 @@ class GenerationLoop(
                         toolCallsAlreadyFormatted = false,
                     )
                 }.getOrDefault(messages)
+                val emptyReason = EmptyResponseGuard.diagnoseMessage(
+                    messages = messages,
+                    finishReason = result.finishReason,
+                    rawChunks = 1,
+                    hasNewAssistantMessage = messages.lastOrNull()?.role == MessageRole.ASSISTANT,
+                )
+                if (emptyReason != null) {
+                    TavernRuntimeManager.appendLog(
+                        "warn",
+                        "[generate] EMPTY_RESPONSE model=${model.modelId} finishReason=${result.finishReason ?: "none"} reason=$emptyReason",
+                    )
+                    val hasReasoning = messages.lastOrNull()?.parts
+                        ?.filterIsInstance<UIMessagePart.Reasoning>()?.any { it.reasoning.isNotBlank() } == true
+                    if (hasReasoning) onUpdateMessages(messages)
+                    throw IllegalStateException(emptyReason)
+                }
                 onUpdateMessages(messages)
             }
         } finally {

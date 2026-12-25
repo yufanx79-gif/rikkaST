@@ -370,6 +370,9 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         // 旧实现把这段放进 replacePlaceholders()，导致每条消息都重新解析
         // 整个预设 JSON（Meowssiah = 543 KB）；8 条消息 ≈ 748ms。
         val pass = buildMacroPassContext(ctx, settingsStore, messages)
+        val preparedEnv by lazy {
+            StMacroSupport.prepare(pass.placeholderCtx, vars, defaultProvider)
+        }
         // 宏替换由高保真 ST 宏引擎执行（StMacroSupport → data.st.macro），旧引擎不再参与管线
         val result = messages.map {
             it.copy(
@@ -382,6 +385,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
                                     vars = vars,
                                     pass = pass,
                                     defaultProvider = defaultProvider,
+                                    envProvider = { preparedEnv },
                                 )
                             )
                         )
@@ -431,21 +435,36 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         vars: MacroVars,
         pass: MacroPassContext,
         defaultProvider: PlaceholderProvider,
+        envProvider: (() -> me.rerere.rikkahub.data.st.macro.MacroEnv)? = null,
     ): String {
+        if (text.indexOf('{') < 0) return text
         var result = text
         val placeholderCtx = pass.placeholderCtx
         val nestPasses = pass.nestPasses
-        for (macroPass in 0 until nestPasses) {
-            val next = StMacroSupport.substitute(result, placeholderCtx, vars, defaultProvider)
-            result = next
-            if (!result.contains("{{")) break
+        if (result.contains("{{")) {
+            val env = envProvider?.invoke()
+            for (macroPass in 0 until nestPasses) {
+                val next = if (env != null) {
+                    StMacroSupport.substitute(result, env)
+                } else {
+                    StMacroSupport.substitute(result, placeholderCtx, vars, defaultProvider)
+                }
+                result = next
+                if (!result.contains("{{")) break
+            }
         }
+        if (result.indexOf('{') < 0) return result
 
         // 非作用域 {{trim}} 后处理：去除周围的换行（对齐酒馆格式宏）
-        result = result.replace(trimRegex) { "" }
+        if (result.contains("trim", ignoreCase = true)) {
+            result = result.replace(trimRegex) { "" }
+        }
+        if (result.indexOf('{') < 0) return result
 
-        // 旧单花括号兼容：{cur_date} {char} 等
+        // 旧单花括号兼容：{cur_date} {char} 等（仅当文本真实包含该键名时才求值，避免对长文空扫 60 次）
         defaultProvider.placeholders.forEach { (key, placeholderInfo) ->
+            val singleToken = "{$key}"
+            if (!result.contains(singleToken, ignoreCase = true)) return@forEach
             val value = try {
                 placeholderInfo.resolver(placeholderCtx)
             } catch (_: Exception) {
@@ -453,7 +472,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
             }
             result = result
                 .replace(oldValue = "{{$key}}", newValue = value, ignoreCase = true)
-                .replace(oldValue = "{$key}", newValue = value, ignoreCase = true)
+                .replace(oldValue = singleToken, newValue = value, ignoreCase = true)
         }
 
         return result

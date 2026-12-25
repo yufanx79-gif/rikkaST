@@ -61,6 +61,22 @@ internal object StMacroSupport {
         return MacroEngine.evaluate(text, buildEnv(ctx, vars, provider))
     }
 
+    /** Build a reusable [MacroEnv] once per transformer pass (avoids re-parsing presets and scanning extension dirs per message). */
+    fun prepare(
+        ctx: PlaceholderCtx,
+        vars: MacroVars,
+        provider: PlaceholderProvider,
+    ): MacroEnv {
+        @Suppress("UNUSED_EXPRESSION") ready
+        return buildEnv(ctx, vars, provider)
+    }
+
+    fun substitute(text: String, env: MacroEnv): String {
+        if (!text.contains("{{")) return text
+        @Suppress("UNUSED_EXPRESSION") ready
+        return MacroEngine.evaluate(text, env)
+    }
+
     // ==================== 环境构建 ====================
 
     private fun buildEnv(
@@ -87,6 +103,7 @@ internal object StMacroSupport {
                 .flatMap { listOf(it.folder, me.rerere.rikkahub.data.st.extensions.normalizeExtensionFolderAlias(it.folder)) }
                 .toSet()
         }.getOrDefault(emptySet())
+        val chatMessages = buildChat(ctx)
 
         return MacroEnv(
             names = MacroEnv.Names(
@@ -123,7 +140,7 @@ internal object StMacroSupport {
                 // [v234 S1] systemPrompt 宏数据源：宿主助手系统提示词充当 ST sysprompt
                 syspromptEnabled = ctx.assistant.systemPrompt.isNotBlank(),
                 syspromptContent = ctx.assistant.systemPrompt,
-                lastInContextMessageId = if (buildChat(ctx).isNotEmpty()) 0 else null,
+                lastInContextMessageId = if (chatMessages.isNotEmpty()) 0 else null,
                 pickRerollSeed = vars.get("__pick_reroll_seed", ctx.conversationId?.toString() ?: LOCAL_SCOPE_FALLBACK)?.takeIf { it.isNotBlank() },
             ),
             // [v234 S1] instruct* 系宏数据源（对齐 ST Advanced Formatting → Instruct Mode）
@@ -154,7 +171,7 @@ internal object StMacroSupport {
                 local = MacroVarsStore(vars, ctx.conversationId?.toString() ?: LOCAL_SCOPE_FALLBACK),
                 global = MacroVarsStore(vars, null),
             ),
-            chat = buildChat(ctx),
+            chat = chatMessages,
             dynamicMacros = buildDynamicMacros(provider, ctx),
             // 世界书 outlet 快照（本次生成流程由 PromptInjectionTransformer 发布）
             outlets = WorldInfoOutlets.snapshot(ctx.conversationId?.toString()),

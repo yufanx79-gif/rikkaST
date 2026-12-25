@@ -914,53 +914,6 @@ internal fun collectInjections(
                 .any { it.text.startsWith(JSR_INJECT_SCAN_MARKER) }
         }
 
-        // 官方 world-info.js：关键词扫描前先对真实聊天消息执行正则（isMarkdown=false, isPrompt=true），避免合成注入偏移 regexDepth
-        val regexedReal = if (regexScripts.isEmpty()) {
-            realMessages
-        } else {
-            realMessages.mapIndexed { index, message ->
-                val regexDepth = realMessages.size - 1 - index
-                message.copy(
-                    parts = message.parts.map { part ->
-                        if (part is UIMessagePart.Text) {
-                            part.copy(
-                                text = RegexScriptEngine.getRegexedString(
-                                    rawString = part.text,
-                                    scripts = regexScripts,
-                                    placement = if (message.role == MessageRole.USER) RegexPlacement.USER_INPUT else RegexPlacement.AI_OUTPUT,
-                                    isPrompt = true,
-                                    depth = regexDepth,
-                                    substitute = { s ->
-                                        val cName = assistant.tavernData?.nickname?.takeIf { it.isNotBlank() } ?: assistant.name
-                                        val uName = userName.ifBlank { "User" }
-                                        s.replace("{{char}}", cName, ignoreCase = true)
-                                            .replace("{{user}}", uName, ignoreCase = true)
-                                    },
-                                )
-                            )
-                        } else {
-                            part
-                        }
-                    }
-                )
-            }
-        }
-        val scanMessages = if (scanOnlyMarkers.isEmpty()) regexedReal else regexedReal + scanOnlyMarkers
-        // 官方 failedProbabilityChecks：本次扫描中概率未通过的条目，后续递归/补扫不再重新掷
-        val failedProbabilityIds = mutableSetOf<Uuid>()
-        // 官方 match_* 开关：按条目决定哪些角色卡字段纳入扫描（默认只扫聊天）
-        val tav = assistant.tavernData
-        fun buildCharScanContext(entry: PromptInjection.RegexInjection): String = buildString {
-            if (tav != null) {
-                if (entry.matchCharacterDescription && tav.description.isNotBlank()) appendLine(tav.description)
-                if (entry.matchCharacterPersonality && tav.personality.isNotBlank()) appendLine(tav.personality)
-                if (entry.matchScenario && tav.scenario.isNotBlank()) appendLine(tav.scenario)
-                if (entry.matchCreatorNotes && tav.creatorNotes.isNotBlank()) appendLine(tav.creatorNotes)
-                if (entry.matchCharacterDepthPrompt && tav.depthPrompt.isNotBlank()) appendLine(tav.depthPrompt)
-            }
-            if (entry.matchPersonaDescription && personaDescription.isNotBlank()) appendLine(personaDescription)
-        }.trim()
-
         // 官方 getSortedEntries（world-info.js:4515-4525）：条目拼装后先 parseDecorators 剥壳，
         // @@activate / @@dont_activate 存进 entry.decorators，content 换成剥壳后的文本，再按策略排序、
         // 参与关键词扫描。剥离只作用在「扫描副本」上：存储里的 content 原样保留 → 导入/导出仍然无损。
@@ -1016,6 +969,67 @@ internal fun collectInjections(
                     )
                 }
             }
+
+        // 仅对本次世界书扫描实际可能读取的尾部窗口消息执行正则预处理，避免长对话（200K+ 字符）
+        // 对永不会被 extractContextForMatching 读取的历史楼层重复跑全量正则导致 15~22s 卡顿。
+        val maxScanDepthNeeded = computeMaxWorldInfoScanDepth(
+            entries = sortedEntries.map { it.second },
+            totalRealMessages = realMessages.size,
+            worldInfoDepth = worldInfoDepth,
+            worldInfoMinActivations = worldInfoMinActivations,
+            worldInfoMinActivationsDepthMax = worldInfoMinActivationsDepthMax,
+        )
+
+        // 官方 world-info.js：关键词扫描前先对真实聊天消息执行正则（isMarkdown=false, isPrompt=true），避免合成注入偏移 regexDepth
+        val regexedReal = if (regexScripts.isEmpty() || maxScanDepthNeeded <= 0) {
+            realMessages
+        } else {
+            val cName = assistant.tavernData?.nickname?.takeIf { it.isNotBlank() } ?: assistant.name
+            val uName = userName.ifBlank { "User" }
+            val wiScanSub: (String) -> String = { s ->
+                s.replace("{{char}}", cName, ignoreCase = true)
+                    .replace("{{user}}", uName, ignoreCase = true)
+            }
+            realMessages.mapIndexed { index, message ->
+                val regexDepth = realMessages.size - 1 - index
+                if (regexDepth >= maxScanDepthNeeded) {
+                    return@mapIndexed message
+                }
+                message.copy(
+                    parts = message.parts.map { part ->
+                        if (part is UIMessagePart.Text) {
+                            part.copy(
+                                text = RegexScriptEngine.getRegexedString(
+                                    rawString = part.text,
+                                    scripts = regexScripts,
+                                    placement = if (message.role == MessageRole.USER) RegexPlacement.USER_INPUT else RegexPlacement.AI_OUTPUT,
+                                    isPrompt = true,
+                                    depth = regexDepth,
+                                    substitute = wiScanSub,
+                                )
+                            )
+                        } else {
+                            part
+                        }
+                    }
+                )
+            }
+        }
+        val scanMessages = if (scanOnlyMarkers.isEmpty()) regexedReal else regexedReal + scanOnlyMarkers
+        // 官方 failedProbabilityChecks：本次扫描中概率未通过的条目，后续递归/补扫不再重新掷
+        val failedProbabilityIds = mutableSetOf<Uuid>()
+        // 官方 match_* 开关：按条目决定哪些角色卡字段纳入扫描（默认只扫聊天）
+        val tav = assistant.tavernData
+        fun buildCharScanContext(entry: PromptInjection.RegexInjection): String = buildString {
+            if (tav != null) {
+                if (entry.matchCharacterDescription && tav.description.isNotBlank()) appendLine(tav.description)
+                if (entry.matchCharacterPersonality && tav.personality.isNotBlank()) appendLine(tav.personality)
+                if (entry.matchScenario && tav.scenario.isNotBlank()) appendLine(tav.scenario)
+                if (entry.matchCreatorNotes && tav.creatorNotes.isNotBlank()) appendLine(tav.creatorNotes)
+                if (entry.matchCharacterDepthPrompt && tav.depthPrompt.isNotBlank()) appendLine(tav.depthPrompt)
+            }
+            if (entry.matchPersonaDescription && personaDescription.isNotBlank()) appendLine(personaDescription)
+        }.trim()
 
         // [v228 S5] ST WORLDINFO_ENTRIES_LOADED（world-info.js:4604，events.js:97）：
         //   全部世界书**加载完成、关键词扫描开始之前**，载荷 {globalLore, characterLore, chatLore, personaLore}。
@@ -1485,6 +1499,30 @@ internal fun collectInjections(
  * 分组跨全部 Lorebook（官方 global/character/chat/persona 世界书共同参与分组）。
  */
 private const val MAX_WORLD_INFO_SCAN_DEPTH = 1000
+
+internal fun computeMaxWorldInfoScanDepth(
+    entries: List<PromptInjection.RegexInjection>,
+    totalRealMessages: Int,
+    worldInfoDepth: Int,
+    worldInfoMinActivations: Int,
+    worldInfoMinActivationsDepthMax: Int,
+): Int {
+    if (totalRealMessages <= 0) return 0
+    val enabled = entries.filter { it.enabled }
+    if (enabled.isEmpty()) return 0
+    if (worldInfoMinActivations > 0) {
+        val cap = if (worldInfoMinActivationsDepthMax > 0) {
+            minOf(worldInfoMinActivationsDepthMax, MAX_WORLD_INFO_SCAN_DEPTH)
+        } else {
+            MAX_WORLD_INFO_SCAN_DEPTH
+        }
+        return minOf(cap, totalRealMessages)
+    }
+    val scanningEntries = enabled.filter { !it.constantActive || it.excludeKeys.isNotEmpty() }
+    if (scanningEntries.isEmpty()) return 0
+    val maxEntryDepth = scanningEntries.maxOf { (it.scanDepth ?: worldInfoDepth).coerceIn(0, MAX_WORLD_INFO_SCAN_DEPTH) }
+    return minOf(maxEntryDepth, totalRealMessages)
+}
 
 private fun extractGroupLabels(entry: PromptInjection.RegexInjection): List<String> = buildList {
     entry.group.split(",").map { it.trim() }.filter { it.isNotEmpty() }.let { addAll(it) }

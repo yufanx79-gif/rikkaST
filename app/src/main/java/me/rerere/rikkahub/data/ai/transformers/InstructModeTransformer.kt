@@ -41,8 +41,11 @@ object InstructModeTransformer : InputMessageTransformer, KoinComponent {
             generationType = ctx.generationType,
             swipeMeta = ctx.swipeMeta,
         )
+        val preparedEnv by lazy {
+            StMacroSupport.prepare(placeholderCtx, vars, DefaultPlaceholderProvider)
+        }
         val substitute: (String) -> String = { text ->
-            StMacroSupport.substitute(text, placeholderCtx, vars, DefaultPlaceholderProvider)
+            if (!text.contains("{{")) text else StMacroSupport.substitute(text, preparedEnv)
         }
 
         val userName = ctx.settings.displaySetting.userNickname.ifBlank { "user" }
@@ -66,6 +69,12 @@ internal fun isInstructActivationMatch(activationRegex: String, modelId: String)
     val regex = runCatching { Regex(activationRegex, RegexOption.IGNORE_CASE) }.getOrNull() ?: return false
     return regex.containsMatchIn(modelId)
 }
+
+private val INSTRUCT_NAME_MACRO_REGEX = Regex("\\{\\{name\\}\\}", RegexOption.IGNORE_CASE)
+private val STATEFUL_OR_RANDOM_MACRO_REGEX = Regex(
+    "\\{\\{\\s*(?:random|roll|pick|setvar|addvar|incvar|decvar|delvar|setglobalvar|addglobalvar|incglobalvar|decglobalvar|delglobalvar|getvar|getglobalvar|var|globalvar|if|time|date|idleDuration|__rikka_fn)\\b",
+    RegexOption.IGNORE_CASE,
+)
 
 /**
  * 纯函数核心（可单测）：把 instruct 序列应用到消息数组。
@@ -94,13 +103,20 @@ internal fun applyInstructFormatting(
     val firstAssistantIdx = messages.indexOfFirst { it.role == MessageRole.ASSISTANT }
     val lastAssistantIdx = messages.indexOfLast { it.role == MessageRole.ASSISTANT }
     val storyIdx = messages.indexOfFirst { it.role == MessageRole.SYSTEM }
+    val substitutedCache = HashMap<String, String>()
 
     fun expand(raw: String, speaker: String?): String {
         if (raw.isEmpty()) return raw
         var out = raw
-        if (template.macro) {
-            out = substitute(out)
-            out = out.replace(Regex("\\{\\{name\\}\\}", RegexOption.IGNORE_CASE), speaker ?: "System")
+        if (template.macro && raw.contains("{{")) {
+            out = if (STATEFUL_OR_RANDOM_MACRO_REGEX.containsMatchIn(raw)) {
+                substitute(raw)
+            } else {
+                substitutedCache.getOrPut(raw) { substitute(raw) }
+            }
+            if (out.contains("{{")) {
+                out = out.replace(INSTRUCT_NAME_MACRO_REGEX, speaker ?: "System")
+            }
         }
         return out
     }
