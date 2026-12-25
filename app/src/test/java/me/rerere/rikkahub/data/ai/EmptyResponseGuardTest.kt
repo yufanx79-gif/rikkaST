@@ -2,6 +2,7 @@ package me.rerere.rikkahub.data.ai
 
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.MessageRole
+import me.rerere.ai.ui.ServerToolStatus
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import org.junit.Assert.assertNotNull
@@ -30,7 +31,14 @@ class EmptyResponseGuardTest {
             UIMessage.user("search"),
             UIMessage(
                 role = MessageRole.ASSISTANT,
-                parts = listOf(UIMessagePart.ServerTool(toolCallId = "s1", toolName = "web_search", input = JsonPrimitive("q"))),
+                parts = listOf(
+                    UIMessagePart.ServerTool(
+                        toolCallId = "s1",
+                        toolName = "web_search",
+                        input = JsonPrimitive("q"),
+                        status = ServerToolStatus.COMPLETED,
+                    ),
+                ),
             ),
         )
         assertNull(EmptyResponseGuard.diagnoseMessage(serverToolMsg, finishReason = "STOP", rawChunks = 2))
