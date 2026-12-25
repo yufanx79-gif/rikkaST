@@ -129,11 +129,29 @@ object TavernFileBridge {
         }
     }
 
+    private fun resolveSafeDir(rawPath: String): File? {
+        val root = rootDir ?: return null
+        val trimmed = rawPath.trim()
+        if (trimmed.isEmpty()) return root
+        if (trimmed.contains("://")) return null
+        if (trimmed.startsWith("/") || trimmed.startsWith("\\") || trimmed.matches(Regex("^[A-Za-z]:.*"))) {
+            return null
+        }
+        if (trimmed.split('/', '\\').any { it == ".." }) return null
+        val dir = File(root, trimmed)
+        val canonicalRoot = runCatching { root.canonicalPath }.getOrNull() ?: return null
+        val canonicalDir = runCatching { dir.canonicalPath }.getOrNull() ?: return null
+        if (!canonicalDir.startsWith(canonicalRoot + File.separator) && canonicalDir != canonicalRoot) {
+            return null
+        }
+        return dir
+    }
+
     /** 列目录。返回 JSON：`{ok, files:[{name,size,dir}]}`。 */
     fun list(path: String = ""): String {
         return runCatching {
             val root = rootDir ?: return err("file bridge not initialized")
-            val dir = if (path.isBlank()) root else (resolveSafe(path) ?: return err("invalid path: $path"))
+            val dir = if (path.isBlank()) root else (resolveSafeDir(path) ?: return err("invalid path: $path"))
             if (!dir.exists() || !dir.isDirectory) return err("not a directory: $path")
             val entries = dir.listFiles().orEmpty().map { f ->
                 """{"name":${quote(f.name)},"size":${if (f.isFile) f.length() else 0},"dir":${f.isDirectory}}"""

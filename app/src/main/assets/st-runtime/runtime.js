@@ -312,14 +312,36 @@ const LOG_PREFIX = '[RikkaTavern]';
             }
         };
 
+        const handleImagesFolders = async () => {
+            try {
+                const foldersJson = callBridge('listUserImageFoldersJson');
+                if (typeof foldersJson === 'string' && foldersJson.length > 0) {
+                    return jsonResponse(foldersJson, 200);
+                }
+                return jsonResponse('[]', 200);
+            } catch (_e) {
+                return jsonResponse('[]', 200);
+            }
+        };
+
         const handleImagesList = async (url, options) => {
             try {
                 const bodyText = await readBody(url, options);
                 const bodyObj = bodyText ? JSON.parse(bodyText) : {};
                 const folder = String(bodyObj.folder || bodyObj.ch_name || 'default');
+                const sortField = String(bodyObj.sortField || 'date');
+                const sortOrder = String(bodyObj.sortOrder || 'desc');
+                const namesJson = callBridge('listUserImageNamesJson', folder, sortField, sortOrder);
+                if (typeof namesJson === 'string' && namesJson.length > 0) {
+                    return jsonResponse(namesJson, 200);
+                }
                 const listJson = callBridge('listUserImagesJson', folder);
                 if (typeof listJson === 'string' && listJson.length > 0) {
-                    return jsonResponse(listJson, 200);
+                    const parsed = JSON.parse(listJson);
+                    if (Array.isArray(parsed)) {
+                        const names = parsed.map((entry) => String(entry || '').split('/').pop()).filter(Boolean);
+                        return jsonResponse(names, 200);
+                    }
                 }
                 return jsonResponse('[]', 200);
             } catch (_e) {
@@ -748,6 +770,7 @@ const LOG_PREFIX = '[RikkaTavern]';
                     return handleUserFileGet(p).then((res) => res || new Response('Not Found', { status: 404 }));
                 }
                 if (p === '/api/images/upload' && method === 'POST') return handleImagesUpload(url, options);
+                if (p === '/api/images/folders') return handleImagesFolders();
                 if (p === '/api/images/list') return handleImagesList(url, options);
                 if (p === '/api/images/delete' && method === 'POST') return handleImagesDelete(url, options);
                 if (p.indexOf('/proxy/') === 0) return handleCorsProxyFetch(rawUrl, url, options, p);
@@ -3967,6 +3990,7 @@ const SillyTavern = {
     getRequestHeaders: () => ({}),
     getCurrentLocale: () => 'zh-cn',
     getChatCompletionModel: () => state.modelName || 'unknown',
+    getPresetManager: (apiId = 'openai') => stCtx.getPresetManager(apiId),
     getCharacterCardFields: () => stCtx.getCharacterCardFields(),
     registerFunctionTool: registerStFunctionTool,
     unregisterFunctionTool: unregisterStFunctionTool,
@@ -4900,7 +4924,13 @@ async function renderTemplateAsync(path, name, data) {
         if (__rikkaTemplateCache.has(url)) {
             html = __rikkaTemplateCache.get(url);
         } else {
-            try { console.warn(`${LOG_PREFIX} renderTemplateAsync failed: ${url}`, e); } catch (_e) { /* noop */ }
+            const isMissingSettingsHtml = /\/third-party\/[^/]+\/settings\.html$/i.test(url) &&
+                String(e && e.message || '').includes('http=404');
+            if (isMissingSettingsHtml) {
+                try { console.debug(`${LOG_PREFIX} extension has no settings.html (likely Shadow DOM UI): ${url}`); } catch (_e) { /* noop */ }
+            } else {
+                try { console.warn(`${LOG_PREFIX} renderTemplateAsync failed: ${url}`, e); } catch (_e) { /* noop */ }
+            }
             return '';
         }
     }
@@ -6216,8 +6246,15 @@ const thirdPartyLoadedUrls = new Set();
 let lastThirdPartySignature = null;
 
 function thirdPartyAssetUrl(folder, rel) {
-    const segs = String(rel).split('/').map((s) => encodeURIComponent(s));
-    return `/scripts/extensions/third-party/${encodeURIComponent(folder)}/${segs.join('/')}`;
+    const raw = String(rel || '');
+    const hashIdx = raw.indexOf('#');
+    const beforeHash = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+    const hash = hashIdx >= 0 ? raw.slice(hashIdx) : '';
+    const queryIdx = beforeHash.indexOf('?');
+    const pathPart = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash;
+    const query = queryIdx >= 0 ? beforeHash.slice(queryIdx) : '';
+    const segs = pathPart.split('/').filter(Boolean).map((s) => encodeURIComponent(s));
+    return `/scripts/extensions/third-party/${encodeURIComponent(folder)}/${segs.join('/')}${query}${hash}`;
 }
 
 function injectThirdPartyStyles(list) {

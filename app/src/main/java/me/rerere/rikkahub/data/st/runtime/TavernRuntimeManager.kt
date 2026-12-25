@@ -2257,7 +2257,8 @@ object TavernRuntimeManager {
      */
     private fun openThirdPartyAsset(path: String): WebResourceResponse? {
         val ctx = appContext ?: return notFound()
-        val rest = path.removePrefix("/scripts/extensions/third-party/")
+        val cleanPath = path.substringBefore('#').substringBefore('?')
+        val rest = cleanPath.removePrefix("/scripts/extensions/third-party/")
         val segs = rest.split('/').filter { it.isNotEmpty() }
         if (segs.size < 2) return notFound()
         val folder = segs.first()
@@ -4871,6 +4872,36 @@ object TavernRuntimeManager {
                 "/user/images/$safeFolder/$safeFile"
             }.getOrDefault("")
         }
+
+        @JavascriptInterface
+        fun listUserImageFoldersJson(): String = runCatching {
+            val ctx = appContext ?: return@runCatching "[]"
+            val root = File(ctx.filesDir, "tavern-user/images")
+            if (!root.isDirectory) return@runCatching "[]"
+            val arr = org.json.JSONArray()
+            root.listFiles()
+                ?.filter { it.isDirectory && !it.name.startsWith(".") }
+                ?.sortedBy { it.name.lowercase(Locale.ROOT) }
+                ?.forEach { d -> arr.put(d.name) }
+            arr.toString()
+        }.getOrDefault("[]")
+
+        @JavascriptInterface
+        fun listUserImageNamesJson(folder: String, sortField: String, sortOrder: String): String = runCatching {
+            val ctx = appContext ?: return@runCatching "[]"
+            val safeFolder = folder.trim().replace(Regex("[^a-zA-Z0-9._\u4e00-\u9fa5-]"), "_").ifBlank { "default" }
+            val dir = File(ctx.filesDir, "tavern-user/images/$safeFolder")
+            if (!dir.isDirectory) return@runCatching "[]"
+            val files = dir.listFiles()?.filter { it.isFile }.orEmpty()
+            val ascending = sortOrder.equals("asc", ignoreCase = true)
+            val sorted = when (sortField.lowercase(Locale.ROOT)) {
+                "name" -> if (ascending) files.sortedBy { it.name.lowercase(Locale.ROOT) } else files.sortedByDescending { it.name.lowercase(Locale.ROOT) }
+                else -> if (ascending) files.sortedBy { it.lastModified() } else files.sortedByDescending { it.lastModified() }
+            }
+            val arr = org.json.JSONArray()
+            sorted.forEach { f -> arr.put(f.name) }
+            arr.toString()
+        }.getOrDefault("[]")
 
         @JavascriptInterface
         fun listUserImagesJson(folder: String): String = runCatching {

@@ -82,6 +82,18 @@ class TavernFileBridgeTest {
         assertTrue("应含 b.json", listed.contains("b.json"))
     }
 
+    @Test
+    fun listShowsExtensionlessSubdirectory() {
+        initBridge()
+        val b64 = java.util.Base64.getEncoder().encodeToString("img".toByteArray())
+        TavernFileBridge.write("images/cover.png", b64)
+        val listed = TavernFileBridge.list("images")
+        assertTrue("无扩展名子目录应允许列举: $listed", isOk(listed))
+        assertTrue("应含 cover.png: $listed", listed.contains("cover.png"))
+        assertFalse("列目录仍必须拒绝路径穿越", isOk(TavernFileBridge.list("../escape")))
+        assertFalse("列目录仍必须拒绝绝对路径", isOk(TavernFileBridge.list("/etc")))
+    }
+
     // ---------------------------------------------------------------- 安全边界
 
     @Test
