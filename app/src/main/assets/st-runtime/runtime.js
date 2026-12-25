@@ -8737,15 +8737,31 @@ function installUniversalFloatingAndTtsBridge() {
     setInterval(checkIphonieTtsStatus, 600);
 
     // 2) 扫描宿主与卡脚本 iframe 中的可用悬浮窗（小手机 / 记忆表格 / 小白X / 角色卡自定义手机或地图悬浮窗）
+    const NON_VISUAL_TAGS = new Set(['SCRIPT', 'STYLE', 'LINK', 'TEMPLATE', 'NOSCRIPT', 'META']);
     const KNOWN_INTERNAL_IDS = new Set([
         'st-runtime-root',
         'rikka-st-compat-dom',
         'rikka-hidden-st-stubs',
+        'rikka-floating-isolation-style',
+        'rikka-ext-settings-status',
         'mvu-runtime-iframe',
         'sheet_cell_style_container',
         'sttts-panel',
         'sttts-floating',
     ]);
+
+    function isUtilityFloatingNode(el, id, tag) {
+        if (!el || NON_VISUAL_TAGS.has(tag)) return true;
+        if (KNOWN_INTERNAL_IDS.has(id)) return true;
+        if (el.getAttribute && el.getAttribute('data-rikka-utility') === 'true') return true;
+        if (tag === 'IFRAME') {
+            const name = String(el.name || '');
+            if (name.startsWith('TH-script--')) return true;
+            if (/pristine-fetch-frame/i.test(id) || /pristine-fetch-frame/i.test(name)) return true;
+            if (el.getAttribute && el.getAttribute('aria-hidden') === 'true') return true;
+        }
+        return false;
+    }
 
     function detectCardFloatingNodes() {
         const customNodes = [];
@@ -8753,10 +8769,8 @@ function installUniversalFloatingAndTtsBridge() {
             Array.from(document.body.children || []).forEach((el) => {
                 if (!el || !el.tagName) return;
                 const tag = el.tagName.toUpperCase();
-                if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK') return;
                 const id = String(el.id || '');
-                if (KNOWN_INTERNAL_IDS.has(id)) return;
-                if (tag === 'IFRAME' && String(el.name || '').startsWith('TH-script--')) return;
+                if (isUtilityFloatingNode(el, id, tag)) return;
                 if (el.classList && (el.classList.contains('sttts-call-island') || el.classList.contains('sttts-msg-island') || el.classList.contains('sttts-music-island') || el.classList.contains('sttts-voice-island') || el.classList.contains('sttts-note-island') || el.classList.contains('toast-container'))) {
                     return;
                 }
@@ -8770,7 +8784,7 @@ function installUniversalFloatingAndTtsBridge() {
                     const visibleChildren = Array.from(body.children || []).filter((c) => {
                         if (!c || !c.tagName) return false;
                         const t = c.tagName.toUpperCase();
-                        return t !== 'SCRIPT' && t !== 'STYLE' && t !== 'LINK';
+                        return !NON_VISUAL_TAGS.has(t);
                     });
                     if (visibleChildren.length > 0) {
                         customNodes.push({ kind: 'script_iframe', id: String(sid), frame });
@@ -8928,7 +8942,9 @@ function installUniversalFloatingAndTtsBridge() {
         try {
             window.__rikkaCurrentFloatingTarget = target || null;
             setFloatingIsolationTarget(target || null);
-            refreshAll();
+            if (target !== 'card_floating' && target !== 'card') {
+                refreshAll();
+            }
             const compatDom = document.getElementById('rikka-st-compat-dom');
             const dlg = document.getElementById('sttts-panel');
             // 先还原卡脚本 iframe 的临时全屏样式

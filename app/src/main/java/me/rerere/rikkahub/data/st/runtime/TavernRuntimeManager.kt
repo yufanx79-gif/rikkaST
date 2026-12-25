@@ -1539,13 +1539,29 @@ object TavernRuntimeManager {
         _floatingTargetStateFlow.value = FloatingTargetState.Opening(target)
     }
 
+    private val floatingOpenCoordinator = FloatingOpenCoordinator()
+    @Volatile
+    private var floatingOpenTimeoutRunnable: Runnable? = null
+
+    private fun cancelFloatingOpenTimeout() {
+        val pending = floatingOpenTimeoutRunnable
+        floatingOpenTimeoutRunnable = null
+        if (pending != null) {
+            runCatching { mainHandler.removeCallbacks(pending) }
+        }
+    }
+
     fun dismissFloatingWindow() {
+        floatingOpenCoordinator.cancel()
+        cancelFloatingOpenTimeout()
         _requestedFloatingTargetFlow.value = null
         _floatingTargetStateFlow.value = FloatingTargetState.Closed
         eval("window.__rikkaCloseFloatingStage && window.__rikkaCloseFloatingStage();")
     }
 
     fun switchFloatingWindowTarget(target: String) {
+        floatingOpenCoordinator.cancel()
+        cancelFloatingOpenTimeout()
         _requestedFloatingTargetFlow.value = target
         _floatingTargetStateFlow.value = FloatingTargetState.Opening(target)
         // 真正的 WebView 挂载/切换由 TavernFloatingWindowModal 的 LaunchedEffect(selectedTarget)
@@ -1557,11 +1573,13 @@ object TavernRuntimeManager {
             _floatingTargetStateFlow.value = FloatingTargetState.Opening(target)
             return
         }
-        evalFloatingOpen(target, JSONObject.quote(target))
+        evalFloatingOpen(target, JSONObject.quote(target), force = true)
     }
 
     /** 开发者测试台清理：不把测试目标写进用户下次默认选择。 */
     fun resetFloatingTargetSelection() {
+        floatingOpenCoordinator.cancel()
+        cancelFloatingOpenTimeout()
         lastSuccessfulFloatingTarget = null
         lastAttachedFloatingTarget = null
         _floatingTargetStateFlow.value = FloatingTargetState.Closed
@@ -1569,16 +1587,24 @@ object TavernRuntimeManager {
 
     fun reportFloatingTargetResult(target: String, ok: Boolean, reason: String = "") {
         val requested = _requestedFloatingTargetFlow.value
-        if (!requested.isNullOrBlank() && requested != target) {
+        val decision = floatingOpenCoordinator.complete(
+            target = target,
+            requestedTarget = requested,
+            nowMs = System.currentTimeMillis(),
+        )
+        if (decision is FloatingOpenCoordinator.ResultDecision.IgnoredStale) {
             appendLog("debug", "[floating] ignore stale result target='$target' requested='$requested'")
             return
         }
+        val elapsedMs = (decision as FloatingOpenCoordinator.ResultDecision.Accepted).elapsedMs
         mainHandler.post {
+            cancelFloatingOpenTimeout()
             if (ok) {
                 lastSuccessfulFloatingTarget = target
                 lastAttachedFloatingTarget = target
                 _floatingTargetStateFlow.value = FloatingTargetState.Ready(target)
-                appendLog("info", "[floating] target ready='$target'")
+                val timing = if (elapsedMs >= 0L) " elapsedMs=$elapsedMs" else ""
+                appendLog("info", "[floating] target ready='$target'$timing")
             } else {
                 if (lastAttachedFloatingTarget == target) lastAttachedFloatingTarget = null
                 _floatingTargetStateFlow.value = FloatingTargetState.Failed(
@@ -1590,7 +1616,7 @@ object TavernRuntimeManager {
         }
     }
 
-    private fun evalFloatingOpen(target: String, escapedTarget: String) {
+    private fun evalFloatingOpen(target: String, escapedTarget: String, force: Boolean = false) {
         val wv = webView
         if (wv == null || !pageReady) {
             _floatingTargetStateFlow.value = FloatingTargetState.Opening(target)
@@ -1601,22 +1627,37 @@ object TavernRuntimeManager {
             }
             return
         }
+        val decision = floatingOpenCoordinator.begin(
+            target = target,
+            nowMs = System.currentTimeMillis(),
+            force = force,
+        )
+        if (decision is FloatingOpenCoordinator.BeginDecision.Deduplicated) {
+            appendLog("debug", "[floating] dedup in-flight open target='$target' seq=${decision.seq} elapsedMs=${decision.elapsedMs}")
+            return
+        }
+        val seq = (decision as FloatingOpenCoordinator.BeginDecision.Start).seq
+        val timeoutMs = decision.timeoutMs
         _floatingTargetStateFlow.value = FloatingTargetState.Opening(target)
-        mainHandler.postDelayed({
+        cancelFloatingOpenTimeout()
+        val timeoutRunnable = Runnable {
+            val elapsedMs = floatingOpenCoordinator.fireTimeout(seq, System.currentTimeMillis()) ?: return@Runnable
             if (_floatingTargetStateFlow.value is FloatingTargetState.Opening &&
                 _requestedFloatingTargetFlow.value == target
             ) {
                 if (lastAttachedFloatingTarget == target) lastAttachedFloatingTarget = null
                 _floatingTargetStateFlow.value = FloatingTargetState.Failed(
                     target = target,
-                    reason = "运行时没有返回浮窗打开结果（超时）",
+                    reason = "运行时没有返回浮窗打开结果（超时 ${timeoutMs / 1000}s）",
                 )
-                appendLog("warn", "[floating] open timeout target='$target'")
+                appendLog("warn", "[floating] open timeout target='$target' seq=$seq elapsedMs=$elapsedMs")
             }
-        }, 1_800L)
+        }
+        floatingOpenTimeoutRunnable = timeoutRunnable
+        mainHandler.postDelayed(timeoutRunnable, timeoutMs)
         runCatching {
             wv.evaluateJavascript(
-                "window.__rikkaOpenFloatingTarget && window.__rikkaOpenFloatingTarget($escapedTarget, false);",
+                "window.__rikkaOpenFloatingTarget && window.__rikkaOpenFloatingTarget($escapedTarget, $force);",
             ) { raw ->
                 val obj = runCatching {
                     if (raw.isNullOrBlank() || raw == "null") null else JSONObject(raw)
@@ -1683,9 +1724,9 @@ object TavernRuntimeManager {
                 // 只有 JS 校验 DOM 并返回 ok 后才写入 lastAttachedFloatingTarget；
                 // 打开失败仍可对同一目标重试，不会把失败状态误记为已附加。
                 val escaped = JSONObject.quote(target)
-                evalFloatingOpen(target, escaped)
+                evalFloatingOpen(target, escaped, force = false)
             } else if (pageReady && _floatingTargetStateFlow.value !is FloatingTargetState.Ready) {
-                evalFloatingOpen(target, JSONObject.quote(target))
+                evalFloatingOpen(target, JSONObject.quote(target), force = false)
             }
         }.onFailure { e ->
             appendLog("error", "[floating] attachHostWebViewToContainer failed: ${e.message}")
@@ -1710,6 +1751,8 @@ object TavernRuntimeManager {
         if (pendingFloatingAttachment?.first?.get() === container) {
             pendingFloatingAttachment = null
         }
+        floatingOpenCoordinator.cancel()
+        cancelFloatingOpenTimeout()
         lastAttachedFloatingTarget = null
         val wv = webView ?: return
         runCatching {
