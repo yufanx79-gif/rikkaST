@@ -1,12 +1,16 @@
 package me.rerere.rikkahub.ui.pages.log
 
 import android.content.ClipData
+import android.content.Intent
 import android.widget.Toast
+import androidx.core.content.FileProvider
+import androidx.compose.material3.TextButton
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.ClipEntry
 import me.rerere.hugeicons.HugeIcons
 import me.rerere.hugeicons.stroke.Copy01
 import me.rerere.hugeicons.stroke.Delete01
+import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.layout.Arrangement
@@ -32,6 +36,7 @@ import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Switch
 import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,7 +48,9 @@ import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import me.rerere.common.android.LogEntry
 import me.rerere.common.android.Logging
 import me.rerere.rikkahub.R
@@ -122,6 +129,10 @@ private fun UnifiedLogList(
             )
         }
 
+        item {
+            TavernRuntimeLogCard()
+        }
+
         items(sortedLogs, key = { it.id }, contentType = { it.javaClass.simpleName }) { log ->
             when (log) {
                 is LogEntry.RequestLog -> RequestLogCard(
@@ -143,6 +154,145 @@ private fun UnifiedLogList(
             sheetState = sheetState
         ) {
             RequestLogDetail(log)
+        }
+    }
+}
+
+@Composable
+private fun TavernRuntimeLogCard() {
+    val context = LocalContext.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var status by remember {
+        mutableStateOf(
+            TavernRuntimeManager.RuntimeLogStatus(
+                file = null,
+                path = "加载中…",
+                sizeBytes = 0L,
+                usedFallback = false,
+                error = null,
+            )
+        )
+    }
+
+    LaunchedEffect(context) {
+        status = withContext(Dispatchers.IO) {
+            TavernRuntimeManager.flushLogsSync()
+            TavernRuntimeManager.getRuntimeLogStatus(context)
+        }
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CustomColors.cardColorsOnSurfaceContainer,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "tavern-runtime.log",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold,
+            )
+            val sizeLabel = if (status.file != null) {
+                "${status.sizeBytes / 1024} KB (${status.sizeBytes} B)"
+            } else {
+                "尚未生成日志文件"
+            }
+            val storageLabel = if (status.usedFallback) "（已回退至内部存储）" else ""
+            Text(
+                text = "$sizeLabel$storageLabel",
+                style = MaterialTheme.typography.bodySmall,
+                color = if (status.usedFallback) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Text(
+                text = status.path,
+                style = MaterialTheme.typography.labelSmall,
+                fontFamily = JetbrainsMono,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            status.error?.takeIf { it.isNotBlank() }?.let { err ->
+                Text(
+                    text = err,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            status = withContext(Dispatchers.IO) {
+                                TavernRuntimeManager.flushLogsSync()
+                                TavernRuntimeManager.getRuntimeLogStatus(context)
+                            }
+                        }
+                    }
+                ) {
+                    Text("刷新")
+                }
+                TextButton(
+                    enabled = status.file != null,
+                    onClick = {
+                        scope.launch {
+                            val latest = withContext(Dispatchers.IO) {
+                                TavernRuntimeManager.flushLogsSync()
+                                TavernRuntimeManager.getRuntimeLogStatus(context)
+                            }
+                            status = latest
+                            val file = latest.file
+                            if (file == null || !file.isFile) {
+                                Toast.makeText(context, "日志文件不存在", Toast.LENGTH_SHORT).show()
+                                return@launch
+                            }
+                            runCatching {
+                                val uri = FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    file,
+                                )
+                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(intent, "导出 tavern-runtime.log"))
+                            }.onFailure { e ->
+                                Toast.makeText(context, "导出失败: ${e.message}", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                ) {
+                    Text("分享/导出")
+                }
+                TextButton(
+                    enabled = status.file != null,
+                    onClick = {
+                        scope.launch {
+                            val tail = withContext(Dispatchers.IO) {
+                                TavernRuntimeManager.flushLogsSync()
+                                val file = TavernRuntimeManager.getRuntimeLogStatus(context).file ?: return@withContext ""
+                                runCatching { file.readText(Charsets.UTF_8).takeLast(32_000) }.getOrDefault("")
+                            }
+                            if (tail.isNotEmpty()) {
+                                runCatching {
+                                    clipboard.setClipEntry(
+                                        ClipEntry(ClipData.newPlainText("tavern-runtime.log", tail))
+                                    )
+                                    Toast.makeText(context, "已复制最近日志", Toast.LENGTH_SHORT).show()
+                                }.onFailure {
+                                    Toast.makeText(context, "复制失败，请使用分享/导出", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    Text("复制末尾")
+                }
+            }
         }
     }
 }

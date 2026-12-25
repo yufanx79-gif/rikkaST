@@ -3177,17 +3177,81 @@ object TavernRuntimeManager {
         }
     }
 
+    data class RuntimeLogStatus(
+        val file: File?,
+        val path: String,
+        val sizeBytes: Long,
+        val usedFallback: Boolean,
+        val error: String?,
+    )
+
+    @Volatile
+    private var activeLogFilePath: String? = null
+    @Volatile
+    private var activeLogUsedFallback: Boolean = false
+    @Volatile
+    private var activeLogError: String? = null
+
+    /** 立即排空内存中待落盘的日志行并同步写入磁盘（供导出/分享使用）。 */
+    fun flushLogsSync() {
+        val batch = StringBuilder(4096)
+        while (true) {
+            val next = logWriteChannel.tryReceive().getOrNull() ?: break
+            batch.append(next).append('\n')
+        }
+        if (batch.isNotEmpty()) {
+            persistLogBatchSync(batch.toString())
+        }
+    }
+
+    fun getRuntimeLogStatus(context: android.content.Context): RuntimeLogStatus {
+        val ctx = context.applicationContext ?: context
+        val primaryDir = runCatching { ctx.getExternalFilesDir(null) }.getOrNull()
+        val fallbackDir = ctx.filesDir
+        val recordedFile = activeLogFilePath?.let { File(it) }?.takeIf { it.isFile }
+        val (file, isFallback) = if (recordedFile != null) {
+            recordedFile to activeLogUsedFallback
+        } else {
+            RuntimeLogFileWriter.resolveExisting(primaryDir, fallbackDir, LOG_FILE_NAME)
+        }
+        val expectedPath = file?.absolutePath
+            ?: primaryDir?.let { File(it, LOG_FILE_NAME).absolutePath }
+            ?: File(fallbackDir, LOG_FILE_NAME).absolutePath
+        return RuntimeLogStatus(
+            file = file,
+            path = expectedPath,
+            sizeBytes = file?.length() ?: 0L,
+            usedFallback = isFallback,
+            error = activeLogError,
+        )
+    }
+
     private fun persistLogBatchSync(text: String) {
         val ctx = appContext ?: return
-        runCatching {
-            val dir = ctx.getExternalFilesDir(null) ?: ctx.filesDir
-            val file = File(dir, LOG_FILE_NAME)
-            synchronized(logFileLock) {
-                if (file.exists() && file.length() > LOG_FILE_MAX_BYTES) {
-                    val tail = file.readText().takeLast((LOG_FILE_MAX_BYTES / 2).toInt())
-                    file.writeText(tail.substringAfter('\n', tail))
-                }
-                file.appendText(text)
+        val primaryDir = runCatching { ctx.getExternalFilesDir(null) }.getOrNull()
+        val fallbackDir = ctx.filesDir
+        val result = synchronized(logFileLock) {
+            RuntimeLogFileWriter.append(
+                primaryDir = primaryDir,
+                fallbackDir = fallbackDir,
+                fileName = LOG_FILE_NAME,
+                maxBytes = LOG_FILE_MAX_BYTES,
+                text = text,
+            )
+        }
+        val prevFallback = activeLogUsedFallback
+        val prevError = activeLogError
+        activeLogFilePath = result.file?.absolutePath
+        activeLogUsedFallback = result.usedFallback
+        activeLogError = result.error
+        if (result.file == null && result.error != null && result.error != prevError) {
+            runCatching { android.util.Log.e(TAG, "tavern-runtime.log write failed: ${result.error}") }
+        } else if (result.usedFallback && !prevFallback) {
+            runCatching {
+                android.util.Log.w(
+                    TAG,
+                    "tavern-runtime.log fell back to internal filesDir (${result.file?.absolutePath}); primary error=${result.error}",
+                )
             }
         }
     }
