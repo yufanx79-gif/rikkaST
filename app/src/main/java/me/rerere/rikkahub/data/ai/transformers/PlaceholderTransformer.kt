@@ -437,7 +437,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
         defaultProvider: PlaceholderProvider,
         envProvider: (() -> me.rerere.rikkahub.data.st.macro.MacroEnv)? = null,
     ): String {
-        if (text.indexOf('{') < 0) return text
+        if (text.indexOf("{") < 0) return text
         var result = text
         val placeholderCtx = pass.placeholderCtx
         val nestPasses = pass.nestPasses
@@ -453,13 +453,13 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
                 if (!result.contains("{{")) break
             }
         }
-        if (result.indexOf('{') < 0) return result
+        if (result.indexOf("{") < 0) return result
 
         // 非作用域 {{trim}} 后处理：去除周围的换行（对齐酒馆格式宏）
         if (result.contains("trim", ignoreCase = true)) {
             result = result.replace(trimRegex) { "" }
         }
-        if (result.indexOf('{') < 0) return result
+        if (result.indexOf("{") < 0) return result
 
         // 旧单花括号兼容：{cur_date} {char} 等（仅当文本真实包含该键名时才求值，避免对长文空扫 60 次）
         defaultProvider.placeholders.forEach { (key, placeholderInfo) ->

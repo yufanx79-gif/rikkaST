@@ -107,7 +107,7 @@ class TransformPerfHelpersTest {
         assertEquals("[Bob]u3", outPure[4].toText())
         assertEquals("[Alice]a3", outPure[5].toText())
 
-        val randomTemplate = pureTemplate.copy(inputSequence = "[{{random:1,2,3}}]")
+        val randomTemplate = pureTemplate.copy(inputSequence = "[{{random:1,2,3}}]", outputSequence = "")
         var randomCalls = 0
         val outRand = applyInstructFormatting(messages, randomTemplate, "Alice", "Bob") {
             randomCalls++
