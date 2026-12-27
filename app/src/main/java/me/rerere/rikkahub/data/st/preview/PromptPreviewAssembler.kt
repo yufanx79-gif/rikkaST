@@ -21,6 +21,7 @@ import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.PersonaInjectionPosition
 import me.rerere.rikkahub.data.model.PromptInjection
+import me.rerere.rikkahub.data.model.effectiveToolPolicy
 import me.rerere.rikkahub.data.model.isHidden
 import me.rerere.rikkahub.data.model.isTriggered
 import me.rerere.rikkahub.data.st.extensions.listExtensions
@@ -58,8 +59,12 @@ class PromptPreviewAssembler(
         // 1. 收集顶部已启用消息处理器
         val processors = collectActiveProcessors(settings, assistant, conversation, presetCfg)
 
-        // 2. 反查全部已启用预设组中每个 ModeInjection.id 对应的原始 identifier（多预设叠加完整去重，与 ExportSerializer.kt:516 一致）
-        val presetIdentifierById = buildPresetIdentifierLookup(settings.tavernPresets, activeGroupSet)
+        // 2. 反查全部已启用预设组中每个 ModeInjection.id 对应的原始 identifier（多预设叠加完整去重，兼容按 name 保留旧 UUID 的历史条目）
+        val presetIdentifierById = buildPresetIdentifierLookup(
+            rawPresetsJson = settings.tavernPresets,
+            activeGroups = activeGroupSet,
+            knownModeInjections = (settings.modeInjections + settings.promptInjections).distinctBy { it.id },
+        )
 
         // 3. 收集激活的 ModeInjection（严格对齐 PromptInjectionTransformer.kt:290-319）
         val allPromptInjectionIds = settings.promptInjections.map { it.id }.toSet()
@@ -75,23 +80,29 @@ class PromptPreviewAssembler(
             .distinctBy { it.id }
             .filter { item ->
                 if (!item.enabled) return@filter false
-                val matchedId = item.id in activeModeIds
-                val matchedPreset = item.presetGroup != null && item.presetGroup in activeGroupSet
-                if (!matchedId && !matchedPreset) return@filter false
-                // 对齐 LIVE（PromptInjectionTransformer.kt:723）：按 normal 生成类型过滤 injection_trigger
+                // 严格对齐 LIVE（PromptInjectionTransformer.kt:805-809）：只展示真实绑定的条目，不放行未绑定的预设条目
+                if (item.id !in activeModeIds) return@filter false
+                // 对齐 LIVE（PromptInjectionTransformer.kt:808）：按 normal 生成类型过滤 injection_trigger
                 if (item.triggers.isNotEmpty() &&
                     me.rerere.rikkahub.data.model.GenerationType.NORMAL.value !in item.triggers
                 ) return@filter false
-                // 避免与 PresetMarker 重复展示 main / jailbreak
                 val ident = presetIdentifierById[item.id]
+                // 被 disabledMarkers 禁用的槽位（含 AT_DEPTH 变体）在真实发送中不会下发
+                if (ident != null && ident in presetCfg.disabledMarkers &&
+                    (ident == "main" || ident == "jailbreak" || ident == "nsfw" || ident == "enhanceDefinitions")
+                ) return@filter false
+                // 避免与 PresetMarker 重复展示相对区 main / jailbreak / nsfw / enhanceDefinitions
                 if ((ident == "main" || ident == "jailbreak" || ident == "nsfw" || ident == "enhanceDefinitions") &&
                     item.position != InjectionPosition.AT_DEPTH
                 ) return@filter false
                 true
             }
 
-        // 4. 收集近期聊天记录（过滤 /hide 隐藏消息，限制 contextMessageLimit）
-        val visibleChat = conversation.currentMessages.filterNot { it.isHidden }
+        // 4. 收集近期聊天记录（对齐 GenerationLoop.kt:1061-1063：启用工具时保留含工具调用的隐藏消息）
+        val toolsEnabled = assistant.effectiveToolPolicy() != me.rerere.rikkahub.data.model.ToolPolicy.NONE
+        val visibleChat = conversation.currentMessages.filter { msg ->
+            !msg.isHidden || (toolsEnabled && msg.parts.any { it is me.rerere.ai.ui.UIMessagePart.Tool })
+        }
         val limit = assistant.contextMessageLimit
         val limitedChat = if (limit > 0 && visibleChat.size > limit) visibleChat.takeLast(limit) else visibleChat
         val scanDepth = settings.worldInfoDepth.coerceAtLeast(1)
@@ -123,8 +134,19 @@ class PromptPreviewAssembler(
         val activeLorebooks = settings.lorebooks.filter { book ->
             book.enabled && book.id in activeLorebookIds
         }
-        val userName = settings.displaySetting.userNickname.ifBlank { "User" }
-        val charName = assistant.name.ifBlank { "助手" }
+        val activePersonaForName = settings.personas
+            .firstOrNull { p -> p.id == settings.activePersonaId && p.enabled }
+        val userName = activePersonaForName?.name?.takeIf { it.isNotBlank() }
+            ?: settings.displaySetting.userNickname.ifBlank { "User" }
+        val charName = assistant.tavernData?.nickname?.takeIf { it.isNotBlank() }
+            ?: assistant.name.ifBlank { "助手" }
+        val anUserTurnCount = visibleChat.count { it.role == MessageRole.USER } + 1
+        val anInactiveReason = when {
+            settings.authorNoteInterval <= 0 -> "本轮未触发（间隔为 0 已暂停）"
+            settings.authorNoteInterval > 1 && (anUserTurnCount % settings.authorNoteInterval != 0) ->
+                "本轮未触发（间隔 ${settings.authorNoteInterval} 轮）"
+            else -> null
+        }
 
         val matchedLoreEntries = mutableListOf<Triple<Uuid, String, Pair<PromptInjection.RegexInjection, String?>>>()
         for (book in activeLorebooks) {
@@ -209,10 +231,10 @@ class PromptPreviewAssembler(
         val activePersona = settings.personas.find { it.id == settings.activePersonaId }
             ?.takeIf { it.enabled && it.description.isNotBlank() && (it.lockedCharacterIds.isEmpty() || assistant.id in it.lockedCharacterIds) }
 
-        val embeddedDepthBlocks = buildList {
-            depthModes.sortedWith(compareByDescending<PromptInjection.ModeInjection> { it.injectDepth }.thenBy { it.priority }).forEach { item ->
+        val embeddedDepthBlocksWithOrder = buildList {
+            depthModes.forEach { item ->
                 add(
-                    PromptPreviewBlock(
+                    item.injectionOrder to PromptPreviewBlock(
                         key = "mode_${item.id}",
                         origin = PromptSlotOrigin.ModeInjectionItem(
                             id = item.id,
@@ -231,10 +253,10 @@ class PromptPreviewAssembler(
                     )
                 )
             }
-            depthLores.sortedWith(compareByDescending<Triple<Uuid, String, Pair<PromptInjection.RegexInjection, String?>>> { it.third.first.injectDepth }.thenBy { it.third.first.priority }).forEach { (bookId, bookName, pair) ->
+            depthLores.forEach { (bookId, bookName, pair) ->
                 val (entry, inactiveReason) = pair
                 add(
-                    PromptPreviewBlock(
+                    100 to PromptPreviewBlock(
                         key = "lore_${bookId}_${entry.id}",
                         origin = PromptSlotOrigin.LorebookEntry(bookId, entry.id, bookName),
                         categoryLabel = "世界书",
@@ -251,15 +273,8 @@ class PromptPreviewAssembler(
                 )
             }
             if (settings.authorNoteEnabled && settings.authorNote.isNotBlank() && settings.authorNotePosition == AuthorNotePosition.IN_CHAT) {
-                val interval = settings.authorNoteInterval
-                val userMsgCount = limitedChat.count { it.role == MessageRole.USER } + 1
-                val inactiveReason = when {
-                    interval <= 0 -> "本轮未触发（间隔为 0 已暂停）"
-                    interval > 1 && (userMsgCount % interval != 0) -> "本轮未触发（间隔 $interval 轮）"
-                    else -> null
-                }
                 add(
-                    PromptPreviewBlock(
+                    100 to PromptPreviewBlock(
                         key = "authors_note",
                         origin = PromptSlotOrigin.AuthorsNote,
                         categoryLabel = "作者注",
@@ -271,13 +286,13 @@ class PromptPreviewAssembler(
                         priority = 0,
                         draggable = true,
                         isInsideChatHistory = true,
-                        inactiveReason = inactiveReason,
+                        inactiveReason = anInactiveReason,
                     )
                 )
             }
             if (activePersona != null && activePersona.position == PersonaInjectionPosition.AT_DEPTH && "personaDescription" !in presetCfg.disabledMarkers) {
                 add(
-                    PromptPreviewBlock(
+                    100 to PromptPreviewBlock(
                         key = "persona_${activePersona.id}",
                         origin = PromptSlotOrigin.Persona(activePersona.id),
                         categoryLabel = "人设",
@@ -294,15 +309,19 @@ class PromptPreviewAssembler(
             }
         }
 
-        // 折叠态下所有内嵌 AT_DEPTH 条目按统一规则排序：depth 降序 -> 同深度角色序 (system/user/assistant) -> priority 升序
-        val sortedEmbeddedDepthBlocks = embeddedDepthBlocks.sortedWith(
-            compareByDescending<PromptPreviewBlock> { it.injectDepth ?: 0 }
-                .thenBy { previewAtDepthRoleRank(it.role) }
-                .thenBy { it.priority ?: 0 }
-        )
+        // 折叠态下所有内嵌 AT_DEPTH 条目与 PromptInjectionTransformer / ST openai.js:842-864 对齐：
+        // depth 降序 -> injection_order 降序 -> 同 order 角色序 (system/user/assistant) -> priority 升序
+        val sortedEmbeddedDepthBlocks = embeddedDepthBlocksWithOrder.sortedWith(
+            compareByDescending<Pair<Int, PromptPreviewBlock>> { it.second.injectDepth ?: 0 }
+                .thenByDescending { it.first }
+                .thenBy { previewAtDepthRoleRank(it.second.role) }
+                .thenBy { it.second.priority ?: 0 }
+        ).map { it.second }
 
         val orderedSlots = if (presetCfg.orderedMarkers.isNotEmpty()) presetCfg.orderedMarkers else ST_BUILTIN_MARKERS
         val emittedModeIds = HashSet<Uuid>()
+        val hasDialogueExamples = assistant.tavernData?.mesExample.orEmpty().isNotBlank() &&
+            "dialogueExamples" !in presetCfg.disabledMarkers
         val blocks = buildList {
             // Author's Note (BEFORE_PROMPT) 位于最顶部
             if (settings.authorNoteEnabled && settings.authorNote.isNotBlank() && settings.authorNotePosition == AuthorNotePosition.BEFORE_PROMPT) {
@@ -318,6 +337,7 @@ class PromptPreviewAssembler(
                         injectDepth = null,
                         priority = null,
                         draggable = true,
+                        inactiveReason = anInactiveReason,
                     )
                 )
             }
@@ -338,7 +358,8 @@ class PromptPreviewAssembler(
             for (marker in effectiveOrder) {
                 if (!emittedMarkers.add(marker)) continue
                 val isDisabled = marker in presetCfg.disabledMarkers
-                if (isDisabled && marker != "main") continue
+                // main 与 chatHistory 即使禁用也需保留挂载点（main 后有 AFTER_SYSTEM_PROMPT/IN_PROMPT；chatHistory 禁用仅隐藏消息，AT_DEPTH 仍会注入）
+                if (isDisabled && marker != "main" && marker != "chatHistory") continue
                 when (marker) {
                     "main" -> {
                         if (!isDisabled) {
@@ -372,7 +393,15 @@ class PromptPreviewAssembler(
                                 emittedModeIds.add(it.id)
                                 add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
                             }
-                        // Author's Note (IN_PROMPT) 紧跟主系统提示词之后（对齐 PromptInjectionTransformer.kt:1644）
+                        if (!hasDialogueExamples) {
+                            relativeModes.filter { it.position == InjectionPosition.EM_TOP || it.position == InjectionPosition.EM_BOTTOM }
+                                .sortedWith(modeComparator())
+                                .forEach {
+                                    emittedModeIds.add(it.id)
+                                    add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
+                                }
+                        }
+                        // Author's Note (IN_PROMPT) 紧跟主系统提示词之后（对齐 PromptInjectionTransformer.kt）
                         if (settings.authorNoteEnabled && settings.authorNote.isNotBlank() && settings.authorNotePosition == AuthorNotePosition.IN_PROMPT) {
                             add(
                                 PromptPreviewBlock(
@@ -386,6 +415,7 @@ class PromptPreviewAssembler(
                                     injectDepth = null,
                                     priority = null,
                                     draggable = true,
+                                    inactiveReason = anInactiveReason,
                                 )
                             )
                         }
@@ -508,16 +538,13 @@ class PromptPreviewAssembler(
                             )
                         )
                         relativeLores.filter {
-                            it.third.first.position != InjectionPosition.BEFORE_CHARACTER &&
-                                it.third.first.position != InjectionPosition.AFTER_SYSTEM_PROMPT
+                            it.third.first.position == InjectionPosition.AFTER_CHARACTER
                         }.sortedBy { it.third.first.priority }
                             .forEach { (bookId, bookName, pair) ->
                                 add(pair.first.toRelativeLoreBlock(bookId, bookName, pair.second, charName, userName))
                             }
                         relativeModes.filter {
-                            it.position == InjectionPosition.AFTER_CHARACTER ||
-                                it.position == InjectionPosition.EM_TOP ||
-                                it.position == InjectionPosition.EM_BOTTOM
+                            it.position == InjectionPosition.AFTER_CHARACTER
                         }.sortedWith(modeComparator())
                             .forEach {
                                 emittedModeIds.add(it.id)
@@ -525,6 +552,17 @@ class PromptPreviewAssembler(
                             }
                     }
                     "dialogueExamples" -> {
+                        relativeModes.filter { it.position == InjectionPosition.EM_TOP }
+                            .sortedWith(modeComparator())
+                            .forEach {
+                                emittedModeIds.add(it.id)
+                                add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
+                            }
+                        relativeLores.filter { it.third.first.position == InjectionPosition.EM_TOP }
+                            .sortedBy { it.third.first.priority }
+                            .forEach { (bookId, bookName, pair) ->
+                                add(pair.first.toRelativeLoreBlock(bookId, bookName, pair.second, charName, userName))
+                            }
                         val ex = assistant.tavernData?.mesExample.orEmpty()
                         if (ex.isNotBlank()) {
                             add(
@@ -542,27 +580,46 @@ class PromptPreviewAssembler(
                                 )
                             )
                         }
+                        relativeModes.filter { it.position == InjectionPosition.EM_BOTTOM }
+                            .sortedWith(modeComparator())
+                            .forEach {
+                                emittedModeIds.add(it.id)
+                                add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
+                            }
+                        relativeLores.filter { it.third.first.position == InjectionPosition.EM_BOTTOM }
+                            .sortedBy { it.third.first.priority }
+                            .forEach { (bookId, bookName, pair) ->
+                                add(pair.first.toRelativeLoreBlock(bookId, bookName, pair.second, charName, userName))
+                            }
                     }
                     "chatHistory" -> {
+                        val chatDisabled = "chatHistory" in presetCfg.disabledMarkers
                         relativeModes.filter { it.position == InjectionPosition.TOP_OF_CHAT }
                             .sortedWith(modeComparator())
                             .forEach {
                                 emittedModeIds.add(it.id)
                                 add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
                             }
+                        val newChatHint = presetCfg.newChatPrompt?.takeIf { it.isNotBlank() }?.let { " · 含 new_chat_prompt" }.orEmpty()
                         // 聊天记录区顶/底视觉边界锚点 + 扁平可拖拽的内嵌 depth 条目
                         add(
                             PromptPreviewBlock(
                                 key = "chat_region_header",
                                 origin = PromptSlotOrigin.ChatRegionHeader(
-                                    totalMessageCount = limitedChat.size,
+                                    totalMessageCount = if (chatDisabled) 0 else limitedChat.size,
                                     embeddedDepthCount = sortedEmbeddedDepthBlocks.size,
                                     expanded = false,
                                 ),
                                 categoryLabel = "聊天记录",
-                                title = "聊天记录区（共 ${limitedChat.size} 条，点击展开/收起近期正文）",
+                                title = if (chatDisabled) {
+                                    "聊天记录区（已禁用 historical messages，AT_DEPTH 仍会注入）"
+                                } else {
+                                    "聊天记录区（共 ${limitedChat.size} 条，点击展开/收起近期正文）$newChatHint"
+                                },
                                 role = MessageRole.USER,
-                                plainBodyPreview = if (sortedEmbeddedDepthBlocks.isEmpty()) {
+                                plainBodyPreview = if (chatDisabled) {
+                                    "实际发包会清空历史消息，但保留下方 depth 注入条目"
+                                } else if (sortedEmbeddedDepthBlocks.isEmpty()) {
                                     "当前无深度注入条目，点击展开后可将条目拖到具体消息位置精调 depth"
                                 } else {
                                     "已包含 ${sortedEmbeddedDepthBlocks.size} 条深度注入条目（长按右侧 ≡ 可调序或拖出）"
@@ -571,9 +628,17 @@ class PromptPreviewAssembler(
                                 injectDepth = null,
                                 priority = null,
                                 draggable = false,
+                                inactiveReason = if (chatDisabled) "chatHistory 槽位已禁用" else null,
                             )
                         )
                         addAll(sortedEmbeddedDepthBlocks)
+                        // BOTTOM_OF_CHAT 在真实发包中插在最后一条消息之前（PromptInjectionTransformer.kt:2127）
+                        relativeModes.filter { it.position == InjectionPosition.BOTTOM_OF_CHAT }
+                            .sortedWith(modeComparator())
+                            .forEach {
+                                emittedModeIds.add(it.id)
+                                add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
+                            }
                         add(
                             PromptPreviewBlock(
                                 key = "chat_region_footer",
@@ -588,10 +653,8 @@ class PromptPreviewAssembler(
                                 draggable = false,
                             )
                         )
-                        relativeModes.filter {
-                            it.position == InjectionPosition.BOTTOM_OF_CHAT ||
-                                it.position == InjectionPosition.AFTER_DIALOG
-                        }.sortedWith(modeComparator())
+                        relativeModes.filter { it.position == InjectionPosition.AFTER_DIALOG }
+                            .sortedWith(modeComparator())
                             .forEach {
                                 emittedModeIds.add(it.id)
                                 add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
@@ -677,10 +740,37 @@ class PromptPreviewAssembler(
                 }
             }
 
-            // 兜底：其余尚未挂载的相对区 ModeInjection（如 ANTAGONIZE / AUTHOR_NOTE 等）
+            // 兜底：其余尚未挂载的相对区 ModeInjection（如 ANTAGONIZE / AUTHOR_NOTE / 未匹配 EM_* 等）
             relativeModes.filter { it.id !in emittedModeIds }
                 .sortedWith(modeComparator())
                 .forEach { add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName)) }
+
+            // 末尾预填充块（与 GenerationLoop.kt:1346-1359 完全一致）
+            val runtimePrefillOverride = me.rerere.rikkahub.data.st.script.StSlashRuntimeOverrides.assistantPrefill
+            val effectivePrefill = if (runtimePrefillOverride != null) {
+                runtimePrefillOverride.trim()
+            } else {
+                listOfNotNull(
+                    presetCfg.startReplyWith.takeIf { it.isNotBlank() },
+                    presetCfg.assistantPrefill?.takeIf { it.isNotBlank() },
+                ).distinct().joinToString("")
+            }
+            if (effectivePrefill.isNotBlank()) {
+                add(
+                    PromptPreviewBlock(
+                        key = "trailing_assistant_prefill",
+                        origin = PromptSlotOrigin.ReadOnlyRuntime("assistant_prefill"),
+                        categoryLabel = "预填充",
+                        title = "助手起手预填充 (assistantPrefill / startReplyWith)",
+                        role = MessageRole.ASSISTANT,
+                        plainBodyPreview = lightweightMacroPreview(PlainBodyPreviewExtractor.extract(effectivePrefill), charName, userName),
+                        position = null,
+                        injectDepth = null,
+                        priority = null,
+                        draggable = false,
+                    )
+                )
+            }
         }
 
         PromptPreviewSnapshot(
@@ -693,9 +783,21 @@ class PromptPreviewAssembler(
     }
 
     private fun modeComparator(): Comparator<PromptInjection.ModeInjection> = compareBy(
-        // 严格满足传递性，与 PromptInjectionTransformer.kt 保持完全一致：预设条目升序(桶0)，独立规则降序(桶1)
-        { if (it.presetGroup == null) 1 else 0 },
-        { if (it.presetGroup == null) -it.priority else it.priority },
+        // 与 PromptInjectionTransformer.kt 严格一致：explicitOrder 升序(桶0) → 预设条目升序(桶1) → 独立规则降序(桶2)
+        { inj ->
+            when {
+                inj.explicitOrder != null -> 0
+                inj.presetGroup == null -> 2
+                else -> 1
+            }
+        },
+        { inj ->
+            when {
+                inj.explicitOrder != null -> inj.explicitOrder
+                inj.presetGroup == null -> -inj.priority
+                else -> inj.priority
+            }
+        },
     )
 
     private fun previewAtDepthRoleRank(role: MessageRole): Int = when (role) {
@@ -746,7 +848,11 @@ class PromptPreviewAssembler(
         text.replace("{{char}}", charName, ignoreCase = true)
             .replace("{{user}}", userName, ignoreCase = true)
 
-    private fun buildPresetIdentifierLookup(rawPresetsJson: String, activeGroups: Set<String>): Map<Uuid, String> {
+    private fun buildPresetIdentifierLookup(
+        rawPresetsJson: String,
+        activeGroups: Set<String>,
+        knownModeInjections: List<PromptInjection.ModeInjection> = emptyList(),
+    ): Map<Uuid, String> {
         if (activeGroups.isEmpty() || rawPresetsJson.isBlank()) return emptyMap()
         return runCatching {
             val root = Json.parseToJsonElement(rawPresetsJson) as? JsonObject ?: return emptyMap()
@@ -762,10 +868,20 @@ class PromptPreviewAssembler(
                         else -> null
                     } ?: continue
                     val prompts = presetObj["prompts"] as? JsonArray ?: continue
+                    val identByName = LinkedHashMap<String, String>()
                     for (el in prompts) {
-                        val ident = (el as? JsonObject)?.get("identifier")?.jsonPrimitive?.contentOrNull
+                        val obj = el as? JsonObject ?: continue
+                        val ident = obj["identifier"]?.jsonPrimitive?.contentOrNull
                         if (!ident.isNullOrBlank()) {
                             put(PromptOrderSyncWriter.deterministicPresetEntryId(group, ident), ident)
+                            val pName = obj["name"]?.jsonPrimitive?.contentOrNull
+                            if (!pName.isNullOrBlank()) identByName.putIfAbsent(pName, ident)
+                        }
+                    }
+                    // 兼容 StTavernSections.applyPresetBundleToSettings 按 name 保留旧 UUID 的历史条目
+                    for (item in knownModeInjections) {
+                        if (item.presetGroup == group && item.id !in this) {
+                            identByName[item.name]?.let { put(item.id, it) }
                         }
                     }
                 }
@@ -813,7 +929,7 @@ class PromptPreviewAssembler(
             )
         }
         // 3) 酒馆助手 / JS-Slash-Runner 脚本
-        parseEnabledTavernScripts(buildTavernScriptsJson(assistant, settings)).forEach { scriptName ->
+        parseEnabledTavernScripts(buildTavernScriptsJson(assistant, settings, conversation.modeInjectionIds)).forEach { scriptName ->
             add(
                 ActiveProcessorBadge(
                     id = "jsr_$scriptName",
@@ -876,6 +992,11 @@ class PromptPreviewAssembler(
                 sp.finalRequestProcessing.enabled
             )
         if (hasActiveSpreset) {
+            val detail = if (sp.finalRequestProcessing.enabled) {
+                "发前将在 WebView 运行 SPreset FinalRequestProcessing 动态改写最终消息与工具结构"
+            } else {
+                "发前执行预设扩展注入 / 合并 / 最终请求改写"
+            }
             add(
                 ActiveProcessorBadge(
                     id = "spreset_pipeline",
@@ -883,7 +1004,29 @@ class PromptPreviewAssembler(
                     category = "SPreset",
                     channel = ProcessorChannel.PRE_SEND,
                     isBlackBoxJsHook = true,
-                    detail = "发前执行预设扩展注入 / 合并 / 最终请求改写",
+                    detail = detail,
+                )
+            )
+        }
+        if (presetCfg.useSysPrompt == false) {
+            add(
+                ActiveProcessorBadge(
+                    id = "preset_no_sysprompt",
+                    name = "禁用 systemInstruction",
+                    category = "发包策略",
+                    channel = ProcessorChannel.PRE_SEND,
+                    detail = "预设设置了 use_makersuite_sysprompt/use_sysprompt=false，前导 SYSTEM 将转为 USER 发送",
+                )
+            )
+        }
+        if (presetCfg.namesBehavior == 0 || presetCfg.namesBehavior == 2) {
+            add(
+                ActiveProcessorBadge(
+                    id = "preset_names_behavior",
+                    name = "不拼入说话人前缀",
+                    category = "发包策略",
+                    channel = ProcessorChannel.PRE_SEND,
+                    detail = "预设 names_behavior=${presetCfg.namesBehavior}，正文不会自动添加 name: 前缀",
                 )
             )
         }

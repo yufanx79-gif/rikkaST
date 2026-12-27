@@ -101,6 +101,12 @@ data class TextGenerationParams(
      * 默认 null = 不下发任何扩展字段，保证商用严格校验 API 零回归。
      */
     val advancedSamplers: AdvancedSamplers? = null,
+    /** 指定必须调用的单一函数名（仅在 toolChoice == REQUIRED 时生效），对齐 OpenAI/Gemini allowedFunctionNames。 */
+    val forcedToolName: String? = null,
+    /** 对齐 ST use_sysprompt / use_makersuite_sysprompt：true=前导 system 入 systemInstruction；false=全部转为 user；null=保持默认兼容。 */
+    val useSystemInstruction: Boolean? = null,
+    /** 预设 show_thoughts 提示（仅在未显式关闭思考时生效）。 */
+    val includeThoughtsOverride: Boolean? = null,
 )
 
 @Serializable

@@ -539,6 +539,7 @@ sealed class PromptInjection {
         val injectionOrder: Int = 0,                     // ST prompts[].injection_order（absolute 注入的同深度排序）
         val triggers: List<String> = emptyList(),        // ST prompts[].injection_trigger（生成类型过滤；在 PromptInjectionTransformer 中按 generationType 过滤）
         val forbidOverrides: Boolean = false,            // ST prompts[].forbid_overrides（暂只存，本 App 无 override 机制）
+        val explicitOrder: Int? = null,                  // 预览拖拽跨组（预设条目 vs 独立规则）统一升序键；null 回落原桶序
     ) : PromptInjection()
 
     /**

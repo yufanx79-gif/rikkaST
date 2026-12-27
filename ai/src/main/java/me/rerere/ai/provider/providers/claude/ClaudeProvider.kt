@@ -423,9 +423,15 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
     ): JsonObject {
         return buildJsonObject {
             put("model", params.model.modelId)
+            // system prompt：收集全部前导 SYSTEM 消息（useSystemInstruction=false 时全部转 user），避免静默丢弃第 2+ 条 SYSTEM
+            val leadingSystemCount = if (params.useSystemInstruction != false) {
+                messages.indexOfFirst { it.role != MessageRole.SYSTEM }.let { if (it < 0) messages.size else it }
+            } else {
+                0
+            }
             put(
                 "messages",
-                buildMessages(messages, providerSetting.promptCaching, providerSetting.promptCacheTtl)
+                buildMessages(messages.drop(leadingSystemCount), providerSetting.promptCaching, providerSetting.promptCacheTtl)
             )
             put("max_tokens", params.maxTokens ?: 64_000)
 
@@ -444,9 +450,13 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
 
             put("stream", stream)
 
-            // system prompt
-            val systemMessage = messages.firstOrNull { it.role == MessageRole.SYSTEM }
-            val systemTextParts = systemMessage?.parts?.filterIsInstance<UIMessagePart.Text>().orEmpty()
+            val systemTextParts = if (leadingSystemCount > 0) {
+                messages.take(leadingSystemCount)
+                    .flatMap { it.parts.filterIsInstance<UIMessagePart.Text>() }
+                    .filter { it.text.isNotEmpty() }
+            } else {
+                emptyList()
+            }
             if (systemTextParts.isNotEmpty()) {
                 put("system", buildJsonArray {
                     systemTextParts.forEachIndexed { index, part ->
@@ -530,7 +540,13 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
                 }
                 if (useFunctionTools && params.toolChoice == me.rerere.ai.provider.ToolChoice.REQUIRED) {
                     putJsonObject("tool_choice") {
-                        put("type", "any")
+                        val allowed = params.forcedToolName?.takeIf { name -> params.tools.any { it.name == name } }
+                        if (allowed != null) {
+                            put("type", "tool")
+                            put("name", allowed)
+                        } else {
+                            put("type", "any")
+                        }
                     }
                 }
             }
@@ -548,7 +564,7 @@ class ClaudeProvider(private val client: OkHttpClient, context: Context? = null)
         promptCacheTtl: ClaudePromptCacheTtl
     ) = buildJsonArray {
         messages
-            .filter { it.isValidToUpload() && it.role != MessageRole.SYSTEM }
+            .filter { it.isValidToUpload() }
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
                     addAssistantMessage(message)

@@ -376,17 +376,39 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
     private fun buildCompletionRequestBody(
         messages: List<UIMessage>,
         params: TextGenerationParams
-    ): JsonObject = buildJsonObject {
-        // System message if available
-        val systemMessage = messages.firstOrNull { it.role == MessageRole.SYSTEM }
-        if (systemMessage != null && !params.model.outputModalities.contains(Modality.IMAGE)) {
+    ): JsonObject {
+        // 从 customBody 中提取 ST 预设注入的 OpenAI snake_case 采样键，映射到 Gemini generationConfig camelCase，
+        // 并过滤掉 Gemini 原生 API 不接受的 OpenRouter/OpenAI 专属键（如 top_a、min_p、repetition_penalty 等）。
+        val geminiDroppedRootKeys = setOf(
+            "top_k", "stop", "seed", "frequency_penalty", "presence_penalty",
+            "top_a", "min_p", "repetition_penalty", "logit_bias", "guidance_scale", "negative_prompt",
+        )
+        val customByKey = params.customBody.associateBy { it.key }
+        val filteredCustomBody = params.customBody.filterNot { it.key in geminiDroppedRootKeys }
+        return buildJsonObject {
+        val useSysPrompt = params.useSystemInstruction != false
+        val outputsImage = params.model.outputModalities.contains(Modality.IMAGE)
+
+        // 对齐 ST 1.19.0 src/prompt-converters.js:435-463：
+        // - useSysPrompt=true（含未指定 null 的默认兼容路径）：收集全部「前导」SYSTEM 消息拼进 systemInstruction（以 \n\n 分隔，而非仅首条且 ", " 拼接）
+        // - useSysPrompt=false 或位于非前导位置的 SYSTEM 消息：转入 contents 作为 user，绝不静默丢弃！
+        val leadingSystemCount = if (useSysPrompt && !outputsImage) {
+            messages.indexOfFirst { it.role != MessageRole.SYSTEM }.let { if (it < 0) messages.size else it }
+        } else {
+            0
+        }
+        val leadingSystemTexts = if (leadingSystemCount > 0) {
+            messages.take(leadingSystemCount)
+                .map { msg -> msg.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text } }
+                .filter { it.isNotBlank() }
+        } else {
+            emptyList()
+        }
+        if (leadingSystemTexts.isNotEmpty() && !outputsImage) {
             put("systemInstruction", buildJsonObject {
                 putJsonArray("parts") {
                     add(buildJsonObject {
-                        put(
-                            "text",
-                            systemMessage.parts.filterIsInstance<UIMessagePart.Text>()
-                                .joinToString { it.text })
+                        put("text", leadingSystemTexts.joinToString("\n\n"))
                     })
                 }
             })
@@ -397,7 +419,28 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
             if (params.temperature != null) put("temperature", params.temperature)
             if (params.topP != null) put("topP", params.topP)
             if (params.maxTokens != null) put("maxOutputTokens", params.maxTokens)
-            if (params.model.outputModalities.contains(Modality.IMAGE)) {
+            customByKey["top_k"]?.value?.let { v ->
+                (v as? JsonPrimitive)?.intOrNull?.takeIf { it > 0 }?.let { put("topK", it) }
+            }
+            customByKey["seed"]?.value?.let { v ->
+                (v as? JsonPrimitive)?.intOrNull?.takeIf { it >= 0 }?.let { put("seed", it) }
+            }
+            customByKey["frequency_penalty"]?.value?.let { v ->
+                (v as? JsonPrimitive)?.contentOrNull?.toFloatOrNull()?.takeIf { it != 0f }?.let { put("frequencyPenalty", it) }
+            }
+            customByKey["presence_penalty"]?.value?.let { v ->
+                (v as? JsonPrimitive)?.contentOrNull?.toFloatOrNull()?.takeIf { it != 0f }?.let { put("presencePenalty", it) }
+            }
+            customByKey["stop"]?.value?.let { v ->
+                val stops = (v as? JsonArray)
+                    ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf { s -> s.isNotEmpty() && s.length <= 16 } }
+                    ?.take(5)
+                    .orEmpty()
+                if (stops.isNotEmpty()) {
+                    putJsonArray("stopSequences") { stops.forEach { add(JsonPrimitive(it)) } }
+                }
+            }
+            if (outputsImage) {
                 put("responseModalities", buildJsonArray {
                     add(JsonPrimitive("TEXT"))
                     add(JsonPrimitive("IMAGE"))
@@ -405,7 +448,7 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
             }
             if (params.model.abilities.contains(ModelAbility.REASONING)) {
                 put("thinkingConfig", buildJsonObject {
-                    put("includeThoughts", true)
+                    put("includeThoughts", params.includeThoughtsOverride ?: true)
 
                     val isGeminiPro =
                         params.model.modelId.contains(Regex("2\\.5.*pro", RegexOption.IGNORE_CASE))
@@ -440,10 +483,10 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
             }
         })
 
-        // Contents (user messages)
+        // Contents (non-leading SYSTEM messages are converted to user instead of dropped)
         put(
             "contents",
-            buildContents(messages)
+            buildContents(messages.drop(leadingSystemCount))
         )
 
         // Client function tools and model built-in tools share the same array.
@@ -512,6 +555,13 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 if (useFunctionTools && params.toolChoice == me.rerere.ai.provider.ToolChoice.REQUIRED) {
                     put("functionCallingConfig", buildJsonObject {
                         put("mode", "ANY")
+                        params.forcedToolName
+                            ?.takeIf { name -> params.tools.any { it.name == name } }
+                            ?.let { allowed ->
+                                putJsonArray("allowedFunctionNames") {
+                                    add(JsonPrimitive(allowed))
+                                }
+                            }
                     })
                 }
             })
@@ -540,7 +590,8 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
                 put("threshold", "OFF")
             })
         }
-    }.mergeCustomBody(params.customBody)
+    }.mergeCustomBody(filteredCustomBody)
+    }
 
     private fun commonRoleToGoogleRole(role: MessageRole): String {
         return when (role) {
@@ -720,16 +771,44 @@ class GoogleProvider(private val client: OkHttpClient, context: Context? = null)
     }
 
     private fun buildContents(messages: List<UIMessage>): JsonArray {
-        return buildJsonArray {
-            messages
-                .filter { it.role != MessageRole.SYSTEM && it.isValidToUpload() }
-                .forEach { message ->
-                    if (message.role == MessageRole.ASSISTANT) {
-                        addModelMessage(message)
-                    } else {
-                        addUserMessage(message)
-                    }
+        val uploadable = messages.filter { it.isValidToUpload() }
+        // 对齐 ST 1.19.0 src/prompt-converters.js:435-463, 600-618：
+        // - remaining SYSTEM / TOOL 消息映射为 user
+        // - 相邻同角色（user/model）纯文本内容以 "\n\n" 合并（保留带 tool/image/reasoning metadata 的独立边界）
+        val merged = mutableListOf<UIMessage>()
+        for (raw in uploadable) {
+            val normalizedRole = when (raw.role) {
+                MessageRole.ASSISTANT -> MessageRole.ASSISTANT
+                MessageRole.SYSTEM, MessageRole.TOOL, MessageRole.USER -> MessageRole.USER
+            }
+            val candidate = if (raw.role == normalizedRole) raw else raw.copy(role = normalizedRole)
+            val prev = merged.lastOrNull()
+            val canMerge = prev != null &&
+                prev.role == candidate.role &&
+                prev.name == candidate.name &&
+                prev.parts.all { it is UIMessagePart.Text && it.metadata == null } &&
+                candidate.parts.all { it is UIMessagePart.Text && it.metadata == null }
+            if (canMerge) {
+                val prevText = prev.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                val nextText = candidate.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
+                val joined = when {
+                    prevText.isEmpty() -> nextText
+                    nextText.isEmpty() -> prevText
+                    else -> "$prevText\n\n$nextText"
                 }
+                merged[merged.lastIndex] = prev.copy(parts = listOf(UIMessagePart.Text(joined)))
+            } else {
+                merged += candidate
+            }
+        }
+        return buildJsonArray {
+            merged.forEach { message ->
+                if (message.role == MessageRole.ASSISTANT) {
+                    addModelMessage(message)
+                } else {
+                    addUserMessage(message)
+                }
+            }
         }
     }
 

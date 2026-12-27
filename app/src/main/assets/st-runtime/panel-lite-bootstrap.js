@@ -88,24 +88,118 @@
   };
 
   let lastReportedHeight = 0, lastMountedHtml = '', resizeObserver = null, mutationObserver = null;
+  const activeHeightTransitions = new Set();
+  let transitionFallbackTimer = null;
+  const HEIGHT_TRANSITION_PROPS = /^(?:height|max-height|min-height|padding|padding-top|padding-bottom|margin|margin-top|margin-bottom|grid-template-rows|flex-basis|all)$/i;
   const getScope = () => document.getElementById('rikka-panel-root') || document.body;
+
+  function parseMaxTransitionMs(el) {
+    try {
+      const cs = root.getComputedStyle ? root.getComputedStyle(el) : null;
+      if (!cs) return 600;
+      const durs = String(cs.transitionDuration || '0s').split(',').map((s) => parseFloat(s) * (s.trim().endsWith('ms') ? 1 : 1000) || 0);
+      const dels = String(cs.transitionDelay || '0s').split(',').map((s) => parseFloat(s) * (s.trim().endsWith('ms') ? 1 : 1000) || 0);
+      let maxMs = 0;
+      for (let i = 0; i < Math.max(durs.length, dels.length); i++) {
+        maxMs = Math.max(maxMs, (durs[i] || 0) + (dels[i] || 0));
+      }
+      return Math.min(Math.max(maxMs, 150), 1500);
+    } catch (_) { return 600; }
+  }
 
   function measureHeight() {
     try {
       const c = getScope();
-      const h = Math.ceil(Math.max(c ? c.scrollHeight : 0, document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0));
+      const bodyCs = document.body && root.getComputedStyle ? root.getComputedStyle(document.body) : null;
+      const bodyPad = bodyCs ? ((parseFloat(bodyCs.paddingTop) || 0) + (parseFloat(bodyCs.paddingBottom) || 0)) : 0;
+      const scopeH = c ? (c.scrollHeight || 0) + bodyPad : 0;
+      const h = Math.ceil(Math.max(scopeH, document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0));
       return h > 0 ? h : 0;
     } catch (_) { return 0; }
   }
 
-  function reportHeightIfChanged(force) {
+  function predictTransitionTargetHeight(el, prop) {
+    const curPanelH = measureHeight();
+    try {
+      if (prop === 'max-height' || prop === 'height' || prop === 'all') {
+        const curRect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+        const curElH = curRect ? curRect.height : 0;
+        let targetElH = -1;
+        if (el.getAnimations) {
+          for (const anim of el.getAnimations()) {
+            const p = anim && anim.transitionProperty ? String(anim.transitionProperty).toLowerCase() : '';
+            if ((p === 'max-height' || p === 'height') && anim.effect && typeof anim.effect.getKeyframes === 'function') {
+              const kfs = anim.effect.getKeyframes();
+              if (kfs && kfs.length >= 2) {
+                const rawEnd = kfs[kfs.length - 1][p === 'max-height' ? 'maxHeight' : 'height'];
+                const parsed = parseFloat(rawEnd);
+                if (isFinite(parsed) && String(rawEnd).endsWith('px')) {
+                  targetElH = p === 'max-height' ? Math.min(parsed, el.scrollHeight || parsed) : parsed;
+                }
+              }
+            }
+          }
+        }
+        if (targetElH < 0 && el.style) {
+          const rawMax = el.style.maxHeight;
+          const parsedMax = parseFloat(rawMax);
+          if (isFinite(parsedMax) && String(rawMax).trim().endsWith('px')) {
+            targetElH = Math.min(parsedMax, el.scrollHeight || parsedMax);
+          }
+        }
+        if (targetElH > curElH + 1) {
+          return Math.ceil(curPanelH + (targetElH - curElH));
+        }
+      }
+    } catch (_) {}
+    return curPanelH;
+  }
+
+  function reportHeightIfChanged(force, overrideH) {
     if (offscreenPaused && !force) return;
-    const h = measureHeight();
-    if (h > 0 && (force || Math.abs(h - lastReportedHeight) >= 2)) {
+    if (!force && activeHeightTransitions.size > 0) return;
+    const h = typeof overrideH === 'number' && overrideH > 0 ? Math.ceil(overrideH) : measureHeight();
+    if (h > 0 && (force || Math.abs(h - lastReportedHeight) > 4)) {
       lastReportedHeight = h;
       try { if (root.RikkaPanel && typeof root.RikkaPanel.panelResize === 'function') root.RikkaPanel.panelResize(h); } catch (_) {}
     }
   }
+
+  function scheduleTransitionSettle(ms) {
+    if (transitionFallbackTimer) clearTimeout(transitionFallbackTimer);
+    transitionFallbackTimer = setTimeout(() => {
+      transitionFallbackTimer = null;
+      activeHeightTransitions.clear();
+      reportHeightIfChanged(false);
+    }, ms);
+  }
+
+  try {
+    document.addEventListener('transitionrun', (ev) => {
+      const target = ev && ev.target;
+      const prop = ev && ev.propertyName ? String(ev.propertyName) : '';
+      if (!target || !HEIGHT_TRANSITION_PROPS.test(prop)) return;
+      const sc = getScope();
+      if (sc && !sc.contains(target) && target !== sc) return;
+      activeHeightTransitions.add(target);
+      const predicted = predictTransitionTargetHeight(target, prop);
+      if (predicted > lastReportedHeight + 4) {
+        reportHeightIfChanged(true, predicted);
+      }
+      scheduleTransitionSettle(parseMaxTransitionMs(target) + 160);
+    }, true);
+    const onTransDone = (ev) => {
+      const target = ev && ev.target;
+      if (!target || !activeHeightTransitions.has(target)) return;
+      activeHeightTransitions.delete(target);
+      if (activeHeightTransitions.size === 0) {
+        if (transitionFallbackTimer) { clearTimeout(transitionFallbackTimer); transitionFallbackTimer = null; }
+        reportHeightIfChanged(false);
+      }
+    };
+    document.addEventListener('transitionend', onTransDone, true);
+    document.addEventListener('transitioncancel', onTransDone, true);
+  } catch (_) {}
 
   function executeInlineScripts(container) {
     for (const oldScript of Array.from(container.querySelectorAll('script'))) {
@@ -131,8 +225,16 @@
         resizeObserver.observe(container);
       }
       let mutRafScheduled = false;
-      const scheduleMeasure = () => {
-        if (offscreenPaused || mutRafScheduled) return;
+      const scheduleMeasure = (mutations) => {
+        if (offscreenPaused || mutRafScheduled || activeHeightTransitions.size > 0) return;
+        if (Array.isArray(mutations) && mutations.length > 0) {
+          const relevant = mutations.some((m) => {
+            if (m.type !== 'attributes') return true;
+            const attr = String(m.attributeName || '').toLowerCase();
+            return attr === 'style' || attr === 'class' || attr === 'open' || attr === 'hidden';
+          });
+          if (!relevant) return;
+        }
         mutRafScheduled = true;
         const run = () => { mutRafScheduled = false; reportHeightIfChanged(false); };
         if (origRaf) origRaf(run); else setTimeout(run, 16);

@@ -45,6 +45,7 @@ import { ChatCompletionService } from './st-compat/custom-request.js';
 import { oai_settings as stCompatOaiSettings } from './st-compat/openai.js';
 import { timestampToMoment as stCompatTimestampToMoment } from './st-compat/utils.js';
 import { QuickReplyApi as stCompatQuickReplyApiClass, quickReplyApi as stCompatQuickReplyApi } from './st-compat/extensions/quick-reply/index.js';
+import { MacroRegistry as stCompatMacroRegistry } from './st-compat/macros/engine/MacroRegistry.js';
 
 // ---------------------------------------------------------------- ESM 库（zod / yaml）
 import * as zodModule from './vendor/lib/zod.esm.js';
@@ -109,12 +110,13 @@ const LOG_PREFIX = '[RikkaTavern]';
                 if (s && typeof s.wake === 'function') s.wake();
             } catch (_e) { /* noop */ }
         };
-        window.__rikkaApiFinish = function (reqId, status) {
+        window.__rikkaApiFinish = function (reqId, status, httpStatus) {
             try {
                 const s = window.__rikkaApiStreams && window.__rikkaApiStreams[reqId];
                 if (!s) return;
                 s.finished = true;
                 s.status = status || 'DONE';
+                s.httpStatus = Number(httpStatus) || (s.status === 'DONE' ? 200 : 500);
                 delete window.__rikkaApiStreams[reqId];
                 if (typeof s.close === 'function') s.close();
             } catch (_e) { /* noop */ }
@@ -153,8 +155,10 @@ const LOG_PREFIX = '[RikkaTavern]';
 
             if (!isStreaming) {
                 return await new Promise((resolve) => {
-                    window.__rikkaApiStreams[reqId] = {
+                    const nonStreamState = {
                         finished: false,
+                        status: 'DONE',
+                        httpStatus: 200,
                         wake: function () {},
                         close: function () {
                             const chunks = (window.__rikkaApiPending[reqId] || []).slice();
@@ -166,9 +170,11 @@ const LOG_PREFIX = '[RikkaTavern]';
                                 model: parsedReq.model || '',
                                 choices: [{ index: 0, message: { role: 'assistant', content: '' }, finish_reason: 'stop' }],
                             });
-                            resolve(jsonResponse(fullBody, 200));
+                            const respStatus = Number(nonStreamState.httpStatus) || (nonStreamState.status === 'DONE' ? 200 : 500);
+                            resolve(jsonResponse(fullBody, respStatus));
                         },
                     };
+                    window.__rikkaApiStreams[reqId] = nonStreamState;
                     try {
                         callBridge('chatCompletionStart', reqId, body);
                     } catch (err) {
@@ -227,10 +233,22 @@ const LOG_PREFIX = '[RikkaTavern]';
             });
         };
 
-        const handleStatus = async () => {
+        const handleStatus = async (url, options) => {
             try {
-                const res = callBridge('chatCompletionStatus');
-                if (typeof res === 'string' && res.length) return jsonResponse(res, 200);
+                const body = (options && options.body) ? await readBody(url, options) : '';
+                const res = (body && bridge && typeof bridge.chatCompletionStatusWithBody === 'function')
+                    ? callBridge('chatCompletionStatusWithBody', body)
+                    : callBridge('chatCompletionStatus');
+                if (typeof res === 'string' && res.length) {
+                    let parsed = null;
+                    try { parsed = JSON.parse(res); } catch (_ep) { parsed = null; }
+                    if (parsed && typeof parsed === 'object' && typeof parsed.__rikkaHttpStatus === 'number') {
+                        const httpStatus = parsed.__rikkaHttpStatus;
+                        delete parsed.__rikkaHttpStatus;
+                        return jsonResponse(parsed, httpStatus);
+                    }
+                    return jsonResponse(res, 200);
+                }
             } catch (e) {
                 callBridge('log', 'warn', '[a1] chatCompletionStatus bridge failed: ' + String(e && e.message || e));
             }
@@ -259,8 +277,12 @@ const LOG_PREFIX = '[RikkaTavern]';
                 const bodyObj = JSON.parse((await readBody(url, options)) || '{}');
                 const rawPath = String(bodyObj.path || bodyObj.name || '');
                 const cleanName = rawPath.replace(/^\/?user\/files\//, '');
-                callBridge('deleteUserFile', cleanName);
-                if (window.__rikkaMemFiles) delete window.__rikkaMemFiles[cleanName];
+                const deleted = Boolean(callBridge('deleteUserFile', cleanName));
+                const hadMem = Boolean(window.__rikkaMemFiles && Object.prototype.hasOwnProperty.call(window.__rikkaMemFiles, cleanName));
+                if (hadMem) delete window.__rikkaMemFiles[cleanName];
+                if (!deleted && !hadMem) {
+                    return jsonResponse({ ok: false, error: 'File not found' }, 404);
+                }
                 return jsonResponse({ ok: true }, 200);
             } catch (e) {
                 return jsonResponse({ error: { message: String(e && e.message || e) } }, 400);
@@ -297,10 +319,16 @@ const LOG_PREFIX = '[RikkaTavern]';
         const handleImagesUpload = async (url, options) => {
             try {
                 const bodyObj = JSON.parse((await readBody(url, options)) || '{}');
-                const format = String(bodyObj.format || 'png').replace(/[^a-zA-Z0-9]/g, '') || 'png';
+                const explicitFmt = bodyObj.format ? String(bodyObj.format).replace(/[^a-zA-Z0-9]/g, '').toLowerCase() : '';
+                const format = explicitFmt || 'png';
                 const charFolder = String(bodyObj.ch_name || 'default').replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
                 const rawFilename = String(bodyObj.filename || (Date.now() + '.' + format));
-                const filename = /\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i.test(rawFilename) ? rawFilename : (rawFilename + '.' + format);
+                const extMatch = rawFilename.match(/\.(png|jpe?g|webp|gif|bmp|avif|svg)$/i);
+                const filename = extMatch
+                    ? (explicitFmt && extMatch[1].toLowerCase() !== explicitFmt
+                        ? rawFilename.slice(0, -extMatch[0].length) + '.' + explicitFmt
+                        : rawFilename)
+                    : (rawFilename + '.' + format);
                 const dataB64 = String(bodyObj.image || bodyObj.data || '').replace(/^data:[^;]+;base64,/, '');
                 const savedPath = callBridge('writeUserImageBase64', charFolder, filename, dataB64);
                 window.__rikkaMemImages = window.__rikkaMemImages || {};
@@ -324,11 +352,14 @@ const LOG_PREFIX = '[RikkaTavern]';
             }
         };
 
-        const handleImagesList = async (url, options) => {
+        const handleImagesList = async (url, options, p) => {
             try {
                 const bodyText = await readBody(url, options);
                 const bodyObj = bodyText ? JSON.parse(bodyText) : {};
-                const folder = String(bodyObj.folder || bodyObj.ch_name || 'default');
+                const pathFolder = (typeof p === 'string' && p.indexOf('/api/images/list/') === 0)
+                    ? decodeURIComponent(p.slice('/api/images/list/'.length).split('?')[0])
+                    : '';
+                const folder = String(pathFolder || bodyObj.folder || bodyObj.ch_name || 'default');
                 const sortField = String(bodyObj.sortField || 'date');
                 const sortOrder = String(bodyObj.sortOrder || 'desc');
                 const namesJson = callBridge('listUserImageNamesJson', folder, sortField, sortOrder);
@@ -353,8 +384,12 @@ const LOG_PREFIX = '[RikkaTavern]';
             try {
                 const bodyObj = JSON.parse((await readBody(url, options)) || '{}');
                 const relPath = String(bodyObj.path || '').replace(/^\/?user\/images\//, '');
-                callBridge('deleteUserImage', relPath);
-                if (window.__rikkaMemImages) delete window.__rikkaMemImages[relPath];
+                const deleted = Boolean(callBridge('deleteUserImage', relPath));
+                const hadMem = Boolean(window.__rikkaMemImages && Object.prototype.hasOwnProperty.call(window.__rikkaMemImages, relPath));
+                if (hadMem) delete window.__rikkaMemImages[relPath];
+                if (!deleted && !hadMem) {
+                    return jsonResponse({ ok: false, error: 'Image not found' }, 404);
+                }
                 return jsonResponse({ ok: true }, 200);
             } catch (e) {
                 return jsonResponse({ error: { message: String(e && e.message || e) } }, 400);
@@ -741,6 +776,43 @@ const LOG_PREFIX = '[RikkaTavern]';
             }
         } catch (_eIdbWrap) { /* noop */ }
 
+        if (typeof window.XMLHttpRequest === 'function' && !window.XMLHttpRequest.prototype.__rikkaFilesUploadPatched) {
+            const origXhrOpen = window.XMLHttpRequest.prototype.open;
+            const origXhrSend = window.XMLHttpRequest.prototype.send;
+            window.XMLHttpRequest.prototype.open = function (method, url) {
+                this.__rikkaMethod = String(method || 'GET').toUpperCase();
+                this.__rikkaUrl = String(url || '');
+                return origXhrOpen.apply(this, arguments);
+            };
+            window.XMLHttpRequest.prototype.send = function (body) {
+                const p = pathOf(this.__rikkaUrl || '');
+                if (this.__rikkaMethod === 'POST' && p === '/api/files/upload') {
+                    const xhr = this;
+                    const bodyText = (typeof body === 'string') ? body : (body ? String(body) : '{}');
+                    handleFilesUpload(this.__rikkaUrl, { method: 'POST', body: bodyText }).then(async (resp) => {
+                        const txt = await resp.text();
+                        Object.defineProperty(xhr, 'readyState', { value: 4, configurable: true });
+                        Object.defineProperty(xhr, 'status', { value: resp.status, configurable: true });
+                        Object.defineProperty(xhr, 'statusText', { value: resp.ok ? 'OK' : 'Error', configurable: true });
+                        Object.defineProperty(xhr, 'responseText', { value: txt, configurable: true });
+                        Object.defineProperty(xhr, 'response', { value: xhr.responseType === 'json' ? (() => { try { return JSON.parse(txt); } catch (_e) { return null; } })() : txt, configurable: true });
+                        if (typeof xhr.onreadystatechange === 'function') xhr.onreadystatechange();
+                        if (typeof xhr.onload === 'function') xhr.onload();
+                        if (typeof xhr.onloadend === 'function') xhr.onloadend();
+                    }).catch((err) => {
+                        Object.defineProperty(xhr, 'readyState', { value: 4, configurable: true });
+                        Object.defineProperty(xhr, 'status', { value: 500, configurable: true });
+                        Object.defineProperty(xhr, 'responseText', { value: JSON.stringify({ error: { message: String(err && err.message || err) } }), configurable: true });
+                        if (typeof xhr.onerror === 'function') xhr.onerror(err);
+                        if (typeof xhr.onloadend === 'function') xhr.onloadend();
+                    });
+                    return;
+                }
+                return origXhrSend.apply(this, arguments);
+            };
+            window.XMLHttpRequest.prototype.__rikkaFilesUploadPatched = true;
+        }
+
         window.fetch = function (url, options) {
             try {
                 const rawUrl = urlOf(url);
@@ -755,7 +827,7 @@ const LOG_PREFIX = '[RikkaTavern]';
                 }
                 const p = pathOf(rawUrl);
                 const method = String((options && options.method) || (url && url.method) || 'GET').toUpperCase();
-                if (p.indexOf(STATUS_PATH) === 0) return handleStatus();
+                if (p.indexOf(STATUS_PATH) === 0) return handleStatus(url, options);
                 if (p.indexOf(GENERATE_PATH) === 0) return handleGenerate(url, options);
                 if (p === '/api/files/upload' && method === 'POST') return handleFilesUpload(url, options);
                 if (p === '/api/files/delete' && method === 'POST') return handleFilesDelete(url, options);
@@ -771,7 +843,7 @@ const LOG_PREFIX = '[RikkaTavern]';
                 }
                 if (p === '/api/images/upload' && method === 'POST') return handleImagesUpload(url, options);
                 if (p === '/api/images/folders') return handleImagesFolders();
-                if (p === '/api/images/list') return handleImagesList(url, options);
+                if (p === '/api/images/list' || p.indexOf('/api/images/list/') === 0) return handleImagesList(url, options, p);
                 if (p === '/api/images/delete' && method === 'POST') return handleImagesDelete(url, options);
                 if (p.indexOf('/proxy/') === 0) return handleCorsProxyFetch(rawUrl, url, options, p);
                 if ((p === '/api/rikkahub/v1/images/generations' || p === '/api/images/generations' || p === '/sdapi/v1/txt2img') && method === 'POST') {
@@ -836,6 +908,9 @@ const LOG_PREFIX = '[RikkaTavern]';
                                             if (src[ek] !== undefined) dst[ek] = src[ek];
                                         }
                                     }
+                                } else {
+                                    // Preserve length mutations (insert/delete) from extensions calling /api/chats/save
+                                    state.chat.splice(0, state.chat.length, ...incoming);
                                 }
                             }
                             if (typeof tChat !== 'undefined') clearTimeout(tChat);
@@ -1321,6 +1396,11 @@ function pullSettings() {
 // 第三方扩展设置（extension_settings 语义：按扩展名分键）。补充 ST 内置键的安全默认，
 // 避免扩展直接访问 extension_settings.note / .regex / .disabledExtensions 时崩溃。
 let thirdPartySettingsDirty = false;
+// Host regex ids from last getRegexScriptsJson() pull (excluding plugin-managed entries)
+let lastHostRegexIds = new Set();
+// Plugin-managed regex entries added via extension_settings.regex (survive refreshAll / pullThirdPartySettings)
+const managedRegexById = new Map();
+let lastSyncedManagedRegexJson = '';
 
 /**
  * [v215] ST 契约形状保证：`extension_settings.variables.global` 必须存在，
@@ -1391,6 +1471,9 @@ function pullThirdPartySettings(force) {
             allowWIScan: false,
         };
     }
+    const prevRegex = (state.thirdPartySettings && Array.isArray(state.thirdPartySettings.regex))
+        ? state.thirdPartySettings.regex.slice()
+        : [];
     if (!state.thirdPartySettings || typeof state.thirdPartySettings !== 'object' || Array.isArray(state.thirdPartySettings)) {
         state.thirdPartySettings = obj;
     } else {
@@ -1405,6 +1488,20 @@ function pullThirdPartySettings(force) {
                 }
             }
         })(state.thirdPartySettings, obj);
+    }
+    if (!force && prevRegex.length > 0) {
+        const mergedRegex = Array.isArray(state.thirdPartySettings.regex) ? state.thirdPartySettings.regex.slice() : [];
+        const seenRegexIds = new Set(mergedRegex.map((r) => (r && r.id) ? String(r.id) : '').filter(Boolean));
+        for (const item of prevRegex) {
+            if (!item || typeof item !== 'object') continue;
+            const rid = item.id ? String(item.id) : '';
+            if (rid && lastHostRegexIds.has(rid)) continue;
+            if (!rid || !seenRegexIds.has(rid)) {
+                if (rid) seenRegexIds.add(rid);
+                mergedRegex.push(item);
+            }
+        }
+        state.thirdPartySettings.regex = mergedRegex;
     }
     try {
         if (typeof window.__rikkaSyncPowerUserFromExt === 'function') {
@@ -1479,7 +1576,48 @@ function pullRegexScripts() {
     // 避免 JSR 侧统计到的条数和实际生效条数不同（脚本会按条数做 UI 展示）。
     try {
         ensureStStateShapes();
-        if (state.thirdPartySettings) state.thirdPartySettings.regex = list;
+        if (state.thirdPartySettings) {
+            const existing = Array.isArray(state.thirdPartySettings.regex) ? state.thirdPartySettings.regex : [];
+            const nextHostIds = new Set();
+            const merged = [];
+            const seenIds = new Set();
+            for (const item of list) {
+                if (!item || typeof item !== 'object') continue;
+                const rid = item.id ? String(item.id) : '';
+                if (rid && !managedRegexById.has(rid)) nextHostIds.add(rid);
+                if (rid) seenIds.add(rid);
+                merged.push(item);
+            }
+            lastHostRegexIds = nextHostIds;
+            const unmanagedNoId = [];
+            for (const item of existing) {
+                if (!item || typeof item !== 'object') continue;
+                const rid = item.id ? String(item.id) : '';
+                if (rid && !seenIds.has(rid)) {
+                    seenIds.add(rid);
+                    merged.push(item);
+                    managedRegexById.set(rid, item);
+                } else if (rid && managedRegexById.has(rid)) {
+                    managedRegexById.set(rid, item);
+                } else if (!rid) {
+                    merged.push(item);
+                    unmanagedNoId.push(item);
+                }
+            }
+            state.thirdPartySettings.regex = merged;
+            globalThis.__rikkahub_regex_scripts__ = merged;
+            window.__rikkahub_regex_scripts__ = merged;
+            const allManaged = Array.from(managedRegexById.values()).concat(unmanagedNoId);
+            if (allManaged.length > 0 && window.RikkaBridge && typeof window.RikkaBridge.syncManagedRegexScripts === 'function') {
+                const payload = JSON.stringify(allManaged);
+                if (payload !== lastSyncedManagedRegexJson) {
+                    try {
+                        window.RikkaBridge.syncManagedRegexScripts(payload);
+                        lastSyncedManagedRegexJson = payload;
+                    } catch (_es) { /* noop */ }
+                }
+            }
+        }
     } catch (_e) { /* noop */ }
 }
 
@@ -2220,10 +2358,43 @@ function unregisterStMacroUnified(name) {
 const stMacrosFacade = {
     macros: stMacroRegistry,
     registry: {
-        registerMacro: (name, value) => registerStMacroUnified(name, value),
-        unregisterMacro: (name) => unregisterStMacroUnified(name),
-        getMacro: (name) => stMacroRegistry.get(String(name)) ?? null,
-        hasMacro: (name) => stMacroRegistry.has(String(name)),
+        registerMacro: (name, value) => {
+            registerStMacroUnified(name, value);
+            try {
+                if (stCompatMacroRegistry && typeof stCompatMacroRegistry.registerMacro === 'function') {
+                    stCompatMacroRegistry.registerMacro(String(name), typeof value === 'object' && value !== null ? value : { handler: typeof value === 'function' ? value : () => String(value ?? '') });
+                }
+            } catch (_e) { /* noop */ }
+            return value;
+        },
+        unregisterMacro: (name) => {
+            unregisterStMacroUnified(name);
+            try {
+                if (stCompatMacroRegistry && typeof stCompatMacroRegistry.unregisterMacro === 'function') {
+                    stCompatMacroRegistry.unregisterMacro(String(name));
+                }
+            } catch (_e) { /* noop */ }
+        },
+        getMacro: (name) => {
+            const key = String(name ?? '');
+            if (stMacroRegistry.has(key)) return stMacroRegistry.get(key);
+            try {
+                if (stCompatMacroRegistry && typeof stCompatMacroRegistry.getMacro === 'function') {
+                    return stCompatMacroRegistry.getMacro(key) ?? null;
+                }
+            } catch (_e) { /* noop */ }
+            return null;
+        },
+        hasMacro: (name) => {
+            const key = String(name ?? '');
+            if (stMacroRegistry.has(key)) return true;
+            try {
+                if (stCompatMacroRegistry && typeof stCompatMacroRegistry.hasMacro === 'function') {
+                    return Boolean(stCompatMacroRegistry.hasMacro(key));
+                }
+            } catch (_e) { /* noop */ }
+            return false;
+        },
         clear: () => {
             try {
                 stMacroRegistry.clear();
@@ -2238,7 +2409,16 @@ const stMacrosFacade = {
     unregister: (name) => unregisterStMacroUnified(name),
     registerMacro: (name, value) => registerStMacroUnified(name, value),
     unregisterMacro: (name) => unregisterStMacroUnified(name),
-    getMacro: (name) => stMacroRegistry.get(String(name)) ?? null,
+    getMacro: (name) => {
+        const key = String(name ?? '');
+        if (stMacroRegistry.has(key)) return stMacroRegistry.get(key);
+        try {
+            if (stCompatMacroRegistry && typeof stCompatMacroRegistry.getMacro === 'function') {
+                return stCompatMacroRegistry.getMacro(key) ?? null;
+            }
+        } catch (_e) { /* noop */ }
+        return null;
+    },
 };
 
 /** ST ctx.substituteParams：优先调用 RikkaBridge.substituteParams（完整 82+ Kotlin 宏引擎），再展开 JS 函数宏与消息索引宏。 */
@@ -3204,6 +3384,7 @@ class ConnectionManagerRequestService {
     }
 }
 
+const stPresetManagerCache = new Map();
 const stCtx = {
     getThumbnailUrl(type = 'avatar', file = '') {
         const f = String(file || '').trim();
@@ -3280,7 +3461,7 @@ const stCtx = {
     },
     substituteParams: (text, name1, name2, original, group) => substituteParamsWithMacros(text, name1, name2, original, group),
     substituteParamsExtended: (text, name1, name2, original, group) => substituteParamsWithMacros(text, name1, name2, original, group),
-    getRequestHeaders: () => ({}),
+    getRequestHeaders: (opts = {}) => (opts && opts.omitContentType ? {} : { 'Content-Type': 'application/json' }),
     getCurrentChatId: () => state.chatId,
     getCurrentLocale: () => 'zh-cn',
     getChatCompletionModel: () => state.modelName || 'unknown',
@@ -3610,15 +3791,22 @@ const stCtx = {
     deleteLastMessage: async () => {
         try {
             const n = state.chat ? state.chat.length : 0;
-            if (n > 0) await shimChat.deleteChatMessages([n - 1]);
+            if (n > 0) {
+                await shimChat.deleteChatMessages([n - 1]);
+                await eventSource.emit(event_types.MESSAGE_DELETED, Array.isArray(state.chat) ? state.chat.length : 0);
+            }
         } catch (_e) { /* noop */ }
     },
-    deleteMessage: async (index, _swipeId, _confirm, deleteToolCalls = false) => {
+    deleteMessage: async (index, _swipeId, _confirm, deleteToolCalls = true) => {
         try {
             if (index === undefined || index === null) return;
             const idx = Number(index);
+            if (!Array.isArray(state.chat) || !Number.isInteger(idx) || idx < 0 || idx >= state.chat.length) return;
+            const shouldDeleteTools = (deleteToolCalls && typeof deleteToolCalls === 'object')
+                ? Boolean(deleteToolCalls.deleteToolCalls)
+                : Boolean(deleteToolCalls);
             const ids = [idx];
-            if (deleteToolCalls && Array.isArray(state.chat)) {
+            if (shouldDeleteTools) {
                 let nextIdx = idx + 1;
                 while (nextIdx < state.chat.length) {
                     const m = state.chat[nextIdx];
@@ -3631,6 +3819,7 @@ const stCtx = {
                 }
             }
             await shimChat.deleteChatMessages(ids);
+            await eventSource.emit(event_types.MESSAGE_DELETED, Array.isArray(state.chat) ? state.chat.length : 0);
         } catch (_e) { /* noop */ }
     },
     saveReply: async () => {},
@@ -3774,6 +3963,28 @@ const stCtx = {
     get AccountStorage() { return accountStorage; },
     ARGUMENT_TYPE: { STRING: 'string', NUMBER: 'number', BOOLEAN: 'boolean', LIST: 'list', OBJECT: 'object', CLOSURE: 'closure', SUBCOMMAND: 'subcommand' },
     ConnectionManagerRequestService: ConnectionManagerRequestService,
+    promptManager: {
+        get serviceSettings() { return state.chatCompletionSettings || stCompatOaiSettings || {}; },
+        getPrompts: () => {
+            const pm = stCtx.getPresetManager('openai');
+            const p = pm && pm.getCompletionPresetByName ? pm.getCompletionPresetByName() : null;
+            return (p && Array.isArray(p.prompts)) ? p.prompts : [];
+        },
+        getPromptById: (id) => {
+            const pm = stCtx.getPresetManager('openai');
+            const p = pm && pm.getCompletionPresetByName ? pm.getCompletionPresetByName() : null;
+            const list = (p && Array.isArray(p.prompts)) ? p.prompts : [];
+            return list.find((x) => x && x.identifier === id) || null;
+        },
+        getPromptOrderForCharacter: () => {
+            const pm = stCtx.getPresetManager('openai');
+            const p = pm && pm.getCompletionPresetByName ? pm.getCompletionPresetByName() : null;
+            const buckets = (p && Array.isArray(p.prompt_order)) ? p.prompt_order : [];
+            const active = buckets.find((b) => b && String(b.character_id) === '100001') || buckets[0];
+            return (active && Array.isArray(active.order)) ? active.order : [];
+        },
+        render: () => {},
+    },
     ModuleWorkerWrapper: class ModuleWorkerWrapper { constructor(fn) { this.fn = fn; } async update(...args) { return typeof this.fn === 'function' ? await this.fn(...args) : undefined; } },
     SlashCommand: class SlashCommand { static fromProps(props = {}) { return Object.assign(new SlashCommand(), props); } },
     SlashCommandArgument: class SlashCommandArgument { static fromProps(props = {}) { return Object.assign(new SlashCommandArgument(), props); } },
@@ -3791,6 +4002,8 @@ const stCtx = {
     TextCompletionService: { create: () => ({}), sendRequest: async () => ({}) },
     convertCharacterBook: (book) => (book && typeof book === 'object' ? book : { entries: {} }),
     getPresetManager: (apiId = 'openai') => {
+        const pmKey = String(apiId || 'openai');
+        if (stPresetManagerCache.has(pmKey)) return stPresetManagerCache.get(pmKey);
         const readActivePresetObj = () => {
             try {
                 if (window.RikkaBridge && typeof window.RikkaBridge.getTavernPresetJson === 'function') {
@@ -3811,8 +4024,8 @@ const stCtx = {
             if (active && active.name) return [String(active.name)];
             return Array.isArray(state.presetNames) ? state.presetNames.slice() : (state.activePresetName ? [state.activePresetName] : []);
         };
-        return {
-            apiId: String(apiId || 'openai'),
+        const manager = {
+            apiId: pmKey,
             getSelectedPresetName: () => {
                 const active = readActivePresetObj();
                 if (active && active.name) return String(active.name);
@@ -3864,12 +4077,83 @@ const stCtx = {
                 return true;
             },
             selectPreset: async (name) => {
-                state.activePresetName = String(name || '');
+                const nextName = String(name || '');
+                const preset = manager.getCompletionPresetByName(nextName) || null;
+                try {
+                    eventSource.emit('oai_preset_changed_before', {
+                        apiId: pmKey,
+                        presetName: nextName,
+                        preset,
+                        savePreset: (saveName) => manager.savePreset(saveName || nextName, preset),
+                    });
+                } catch (_e) { /* noop */ }
+                state.activePresetName = nextName;
                 panelCommand('select_preset', { name: state.activePresetName });
+                try { eventSource.emit('oai_preset_changed_after'); } catch (_e) { /* noop */ }
+                try { eventSource.emit('preset_changed', { apiId: pmKey, name: nextName }); } catch (_e) { /* noop */ }
                 return true;
             },
+            getSelectedPreset: () => {
+                const selectedName = manager.getSelectedPresetName();
+                if (!selectedName) return null;
+                const list = manager.getPresetList();
+                const idx = Object.prototype.hasOwnProperty.call(list.preset_names, selectedName)
+                    ? list.preset_names[selectedName]
+                    : -1;
+                return (idx >= 0 && list.presets[idx]) ? list.presets[idx] : (manager.getCompletionPresetByName(selectedName) || null);
+            },
+            findPreset: (name) => {
+                const key = String(name == null ? '' : name);
+                const list = manager.getPresetList();
+                if (Object.prototype.hasOwnProperty.call(list.preset_names, key)) {
+                    const idx = list.preset_names[key];
+                    return list.presets[idx] || null;
+                }
+                return manager.getCompletionPresetByName(key) || null;
+            },
+            setPreset: async (name) => {
+                state.activePresetName = String(name || '');
+                return true;
+            },
+            deletePreset: (name) => {
+                const key = String(name == null ? '' : name);
+                if (state.presets && Object.prototype.hasOwnProperty.call(state.presets, key)) {
+                    delete state.presets[key];
+                }
+                try { eventSource.emit('preset_deleted', { apiId: pmKey, name: key }); } catch (_e) { /* noop */ }
+            },
+            renamePreset: async (oldName, newName) => {
+                const from = String(oldName == null ? '' : oldName);
+                const to = String(newName == null ? '' : newName);
+                try { eventSource.emit('preset_renamed_before', { apiId: pmKey, oldName: from, newName: to }); } catch (_e) { /* noop */ }
+                if (state.presets && Object.prototype.hasOwnProperty.call(state.presets, from)) {
+                    state.presets[to] = state.presets[from];
+                    delete state.presets[from];
+                }
+                if (state.activePresetName === from) state.activePresetName = to;
+                try { eventSource.emit('preset_renamed', { apiId: pmKey, oldName: from, newName: to }); } catch (_e) { /* noop */ }
+                return to;
+            },
+            isPresetDirty: () => false,
+            getDefaultPreset: () => null,
+            savePresetDebounced: async () => {},
+            readPresetExtensionField: () => undefined,
+            writePresetExtensionField: async () => {},
+            select: (() => {
+                const noopChain = {
+                    append: () => noopChain,
+                    find: () => noopChain,
+                    val: () => '',
+                    trigger: () => noopChain,
+                    text: () => '',
+                    each: () => noopChain,
+                };
+                return noopChain;
+            })(),
             updateList: () => {},
         };
+        stPresetManagerCache.set(pmKey, manager);
+        return manager;
     },
     getWorldInfoNames: () => (Array.isArray(state.worldNames) ? state.worldNames.slice() : []),
     registerDataBankScraper: () => {},
@@ -3987,7 +4271,7 @@ const SillyTavern = {
     saveSettingsDebounced,
     saveMetadataDebounced,
     getCurrentChatId: () => state.chatId,
-    getRequestHeaders: () => ({}),
+    getRequestHeaders: (opts = {}) => (opts && opts.omitContentType ? {} : { 'Content-Type': 'application/json' }),
     getCurrentLocale: () => 'zh-cn',
     getChatCompletionModel: () => state.modelName || 'unknown',
     getPresetManager: (apiId = 'openai') => stCtx.getPresetManager(apiId),
@@ -4020,6 +4304,20 @@ Object.defineProperties(SillyTavern, {
     ToolManager: { value: toolManagerStub },
 });
 window.SillyTavern = SillyTavern;
+window.__rikkaSt = Object.assign(window.__rikkaSt || {}, {
+    refreshAll,
+    getChatArray: () => state.chat,
+    getMessageVariablesAt: (index) => {
+        const m = Array.isArray(state.chat) ? state.chat[index] : null;
+        if (!m || typeof m !== 'object') return {};
+        const sw = (typeof m.swipe_id === 'number' && m.swipe_id >= 0) ? m.swipe_id : 0;
+        if (Array.isArray(m.variables) && m.variables[sw] && typeof m.variables[sw] === 'object') {
+            return m.variables[sw];
+        }
+        return {};
+    },
+    get powerUser() { return stCompatPowerUser; },
+});
 
 // [v214] 卡脚本第二分支 `window.top.context` / `window.context`（千纱卡 a() 函数）：
 // WebView 里 window.top === window.self，挂在 window 上即同时满足 top 访问。
@@ -5102,6 +5400,40 @@ window.__rikkaAbortActiveGeneration = function __rikkaAbortActiveGeneration(reas
 // [P0 修复] 宿主 runGenerationHooks 用 CompletableDeferred 等这个回调，超时 15s。
 // 旧实现的所有「提前 return」分支都**不回调** → 每次生成在发出请求前固定空转满 15 秒，
 // 用户看到的就是「转圈、上游收不到」。这里统一用 settle 保证任何分支都恰好回调一次。
+window.__rikkaRunSpresetFinalRequest = async function __rikkaRunSpresetFinalRequest(seq, scriptSource, requestJson) {
+    let settled = false;
+    const settle = (value) => {
+        if (settled) return;
+        settled = true;
+        try {
+            if (window.RikkaBridge && typeof window.RikkaBridge.onSpresetFinalRequestResult === 'function') {
+                window.RikkaBridge.onSpresetFinalRequestResult(seq, typeof value === 'string' ? value : JSON.stringify(value == null ? null : value));
+            }
+        } catch (_e) { /* noop */ }
+    };
+    try {
+        const fn = (0, eval)(scriptSource);
+        if (typeof fn !== 'function') {
+            settle(JSON.stringify({ __rikkaError: 'SPreset FinalRequestProcessing did not evaluate to a function' }));
+            return;
+        }
+        const request = JSON.parse(requestJson || '{}');
+        const result = await fn({ request });
+        const out = (result && typeof result === 'object') ? result : request;
+        settle(JSON.stringify({
+            messages: out.messages,
+            tools: out.tools,
+            tool_choice: out.tool_choice,
+            toolConfig: out.toolConfig,
+            reasoning_effort: out.reasoning_effort,
+            __hasReasoningEffort: Object.prototype.hasOwnProperty.call(out, 'reasoning_effort'),
+        }));
+    } catch (e) {
+        const msg = (e && (e.stack || e.message)) ? String(e.stack || e.message) : String(e);
+        settle(JSON.stringify({ __rikkaError: msg }));
+    }
+};
+
 window.__rikkaRunGenerationHooks = async function __rikkaRunGenerationHooks(seq, messagesJson) {
     const startEpoch = window.__rikkaGenerationAbortEpoch || 0;
     let settled = false;
@@ -5233,15 +5565,36 @@ window.__rikkaRunGenerationHooks = async function __rikkaRunGenerationHooks(seq,
                     activeMessages[coreIndices[ci]] = item;
                 }
             } else {
-                try { callBridge('log', 'warn', '[hook-guard] interceptor changed coreChat length from ' + coreIndices.length + ' to ' + coreChat.length + '; guarding surviving messages by _rikkaOriginIdx'); } catch (_eLen) { /* noop */ }
-                for (let ci = 0; ci < coreChat.length; ci++) {
-                    const item = coreChat[ci];
-                    if (item && item._rikkaOriginIdx !== undefined && preCoreByOrigin.has(item._rikkaOriginIdx)) {
-                        guardItem(item, preCoreByOrigin.get(item._rikkaOriginIdx));
-                        const targetPos = activeMessages.findIndex((am) => am && am._rikkaOriginIdx === item._rikkaOriginIdx);
-                        if (targetPos !== -1) activeMessages[targetPos] = item;
+                try { callBridge('log', 'info', '[hook-guard] interceptor changed coreChat length from ' + coreIndices.length + ' to ' + coreChat.length + '; rebuilding activeMessages preserving system/synthetic slots'); } catch (_eLen) { /* noop */ }
+                const coreIndexSet = new Set(coreIndices);
+                const firstCorePos = coreIndices.length > 0 ? coreIndices[0] : activeMessages.length;
+                const rebuilt = [];
+                let insertedCore = false;
+                for (let ai = 0; ai < activeMessages.length; ai++) {
+                    if (!insertedCore && ai === firstCorePos) {
+                        for (let ci = 0; ci < coreChat.length; ci++) {
+                            const item = coreChat[ci];
+                            if (item && typeof item === 'object') {
+                                guardItem(item, item._rikkaOriginIdx !== undefined ? preCoreByOrigin.get(item._rikkaOriginIdx) : undefined);
+                                rebuilt.push(item);
+                            }
+                        }
+                        insertedCore = true;
+                    }
+                    if (!coreIndexSet.has(ai)) {
+                        rebuilt.push(activeMessages[ai]);
                     }
                 }
+                if (!insertedCore) {
+                    for (let ci = 0; ci < coreChat.length; ci++) {
+                        const item = coreChat[ci];
+                        if (item && typeof item === 'object') {
+                            guardItem(item, item._rikkaOriginIdx !== undefined ? preCoreByOrigin.get(item._rikkaOriginIdx) : undefined);
+                            rebuilt.push(item);
+                        }
+                    }
+                }
+                activeMessages = rebuilt;
             }
         }
 
@@ -7068,10 +7421,10 @@ function ensurePanelChatDomStubs() {
  */
 function convertPanelVh(content) {
     if (typeof content !== 'string' || content.indexOf('vh') < 0) return content;
-    const hasCss = /min-height\s*:\s*[^;{}]*\d+(?:\.\d+)?vh/i.test(content);
-    const hasInline = /style\s*=\s*(["'])[\s\S]*?min-height\s*:\s*[^;]*?\d+(?:\.\d+)?vh[\s\S]*?\1/i.test(content);
-    const hasJs = /(\.style\.minHeight\s*=\s*(["']))([\s\S]*?vh)(\2)/i.test(content)
-        || /(setProperty\s*\(\s*(["'])min-height\2\s*,\s*(["']))([\s\S]*?vh)(\3\s*\))/i.test(content);
+    const hasCss = /\b(?:min-|max-)?height\s*:\s*[^;{}]*\d+(?:\.\d+)?vh/i.test(content);
+    const hasInline = /style\s*=\s*(["'])[\s\S]*?\b(?:min-|max-)?height\s*:\s*[^;]*?\d+(?:\.\d+)?vh[\s\S]*?\1/i.test(content);
+    const hasJs = /(\.style\.(?:minHeight|maxHeight|height)\s*=\s*(["']))([\s\S]*?vh)(\2)/i.test(content)
+        || /(setProperty\s*\(\s*(["'])(?:min-|max-)?height\2\s*,\s*(["']))([\s\S]*?vh)(\3\s*\))/i.test(content);
     if (!hasCss && !hasInline && !hasJs) return content;
 
     const toVar = (value) => String(value).replace(/(\d+(?:\.\d+)?)vh\b/gi, (match, num) => {
@@ -7082,25 +7435,25 @@ function convertPanelVh(content) {
         return 'calc(' + expr + ' * ' + (parsed / 100) + ')';
     });
 
-    // 1) CSS 声明块 / <style> / 内联样式串：min-height: ...vh
-    content = content.replace(/(min-height\s*:\s*)([^;{}]*?\d+(?:\.\d+)?vh)(?=\s*[;}])/gi,
+    // 1) CSS 声明块 / <style> / 内联样式串：min-height / max-height / height 含 vh（如 min(430px, 68vh)）
+    content = content.replace(/((?<![a-zA-Z-])(?:min-|max-)?height\s*:\s*)([^;{}]*?\d+(?:\.\d+)?vh[^;{}]*)(?=\s*[;}])/gi,
         (_m, prefix, value) => prefix + toVar(value));
-    // 2) 行内 style="...min-height:...vh..."
+    // 2) 行内 style="...(min-|max-)?height:...vh..."
     content = content.replace(/(style\s*=\s*(["']))([^"']*?)(\2)/gi,
         (match, prefix, _q, styleContent, suffix) => {
-            if (!/min-height\s*:\s*[^;]*vh/i.test(styleContent)) return match;
-            const replaced = styleContent.replace(/(min-height\s*:\s*)([^;]*?\d+(?:\.\d+)?vh)/gi,
+            if (!/(?:min-|max-)?height\s*:\s*[^;]*vh/i.test(styleContent)) return match;
+            const replaced = styleContent.replace(/((?<![a-zA-Z-])(?:min-|max-)?height\s*:\s*)([^;]*?\d+(?:\.\d+)?vh[^;]*)/gi,
                 (_m, p1, p2) => p1 + toVar(p2));
             return prefix + replaced + suffix;
         });
-    // 3) JS: element.style.minHeight = "...vh"
-    content = content.replace(/(\.style\.minHeight\s*=\s*(["']))([\s\S]*?)(\2)/gi,
+    // 3) JS: element.style.minHeight / maxHeight / height = "...vh"
+    content = content.replace(/(\.style\.(?:minHeight|maxHeight|height)\s*=\s*(["']))([\s\S]*?)(\2)/gi,
         (match, prefix, _q, val, suffix) => {
             if (!/\b\d+(?:\.\d+)?vh\b/i.test(val)) return match;
             return prefix + toVar(val) + suffix;
         });
-    // 4) JS: element.style.setProperty('min-height', "...vh")
-    content = content.replace(/(setProperty\s*\(\s*(["'])min-height\2\s*,\s*(["']))([\s\S]*?)(\3\s*\))/gi,
+    // 4) JS: element.style.setProperty('(min-|max-)?height', "...vh")
+    content = content.replace(/(setProperty\s*\(\s*(["'])(?:min-|max-)?height\2\s*,\s*(["']))([\s\S]*?)(\3\s*\))/gi,
         (match, prefix, _q1, _q2, val, suffix) => {
             if (!/\b\d+(?:\.\d+)?vh\b/i.test(val)) return match;
             return prefix + toVar(val) + suffix;
@@ -7264,25 +7617,99 @@ function installPanelMode() {
         const parts = hasChildren
             ? [rootBoxH, rootOffsetH, Math.ceil(maxChildBottom), Math.ceil(maxDescendantBottom), rootScrollH, maxFloatingOverlayH]
             : [rootScrollH, rootBoxH, rootOffsetH, maxFloatingOverlayH];
+        let bodyPadY = 0;
+        try {
+            if (document.body && window.getComputedStyle) {
+                const bcs = window.getComputedStyle(document.body);
+                bodyPadY = (parseFloat(bcs.paddingTop) || 0) + (parseFloat(bcs.paddingBottom) || 0);
+            }
+        } catch (_ePad) { /* noop */ }
         const valid = parts.filter((v) => typeof v === 'number' && isFinite(v) && v >= 0);
-        return valid.length ? Math.max.apply(null, valid) : 0;
+        const baseH = valid.length ? Math.max.apply(null, valid) : 0;
+        return baseH > 0 ? Math.ceil(baseH + bodyPadY) : 0;
     };
     // [v229 P0-1] 面板宽度测量/上报**整条链路已删除**（主人已拍板：渲染/面板气泡恢复「正常气泡模式」）。
     //   v228 的实现是「测量 -> 约束 -> 再测量」的闭环：ResizeObserver 量到的是**被约束后**的宽度，
     //   回写又让它更窄，结构上不可能稳定 -> 真机「宽->细->宽」自激振荡（宽->细->突然变宽->再缩）。
     //   这里连 measureWidth/lastReportedWidth 都不再保留，杜绝任何形式的宽度反馈回归。
-    const report = () => {
+    const HEIGHT_TRANSITION_PROPS = /^(?:height|max-height|min-height|padding|padding-top|padding-bottom|margin|margin-top|margin-bottom|grid-template-rows|flex-basis|all)$/i;
+    const activeHeightTransitions = new Set();
+    let transitionSettleTimer = null;
+    const parseMaxTransitionMs = (el) => {
+        try {
+            const cs = window.getComputedStyle ? window.getComputedStyle(el) : null;
+            if (!cs) return 600;
+            const toMs = (s) => {
+                const t = String(s || '').trim();
+                const n = parseFloat(t);
+                if (!isFinite(n)) return 0;
+                return t.endsWith('ms') ? n : n * 1000;
+            };
+            const durs = String(cs.transitionDuration || '0s').split(',').map(toMs);
+            const dels = String(cs.transitionDelay || '0s').split(',').map(toMs);
+            let maxMs = 0;
+            for (let i = 0; i < Math.max(durs.length, dels.length); i++) {
+                maxMs = Math.max(maxMs, (durs[i] || 0) + (dels[i] || 0));
+            }
+            return Math.min(Math.max(maxMs, 150), 1500);
+        } catch (_e) { return 600; }
+    };
+    const predictTransitionTargetHeight = (el, prop) => {
+        const curPanelH = measure() | 0;
+        try {
+            if (prop === 'max-height' || prop === 'height' || prop === 'all') {
+                const curRect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                const curElH = curRect ? curRect.height : 0;
+                let targetElH = -1;
+                if (typeof el.getAnimations === 'function') {
+                    const anims = el.getAnimations();
+                    for (let i = 0; i < anims.length; i++) {
+                        const a = anims[i];
+                        const p = a && a.transitionProperty ? String(a.transitionProperty).toLowerCase() : '';
+                        if ((p === 'max-height' || p === 'height') && a.effect && typeof a.effect.getKeyframes === 'function') {
+                            const kfs = a.effect.getKeyframes();
+                            if (kfs && kfs.length >= 2) {
+                                const rawEnd = kfs[kfs.length - 1][p === 'max-height' ? 'maxHeight' : 'height'];
+                                const parsed = parseFloat(rawEnd);
+                                if (isFinite(parsed) && String(rawEnd).endsWith('px')) {
+                                    targetElH = p === 'max-height' ? Math.min(parsed, el.scrollHeight || parsed) : parsed;
+                                }
+                            }
+                        }
+                    }
+                }
+                if (targetElH < 0 && el.style) {
+                    const rawMax = String(el.style.maxHeight || '').trim();
+                    const parsedMax = parseFloat(rawMax);
+                    if (isFinite(parsedMax) && rawMax.endsWith('px')) {
+                        targetElH = Math.min(parsedMax, el.scrollHeight || parsedMax);
+                    }
+                }
+                if (targetElH > curElH + 1) {
+                    return Math.ceil(curPanelH + (targetElH - curElH));
+                }
+            }
+        } catch (_e) { /* noop */ }
+        return curPanelH;
+    };
+    const commitHeight = (h) => {
+        if (h === lastReportedHeight) return;
+        if (lastReportedHeight >= 0 && Math.abs(h - lastReportedHeight) <= 4) return;
+        lastReportedHeight = h;
+        if (window.RikkaPanel && typeof RikkaPanel.panelResize === 'function') RikkaPanel.panelResize(h);
+        if (window.RikkaPanel && typeof RikkaPanel.log === 'function') RikkaPanel.log('debug', '[panel] height=' + h);
+    };
+    const report = (forceOverride) => {
         // [v229 P0-1] 只上报高度。宽度不允许参与任何布局（高度上报保留）。
         try {
+            if (typeof forceOverride === 'number' && forceOverride > 0) {
+                commitHeight(forceOverride | 0);
+                return;
+            }
+            // CSS 高度/展开折叠过渡进行中时抑制逐帧回传，彻底消除 AndroidView 与 Chromium 瓦片异步竞态频闪。
+            if (forceOverride !== true && activeHeightTransitions.size > 0) return;
             const h = measure() | 0;
-            if (h === lastReportedHeight) return;
-            // 抖动抑制：真机上同一面板在 90/92/95dp 之间反复跳变，
-            // 每次跳变都会让 Compose 重组 -> stage 重算 -> UI 反复闪「加载中」并使间距跳动。
-            // 只有变化超过 4px 才上报，小抖动直接吸收。
-            if (lastReportedHeight >= 0 && Math.abs(h - lastReportedHeight) <= 4) return;
-            lastReportedHeight = h;
-            if (window.RikkaPanel && typeof RikkaPanel.panelResize === 'function') RikkaPanel.panelResize(h);
-            if (window.RikkaPanel && typeof RikkaPanel.log === 'function') RikkaPanel.log('debug', '[panel] height=' + h);
+            commitHeight(h);
         } catch (_e) { /* noop */ }
     };
     window.__rikkaPanelReport = report;
@@ -7681,7 +8108,9 @@ function installPanelMode() {
         if (/<!doctype|<html[\s>]/i.test(unfenced)) {
             try {
                 const doc = new DOMParser().parseFromString(unfenced, 'text/html');
-                const headBits = Array.from(doc.head.querySelectorAll('style,link[rel="stylesheet"]')).map((n) => n.outerHTML).join('\n');
+                const headBits = Array.from(doc.head.querySelectorAll('style,link[rel="stylesheet"],script'))
+                    .filter((n) => n.tagName !== 'SCRIPT' || (!n.hasAttribute('src') && (n.textContent || '').trim().length > 0))
+                    .map((n) => n.outerHTML).join('\n');
                 return convertPanelVh(headBits + '\n' + doc.body.innerHTML);
             } catch (_e) { /* fallthrough */ }
         }
@@ -8256,15 +8685,59 @@ function installPanelMode() {
         try { if (window.RikkaPanel && RikkaPanel.onPanelError) RikkaPanel.onPanelError(describe(ev, 'panel-rejection')); } catch (_e) { /* noop */ }
     });
     if (window.ResizeObserver) {
-        try { new ResizeObserver(report).observe(document.documentElement); } catch (_e) { /* noop */ }
-        try { new ResizeObserver(report).observe(document.body); } catch (_e) { /* noop */ }
-        try { new ResizeObserver(report).observe(root); } catch (_e) { /* noop */ }
+        try { new ResizeObserver(() => report()).observe(document.documentElement); } catch (_e) { /* noop */ }
+        try { new ResizeObserver(() => report()).observe(document.body); } catch (_e) { /* noop */ }
+        try { new ResizeObserver(() => report()).observe(root); } catch (_e) { /* noop */ }
     }
+    const scheduleTransitionSettle = (ms) => {
+        if (transitionSettleTimer) clearTimeout(transitionSettleTimer);
+        transitionSettleTimer = setTimeout(() => {
+            transitionSettleTimer = null;
+            activeHeightTransitions.clear();
+            report();
+        }, ms);
+    };
+    document.addEventListener('transitionrun', (ev) => {
+        try {
+            const target = ev && ev.target;
+            const prop = ev && ev.propertyName ? String(ev.propertyName) : '';
+            if (!target || !HEIGHT_TRANSITION_PROPS.test(prop)) return;
+            if (root && !root.contains(target) && target !== root) return;
+            activeHeightTransitions.add(target);
+            // 展开时一次性预先扩展到目标终值，动画在稳定视口内完成（0 逐帧 resize / 0 透明闪帧）
+            const predicted = predictTransitionTargetHeight(target, prop);
+            if (predicted > lastReportedHeight + 4) {
+                report(predicted);
+            }
+            scheduleTransitionSettle(parseMaxTransitionMs(target) + 160);
+        } catch (_e) { /* noop */ }
+    }, true);
+    const onHeightTransitionDone = (ev) => {
+        try {
+            const target = ev && ev.target;
+            if (!target || !activeHeightTransitions.has(target)) return;
+            activeHeightTransitions.delete(target);
+            if (activeHeightTransitions.size === 0) {
+                if (transitionSettleTimer) { clearTimeout(transitionSettleTimer); transitionSettleTimer = null; }
+                report();
+            }
+        } catch (_e) { /* noop */ }
+    };
+    document.addEventListener('transitionend', onHeightTransitionDone, true);
+    document.addEventListener('transitioncancel', onHeightTransitionDone, true);
     if (window.MutationObserver) {
         try {
             let scheduled = false;
-            const mo = new MutationObserver(() => {
-                if (scheduled) return;
+            const mo = new MutationObserver((mutations) => {
+                if (scheduled || activeHeightTransitions.size > 0) return;
+                if (Array.isArray(mutations) && mutations.length > 0) {
+                    const relevant = mutations.some((m) => {
+                        if (m.type !== 'attributes') return true;
+                        const attr = String(m.attributeName || '').toLowerCase();
+                        return attr === 'style' || attr === 'class' || attr === 'open' || attr === 'hidden';
+                    });
+                    if (!relevant) return;
+                }
                 scheduled = true;
                 requestAnimationFrame(() => { scheduled = false; report(); });
             });
@@ -8275,10 +8748,12 @@ function installPanelMode() {
     window.addEventListener('load', () => { report(); setTimeout(report, 250); });
     // 捕获阶段监听 details 展开/收起（toggle 不冒泡）、图片/子资源加载、CSS 过渡/动画完成与表单输入，确保高度实时双向更新
     const scheduleDynamicReport = () => {
+        if (activeHeightTransitions.size > 0) return;
         try {
             requestAnimationFrame(() => {
+                if (activeHeightTransitions.size > 0) return;
                 report();
-                setTimeout(report, 80);
+                setTimeout(() => { if (activeHeightTransitions.size === 0) report(); }, 80);
             });
         } catch (_e) { report(); }
     };
@@ -8288,13 +8763,15 @@ function installPanelMode() {
     document.addEventListener('animationend', scheduleDynamicReport, true);
     document.addEventListener('input', scheduleDynamicReport, true);
     document.addEventListener('click', () => {
+        if (activeHeightTransitions.size > 0) return;
         scheduleDynamicReport();
-        setTimeout(report, 180);
-        setTimeout(report, 420);
+        setTimeout(() => { if (activeHeightTransitions.size === 0) report(); }, 180);
+        setTimeout(() => { if (activeHeightTransitions.size === 0) report(); }, 420);
     }, true);
     document.addEventListener('pointerup', () => {
-        setTimeout(report, 60);
-        setTimeout(report, 240);
+        if (activeHeightTransitions.size > 0) return;
+        setTimeout(() => { if (activeHeightTransitions.size === 0) report(); }, 60);
+        setTimeout(() => { if (activeHeightTransitions.size === 0) report(); }, 240);
     }, true);
     // 阶段 6.1 + Dim 8：单层统一 setInterval / rAF 离屏静默包装（不触碰全局 pauseTimers，不误杀可见面板定时器）
     let offscreenPaused = false;
@@ -8748,6 +9225,7 @@ function installUniversalFloatingAndTtsBridge() {
         'sheet_cell_style_container',
         'sttts-panel',
         'sttts-floating',
+        'bbi-app-host',
     ]);
 
     function isUtilityFloatingNode(el, id, tag) {
@@ -9940,6 +10418,14 @@ function installUniversalFloatingAndTtsBridge() {
                 bindLittleWhiteBoxDom();
             } else if (alias.includes('st-iphonie')) {
                 mountStIphonieQuickSettings();
+            } else if (alias.includes('st-baibai-image') || alias.includes('baibai-image')) {
+                const bbiRoot = document.getElementById('bbi-root') || document.getElementById('bbi-app-host');
+                if (bbiRoot && bbiRoot.style && bbiRoot.style.display === 'none') {
+                    bbiRoot.style.display = 'block';
+                } else if (!bbiRoot && actualFolder && extSettingsRoot.children.length === 0) {
+                    const html = await renderExtensionTemplateAsync(`third-party/${actualFolder}`, 'settings');
+                    if (html) extSettingsRoot.insertAdjacentHTML('beforeend', html);
+                }
             } else if (actualFolder && extSettingsRoot.children.length === 0) {
                 const html = await renderExtensionTemplateAsync(`third-party/${actualFolder}`, 'settings');
                 if (html) {

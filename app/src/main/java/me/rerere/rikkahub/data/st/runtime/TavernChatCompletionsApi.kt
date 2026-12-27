@@ -57,6 +57,17 @@ internal object TavernChatCompletionsApi {
         val topP: Double?,
         val maxTokens: Int?,
         val messages: List<ChatMessage>,
+        val chatCompletionSource: String = "",
+        val reverseProxy: String = "",
+        val customUrl: String = "",
+        val proxyPassword: String = "",
+        val frequencyPenalty: Double? = null,
+        val presencePenalty: Double? = null,
+        val topK: Int? = null,
+        val toolChoice: kotlinx.serialization.json.JsonElement? = null,
+        val customIncludeHeaders: Map<String, String> = emptyMap(),
+        val customIncludeBody: kotlinx.serialization.json.JsonObject? = null,
+        val customExcludeBody: List<String> = emptyList(),
     )
 
     /** OpenAI 线格式消息的最小子集（`content` 支持字符串；非字符串内容取 text 部分）。 */
@@ -76,6 +87,42 @@ internal object TavernChatCompletionsApi {
             }
         }.getOrNull() ?: return null
         if (messages.isEmpty()) return null
+        val extraHeaders = runCatching {
+            val raw = root["custom_include_headers"]
+            when (raw) {
+                is kotlinx.serialization.json.JsonObject -> raw.entries.mapNotNull { (k, v) ->
+                    val valStr = runCatching { v.jsonPrimitive.contentOrNull }.getOrNull() ?: return@mapNotNull null
+                    if (k.isBlank()) null else k to valStr
+                }.toMap()
+                is kotlinx.serialization.json.JsonPrimitive -> {
+                    val str = raw.contentOrNull?.trim().orEmpty()
+                    if (str.startsWith("{")) {
+                        (json.parseToJsonElement(str) as? kotlinx.serialization.json.JsonObject)
+                            ?.entries?.mapNotNull { (k, v) ->
+                                val valStr = runCatching { v.jsonPrimitive.contentOrNull }.getOrNull() ?: return@mapNotNull null
+                                if (k.isBlank()) null else k to valStr
+                            }?.toMap().orEmpty()
+                    } else emptyMap()
+                }
+                else -> emptyMap()
+            }
+        }.getOrDefault(emptyMap())
+        val includeBody = runCatching {
+            val raw = root["custom_include_body"]
+            when (raw) {
+                is kotlinx.serialization.json.JsonObject -> raw
+                is kotlinx.serialization.json.JsonPrimitive -> {
+                    val str = raw.contentOrNull?.trim().orEmpty()
+                    if (str.startsWith("{")) json.parseToJsonElement(str) as? kotlinx.serialization.json.JsonObject else null
+                }
+                else -> null
+            }
+        }.getOrNull()
+        val excludeBody = runCatching {
+            root["custom_exclude_body"]?.jsonArray?.mapNotNull {
+                runCatching { it.jsonPrimitive.contentOrNull?.trim() }.getOrNull()?.takeIf(String::isNotEmpty)
+            }.orEmpty()
+        }.getOrDefault(emptyList())
         return GenerateRequest(
             modelId = root["model"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
             stream = root["stream"]?.jsonPrimitive?.booleanOrNull ?: false,
@@ -83,6 +130,17 @@ internal object TavernChatCompletionsApi {
             topP = root["top_p"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull(),
             maxTokens = root["max_tokens"]?.jsonPrimitive?.intOrNull,
             messages = messages,
+            chatCompletionSource = root["chat_completion_source"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+            reverseProxy = root["reverse_proxy"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+            customUrl = (root["custom_url"] ?: root["apiurl"])?.jsonPrimitive?.contentOrNull?.trim().orEmpty(),
+            proxyPassword = (root["proxy_password"] ?: root["key"])?.jsonPrimitive?.contentOrNull.orEmpty(),
+            frequencyPenalty = root["frequency_penalty"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull(),
+            presencePenalty = root["presence_penalty"]?.jsonPrimitive?.contentOrNull?.toDoubleOrNull(),
+            topK = root["top_k"]?.jsonPrimitive?.intOrNull,
+            toolChoice = root["tool_choice"],
+            customIncludeHeaders = extraHeaders,
+            customIncludeBody = includeBody,
+            customExcludeBody = excludeBody,
         )
     }
 
@@ -125,12 +183,14 @@ internal object TavernChatCompletionsApi {
 
     // ------------------------------------------------------------------ /generate 响应
 
-    /** 单个流式分片（OpenAI `chat.completion.chunk` 形状）。JSR 读 choices[0].delta.content。 */
+    /** 单个流式分片（OpenAI `chat.completion.chunk` 形状），透传 content、reasoning_content 与 usage。 */
     fun streamChunk(
         id: String,
         model: String,
         deltaText: String?,
         finishReason: String? = null,
+        reasoningContent: String? = null,
+        usage: kotlinx.serialization.json.JsonObject? = null,
     ): String = buildJsonObject {
         put("id", id)
         put("object", "chat.completion.chunk")
@@ -141,14 +201,23 @@ internal object TavernChatCompletionsApi {
                 put("index", 0)
                 putJsonObject("delta") {
                     if (deltaText != null) put("content", deltaText)
+                    if (reasoningContent != null) put("reasoning_content", reasoningContent)
                 }
                 if (finishReason != null) put("finish_reason", finishReason)
             })
         }
+        if (usage != null) put("usage", usage)
     }.toString()
 
-    /** 非流式整包响应（JSR 走 `response.json()`，见 responseGenerator.ts:451）。 */
-    fun fullCompletion(id: String, model: String, text: String, finishReason: String = "stop"): String =
+    /** 非流式整包响应（JSR 走 `response.json()`，透传 reasoning_content 与 usage）。 */
+    fun fullCompletion(
+        id: String,
+        model: String,
+        text: String,
+        finishReason: String = "stop",
+        reasoningContent: String? = null,
+        usage: kotlinx.serialization.json.JsonObject? = null,
+    ): String =
         buildJsonObject {
             put("id", id)
             put("object", "chat.completion")
@@ -160,10 +229,12 @@ internal object TavernChatCompletionsApi {
                     putJsonObject("message") {
                         put("role", "assistant")
                         put("content", text)
+                        if (!reasoningContent.isNullOrEmpty()) put("reasoning_content", reasoningContent)
                     }
                     put("finish_reason", finishReason)
                 })
             }
+            if (usage != null) put("usage", usage)
         }.toString()
 
     /** SSE 行拼装：`data: <json>\n\n`。 */

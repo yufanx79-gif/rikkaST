@@ -292,6 +292,10 @@ object TavernRuntimeManager {
     val pendingGenHooks = ConcurrentHashMap<Long, CompletableDeferred<String>>()
     private val genHookSeqCounter = AtomicLong(0)
 
+    /** SPreset FinalRequestProcessing 在主 WebView 运行时的挂起回调表（访问 SillyTavern/localStorage/CatGodOracle）。 */
+    val pendingSpresetFrp = ConcurrentHashMap<Long, CompletableDeferred<String>>()
+    private val spresetFrpSeqCounter = AtomicLong(0)
+
     /** [ST 1.19.0] MessageFormatter 三阶段钩子状态与挂起回调表。 */
     @Volatile var hasMessageFormatterHooks: Boolean = false
         private set
@@ -1338,6 +1342,10 @@ object TavernRuntimeManager {
         val hookKeys = pendingGenHooks.keys.toList()
         hookKeys.forEach { seq ->
             pendingGenHooks.remove(seq)?.cancel()
+        }
+        val frpKeys = pendingSpresetFrp.keys.toList()
+        frpKeys.forEach { seq ->
+            pendingSpresetFrp.remove(seq)?.cancel()
         }
         val slashKeys = pendingSlash.keys.toList()
         slashKeys.forEach { seq ->
@@ -2801,6 +2809,57 @@ object TavernRuntimeManager {
         }
     }
 
+    /**
+     * 在主 WebView 运行时内执行 `SPreset.FinalRequestProcessing`，让预设脚本完整访问
+     * `window.SillyTavern.getContext()`、`localStorage`、`window.top.CatGodOracle`、
+     * `TavernHelper` 与 `EjsTemplate`（与 SillyTavern 浏览器环境完全一致）。
+     * WebView 未就绪或超时时返回 null，由调用方安全回退至 QuickJS 并记录日志。
+     */
+    suspend fun runSpresetFinalRequestProcessing(
+        script: String,
+        requestJson: String,
+        timeoutMs: Long = 12_000L,
+    ): String? {
+        if (isInJavaBridgeCall()) return null
+        val wv = webView ?: return null
+        if (!pageReady) return null
+        val seq = spresetFrpSeqCounter.incrementAndGet()
+        val deferred = CompletableDeferred<String>()
+        pendingSpresetFrp[seq] = deferred
+        val seqArg = seq.toString()
+        val scriptArg = JSONObject.quote(script)
+        val reqArg = JSONObject.quote(requestJson)
+        mainHandler.post {
+            runCatching {
+                wv.evaluateJavascript(
+                    "(function(){" +
+                        "var done=function(v){try{if(window.RikkaBridge&&window.RikkaBridge.onSpresetFinalRequestResult)" +
+                        "window.RikkaBridge.onSpresetFinalRequestResult($seqArg,v);}catch(e){}};" +
+                        "try{" +
+                        "if(typeof window.__rikkaRunSpresetFinalRequest!=='function'){done('null');return;}" +
+                        "var r=window.__rikkaRunSpresetFinalRequest($seqArg,$scriptArg,$reqArg);" +
+                        "if(r&&typeof r.then==='function'){r.catch(function(e){done(JSON.stringify({__rikkaError:String(e&&e.message||e)}));});}" +
+                        "}catch(e){done(JSON.stringify({__rikkaError:String(e&&e.message||e)}));}" +
+                        "})()",
+                    null,
+                )
+            }.onFailure {
+                pendingSpresetFrp.remove(seq)?.complete("null")
+            }
+        }
+        return try {
+            val raw = withTimeoutOrNull(timeoutMs) { deferred.await() }
+            if (raw == null) {
+                appendLog("warn", "[spreset-frp] WebView timeout after ${timeoutMs}ms (seq=$seq)")
+                null
+            } else {
+                raw.takeIf { it != "null" && it.isNotBlank() }
+            }
+        } finally {
+            pendingSpresetFrp.remove(seq)
+        }
+    }
+
     /** 查询 MVU 状态（JSON 文本回调）。 */
     fun queryMvuStatus(callback: (String) -> Unit) {
         eval("window.__rikkaMvuStatus ? JSON.stringify(window.__rikkaMvuStatus()) : '{}'") { raw ->
@@ -4182,8 +4241,15 @@ object TavernRuntimeManager {
          */
         @JavascriptInterface
         fun getRegexScriptsJson(): String {
-            val supplier = regexScriptsSupplier ?: return "[]"
-            return runCatching { supplier() }.getOrElse { "[]" }
+            val supplier = regexScriptsSupplier
+            val baseJson = if (supplier != null) runCatching { supplier() }.getOrElse { "[]" } else "[]"
+            return TavernRuntimeManager.mergeWithManagedRegexScripts(baseJson)
+        }
+
+        /** 同步插件注册的托管正则（如 ST-BaiBai-Image / ST-Prompt-Template 写入 extension_settings.regex 的条目）。 */
+        @JavascriptInterface
+        fun syncManagedRegexScripts(json: String) {
+            TavernRuntimeManager.updateManagedRegexScripts(json)
         }
 
         /**
@@ -4879,6 +4945,16 @@ object TavernRuntimeManager {
             }
         }
 
+        /** SPreset FinalRequestProcessing 执行完成回调（JS → Kotlin）。 */
+        @JavascriptInterface
+        fun onSpresetFinalRequestResult(seq: Long, jsonRes: String) {
+            try {
+                pendingSpresetFrp.remove(seq)?.complete(jsonRes)
+            } catch (e: Exception) {
+                appendLog("error", "[spreset-frp] onSpresetFinalRequestResult failed: ${e.message}")
+            }
+        }
+
         /** 动态注入提示词异步 filter 求值完成回调（JS → Kotlin）。 */
         @JavascriptInterface
         fun onInjectFiltersEvaluated(seq: Long) {
@@ -4893,6 +4969,11 @@ object TavernRuntimeManager {
         /** 同步：可用模型列表 + 当前模型（JSR `getModelList`）。 */
         @JavascriptInterface
         fun chatCompletionStatus(): String = TavernRuntimeManager.chatCompletionStatus()
+
+        /** 同步：带请求体的模型探测（兼容 ST-BaiBai-Image 等传 reverse_proxy/custom_url/proxy_password）。 */
+        @JavascriptInterface
+        fun chatCompletionStatusWithBody(bodyJson: String): String =
+            TavernRuntimeManager.chatCompletionStatus(bodyJson)
 
         /** 起一条流（JS 侧立即返回；结果经 `__rikkaApiChunk` / `__rikkaApiFinish` 回推）。 */
         @JavascriptInterface
@@ -5540,13 +5621,112 @@ object TavernRuntimeManager {
 
     private fun voidIsDryRun(@Suppress("UNUSED_PARAMETER") isDryRun: Boolean) = Unit
 
+    @Volatile
+    private var managedRegexScriptsJson: String = "[]"
+
+    /** 插件（ST-BaiBai-Image / ST-Prompt-Template 等）通过 extension_settings.regex 注册的托管正则。 */
+    fun updateManagedRegexScripts(rawJson: String) {
+        val cleaned = rawJson.trim()
+        if (!cleaned.startsWith("[")) return
+        managedRegexScriptsJson = cleaned
+    }
+
+    fun getManagedRegexScriptsJson(): String = managedRegexScriptsJson
+
+    /** 按 id 去重合并宿主正则与插件托管正则（宿主优先覆盖同 id，未在宿主出现的插件条目完整保留）。 */
+    fun mergeWithManagedRegexScripts(baseJson: String): String {
+        val managedRaw = managedRegexScriptsJson
+        if (managedRaw.isBlank() || managedRaw == "[]") return baseJson
+        return runCatching {
+            val baseArr = org.json.JSONArray(if (baseJson.isBlank()) "[]" else baseJson)
+            val managedArr = org.json.JSONArray(managedRaw)
+            if (managedArr.length() == 0) return@runCatching baseJson
+            val seenIds = HashSet<String>()
+            val out = org.json.JSONArray()
+            for (i in 0 until baseArr.length()) {
+                val obj = baseArr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").trim()
+                if (id.isNotEmpty()) seenIds.add(id)
+                out.put(obj)
+            }
+            for (i in 0 until managedArr.length()) {
+                val obj = managedArr.optJSONObject(i) ?: continue
+                val id = obj.optString("id").trim()
+                if (id.isEmpty() || id !in seenIds) {
+                    if (id.isNotEmpty()) seenIds.add(id)
+                    out.put(obj)
+                }
+            }
+            out.toString()
+        }.getOrDefault(baseJson)
+    }
+
     // ==================== [v229 A1] /api/backends/chat-completions/{status,generate} ====================
 
+    private fun resolveOpenAiBaseUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim().trimEnd('/')
+        return when {
+            trimmed.endsWith("/chat/completions", ignoreCase = true) -> trimmed.removeSuffix("/chat/completions").trimEnd('/')
+            trimmed.endsWith("/v1", ignoreCase = true) -> trimmed
+            else -> "$trimmed/v1"
+        }
+    }
+
+    private fun resolveOpenAiChatCompletionsUrl(rawUrl: String): String {
+        val trimmed = rawUrl.trim().trimEnd('/')
+        return if (trimmed.endsWith("/chat/completions", ignoreCase = true)) {
+            trimmed
+        } else {
+            "${resolveOpenAiBaseUrl(trimmed)}/chat/completions"
+        }
+    }
+
     /**
-     * `/status`：JS 侧同步调用（JSR `getModelList` 只探可用模型，见 index.ts:46-64）。
-     * 未接线时返回空 `data` + 明确 error 字段（JSR 会拿到 []，不会 404）。
+     * `/status`：JS 侧同步调用（JSR `getModelList` 只探可用模型；`ST-BaiBai-Image` 传 `reverse_proxy`/`proxy_password`）。
      */
-    fun chatCompletionStatus(): String {
+    fun chatCompletionStatus(bodyJson: String? = null): String {
+        if (!bodyJson.isNullOrBlank()) {
+            val reqObj = runCatching { JSONObject(bodyJson) }.getOrNull()
+            val rawBase = reqObj?.optString("reverse_proxy")?.trim().orEmpty()
+                .ifBlank { reqObj?.optString("custom_url")?.trim().orEmpty() }
+                .ifBlank { reqObj?.optString("apiurl")?.trim().orEmpty() }
+            val apiKey = reqObj?.optString("proxy_password").orEmpty()
+                .ifBlank { reqObj?.optString("key").orEmpty() }
+            if (rawBase.startsWith("http://", ignoreCase = true) || rawBase.startsWith("https://", ignoreCase = true)) {
+                return runCatching {
+                    val modelsUrl = "${resolveOpenAiBaseUrl(rawBase)}/models"
+                    val conn = (java.net.URI(modelsUrl).toURL().openConnection() as java.net.HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 8_000
+                        readTimeout = 12_000
+                        setRequestProperty("Accept", "application/json")
+                        if (apiKey.isNotBlank()) setRequestProperty("Authorization", "Bearer $apiKey")
+                    }
+                    try {
+                        val code = conn.responseCode
+                        val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                        val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                        val wrapped = runCatching { JSONObject(text) }.getOrNull()
+                        if (wrapped != null) {
+                            if (code !in 200..299) wrapped.put("__rikkaHttpStatus", code)
+                            wrapped.toString()
+                        } else {
+                            JSONObject()
+                                .put("__rikkaHttpStatus", code)
+                                .put("error", JSONObject().put("message", text.ifBlank { "HTTP $code" }))
+                                .toString()
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                }.getOrElse { e ->
+                    JSONObject()
+                        .put("__rikkaHttpStatus", 502)
+                        .put("error", JSONObject().put("message", e.message ?: "status probe failed"))
+                        .toString()
+                }
+            }
+        }
         val hook = textGenerationHook
         if (hook == null) {
             appendLog("warn", "[a1] /status 未接线（textGenerationHook == null）")
@@ -5560,7 +5740,9 @@ object TavernRuntimeManager {
 
     /**
      * `/generate`：JS 侧 fire-and-forget 起流，宿主逐块 `eval` 回推。
-     * **SSE 与 stream:false 两种都要能用**（JSR 流式走 responseGenerator.ts:343，非流式走 :438）。
+     * 支持两种通道：
+     * 1) 请求显式携带 `reverse_proxy` / `custom_url` → 直连 OpenAI 兼容端点，透传 headers/body/reasoning/usage 与真实 HTTP 状态码；
+     * 2) 默认通道 → 走宿主 `textGenerationHook`，透传 TextDelta / ReasoningDelta / Usage 与真实 HTTP 状态码。
      */
     fun startChatCompletionStream(reqId: String?, bodyJson: String) {
         val id = reqId?.takeIf { it.isNotBlank() } ?: java.util.UUID.randomUUID().toString()
@@ -5568,14 +5750,26 @@ object TavernRuntimeManager {
         if (req == null) {
             appendLog("warn", "[a1] /generate 请求体非法（缺 messages / 非 JSON）")
             emitChatSse(id, TavernChatCompletionsApi.errorBody("invalid request body: messages is required"))
-            finishChatCompletion(id, ok = false)
+            finishChatCompletion(id, ok = false, httpStatus = 400)
             return
         }
+
+        val customEndpointRaw = req.reverseProxy.ifBlank { req.customUrl }
+        if (customEndpointRaw.startsWith("http://", ignoreCase = true) ||
+            customEndpointRaw.startsWith("https://", ignoreCase = true)
+        ) {
+            val job = runtimeScope.launch(Dispatchers.IO) {
+                startDirectOpenAiChatCompletion(id, bodyJson, req, customEndpointRaw)
+            }
+            chatCompletionJobs[id] = job
+            return
+        }
+
         val hook = textGenerationHook
         if (hook == null) {
             appendLog("error", "[a1] /generate 未接线：宿主生成管线不可用")
             emitChatSse(id, TavernChatCompletionsApi.errorBody("host generation pipeline is not wired"))
-            finishChatCompletion(id, ok = false)
+            finishChatCompletion(id, ok = false, httpStatus = 503)
             return
         }
 
@@ -5589,12 +5783,16 @@ object TavernRuntimeManager {
 
         val job = runtimeScope.launch {
             val buffer = StringBuilder()
+            val reasoningBuffer = StringBuilder()
+            var latestUsage: kotlinx.serialization.json.JsonObject? = null
             var failed = false
+            var failureStatus = 500
             try {
                 hook(bodyJson)
                     .catch { error ->
                         failed = true
-                        appendLog("error", "[a1] /generate stream failed: ${error.message}")
+                        failureStatus = (error as? me.rerere.ai.util.HttpException)?.statusCode ?: 500
+                        appendLog("error", "[a1] /generate stream failed ($failureStatus): ${error.message}")
                         emitChatSse(id, TavernChatCompletionsApi.errorBody(error.message ?: "generation failed", "api_error"))
                         emptyFlow<StreamChunk>()
                     }
@@ -5610,16 +5808,25 @@ object TavernRuntimeManager {
                                 }
                             }
                             is StreamChunk.ReasoningDelta -> {
+                                reasoningBuffer.append(chunk.text)
                                 if (isStreaming) {
                                     emitChatSse(
                                         id,
                                         TavernChatCompletionsApi.streamChunk(
-                                            streamId,
-                                            model,
-                                            null,
-                                            finishReason = null,
+                                            id = streamId,
+                                            model = model,
+                                            deltaText = null,
+                                            reasoningContent = chunk.text,
                                         ),
                                     )
+                                }
+                            }
+                            is StreamChunk.Usage -> {
+                                val u = chunk.usage
+                                latestUsage = kotlinx.serialization.json.buildJsonObject {
+                                    put("prompt_tokens", kotlinx.serialization.json.JsonPrimitive(u.promptTokens))
+                                    put("completion_tokens", kotlinx.serialization.json.JsonPrimitive(u.completionTokens))
+                                    put("total_tokens", kotlinx.serialization.json.JsonPrimitive(u.totalTokens))
                                 }
                             }
                             else -> Unit
@@ -5627,17 +5834,125 @@ object TavernRuntimeManager {
                     }
             } catch (t: Throwable) {
                 failed = true
-                appendLog("error", "[a1] /generate crashed: ${t.message}")
+                failureStatus = (t as? me.rerere.ai.util.HttpException)?.statusCode ?: 500
+                appendLog("error", "[a1] /generate crashed ($failureStatus): ${t.message}")
                 emitChatSse(id, TavernChatCompletionsApi.errorBody(t.message ?: "generation crashed", "api_error"))
             }
+            if (isStreaming && !failed && latestUsage != null) {
+                emitChatSse(
+                    id,
+                    TavernChatCompletionsApi.streamChunk(
+                        id = streamId,
+                        model = model,
+                        deltaText = null,
+                        finishReason = "stop",
+                        usage = latestUsage,
+                    ),
+                )
+            }
             if (!isStreaming && !failed) {
-                emitChatSse(id, TavernChatCompletionsApi.fullCompletion(streamId, model, buffer.toString()))
+                emitChatSse(
+                    id,
+                    TavernChatCompletionsApi.fullCompletion(
+                        id = streamId,
+                        model = model,
+                        text = buffer.toString(),
+                        reasoningContent = reasoningBuffer.toString().takeIf { it.isNotEmpty() },
+                        usage = latestUsage,
+                    ),
+                )
             }
             chatCompletionJobs.remove(id)
-            finishChatCompletion(id, ok = !failed)
-            appendLog("debug", "[a1] /generate done id=$id chars=${buffer.length} ok=${!failed}")
+            finishChatCompletion(id, ok = !failed, httpStatus = if (failed) failureStatus else 200)
+            appendLog("debug", "[a1] /generate done id=$id chars=${buffer.length} ok=${!failed} status=${if (failed) failureStatus else 200}")
         }
         chatCompletionJobs[id] = job
+    }
+
+    private fun startDirectOpenAiChatCompletion(
+        reqId: String,
+        rawBodyJson: String,
+        req: TavernChatCompletionsApi.GenerateRequest,
+        rawBaseUrl: String,
+    ) {
+        var conn: java.net.HttpURLConnection? = null
+        var ok = false
+        var httpStatus = 502
+        try {
+            val targetUrl = resolveOpenAiChatCompletionsUrl(rawBaseUrl)
+            val srcObj = runCatching { JSONObject(rawBodyJson) }.getOrElse { JSONObject() }
+            val excluded = req.customExcludeBody.map { it.lowercase() }.toSet()
+            val payloadObj = JSONObject()
+            val passKeys = listOf(
+                "model", "messages", "stream", "temperature", "top_p", "max_tokens",
+                "frequency_penalty", "presence_penalty", "top_k", "tool_choice", "tools", "stop", "seed",
+            )
+            for (k in passKeys) {
+                if (k.lowercase() in excluded) continue
+                if (!srcObj.has(k) || srcObj.isNull(k)) continue
+                val v = srcObj.get(k)
+                if (v is String && v == "unset") continue
+                payloadObj.put(k, v)
+            }
+            req.customIncludeBody?.let { extra ->
+                val extraJson = runCatching { JSONObject(extra.toString()) }.getOrNull()
+                if (extraJson != null) {
+                    val keys = extraJson.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        if (k.lowercase() !in excluded) payloadObj.put(k, extraJson.get(k))
+                    }
+                }
+            }
+            val opened = (java.net.URI(targetUrl).toURL().openConnection() as java.net.HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 20_000
+                readTimeout = 120_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+                if (req.proxyPassword.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${req.proxyPassword}")
+                }
+                req.customIncludeHeaders.forEach { (k, v) ->
+                    if (!k.equals("host", ignoreCase = true) && !k.equals("content-length", ignoreCase = true)) {
+                        setRequestProperty(k, v)
+                    }
+                }
+            }
+            conn = opened
+            opened.outputStream.use { it.write(payloadObj.toString().toByteArray(Charsets.UTF_8)) }
+            httpStatus = opened.responseCode
+            val input = if (httpStatus in 200..299) opened.inputStream else opened.errorStream
+            if (req.stream && httpStatus in 200..299) {
+                input?.bufferedReader(Charsets.UTF_8)?.use { reader ->
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (!line.startsWith("data:")) continue
+                        val data = line.removePrefix("data:").trim()
+                        if (data == "[DONE]") break
+                        if (data.isNotEmpty()) emitChatSse(reqId, data)
+                    }
+                }
+                ok = true
+            } else {
+                val text = input?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
+                if (text.isNotEmpty()) {
+                    emitChatSse(reqId, text)
+                } else if (httpStatus !in 200..299) {
+                    emitChatSse(reqId, TavernChatCompletionsApi.errorBody("HTTP $httpStatus", "api_error"))
+                }
+                ok = httpStatus in 200..299
+            }
+        } catch (t: Throwable) {
+            appendLog("error", "[a1] direct /generate failed: ${t.message}")
+            emitChatSse(reqId, TavernChatCompletionsApi.errorBody(t.message ?: "direct request failed", "api_error"))
+            ok = false
+            httpStatus = 502
+        } finally {
+            conn?.disconnect()
+            chatCompletionJobs.remove(reqId)
+            finishChatCompletion(reqId, ok = ok, httpStatus = httpStatus)
+        }
     }
 
     private val chatCompletionJobs = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
@@ -5648,7 +5963,7 @@ object TavernRuntimeManager {
         val job = chatCompletionJobs.remove(id)
         if (job != null) {
             job.cancel()
-            finishChatCompletion(id, ok = false)
+            finishChatCompletion(id, ok = false, httpStatus = 499)
             appendLog("info", "[a1] cancelled active chatCompletion job reqId=$id")
         } else {
             appendLog("debug", "[a1] client cancelled completed/unknown reqId=$id")
@@ -5671,12 +5986,13 @@ object TavernRuntimeManager {
         )
     }
 
-    /** 收尾。SSE 只发 `[DONE]`；非 SSE 只关闭流（整包已在上一步发出）。 */
-    private fun finishChatCompletion(reqId: String, ok: Boolean) {
+    /** 收尾。SSE 只发 `[DONE]`；非 SSE 只关闭流，并回传真实 HTTP 状态码。 */
+    private fun finishChatCompletion(reqId: String, ok: Boolean, httpStatus: Int = if (ok) 200 else 500) {
         eval(
             "window.__rikkaApiFinish && window.__rikkaApiFinish(" +
                 JSONObject.quote(reqId) + "," +
-                JSONObject.quote(if (ok) "DONE" else "ERR") + ");",
+                JSONObject.quote(if (ok) "DONE" else "ERR") + "," +
+                httpStatus + ");",
         )
     }
 
@@ -5760,9 +6076,30 @@ internal fun resolveStCompatShimPathPure(
     return when {
         collapsed == "/scripts/events.js" -> "st-runtime/vendor/st/events.js"
         collapsed == "/scripts/eventemitter.js" -> "st-runtime/vendor/st/eventemitter.js"
+        collapsed.startsWith("/shims/") -> {
+            val rel = collapsed.removePrefix("/shims/")
+            if (!isPlausibleStModulePathPure(rel)) return null
+            "st-runtime/shims/$rel"
+        }
+        collapsed.startsWith("/vendor/") -> {
+            val rel = collapsed.removePrefix("/vendor/")
+            if (!isPlausibleStModulePathPure(rel)) return null
+            "st-runtime/vendor/$rel"
+        }
+        collapsed.startsWith("/st-compat/") -> {
+            val rel = collapsed.removePrefix("/st-compat/")
+            if (!isPlausibleStModulePathPure(rel)) return null
+            "st-runtime/st-compat/$rel"
+        }
         collapsed.startsWith("/scripts/") -> {
             val rel = collapsed.removePrefix("/scripts/")
             if (!isPlausibleStModulePathPure(rel)) return null
+            "st-runtime/st-compat/$rel"
+        }
+        // Root sibling imports resolved from /script.js or /lib.js (e.g. /message-formatter.js)
+        collapsed.startsWith("/") && collapsed.indexOf('/', 1) < 0 -> {
+            val rel = collapsed.removePrefix("/")
+            if (!isPlausibleStModulePathPure(rel) || !exists(rel)) return null
             "st-runtime/st-compat/$rel"
         }
         else -> null

@@ -237,9 +237,21 @@ class ResponseAPI(
                 if (params.maxTokens != null) put("max_output_tokens", params.maxTokens)
             }
 
-            // system instructions
-            val systemPrompt = messages.firstOrNull { it.role == MessageRole.SYSTEM }
-                ?.parts?.filterIsInstance<UIMessagePart.Text>()?.joinToString("\n") { it.text }
+            // system instructions：聚合全部前导 SYSTEM 消息；非前导 SYSTEM（或 useSystemInstruction=false）转为 user 不丢弃
+            val leadingSystemCount = if (params.useSystemInstruction != false) {
+                messages.indexOfFirst { it.role != MessageRole.SYSTEM }.let { if (it < 0) messages.size else it }
+            } else {
+                0
+            }
+            val systemPrompt = if (leadingSystemCount > 0) {
+                messages.take(leadingSystemCount)
+                    .map { msg -> msg.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text } }
+                    .filter { it.isNotBlank() }
+                    .joinToString("\n\n")
+                    .takeIf { it.isNotEmpty() }
+            } else {
+                null
+            }
             val systemRole = capabilities.systemMessageRole
             if (systemPrompt != null && systemRole == null) put("instructions", systemPrompt)
 
@@ -251,7 +263,7 @@ class ResponseAPI(
                         put("content", systemPrompt)
                     })
                 }
-                buildMessages(messages).forEach { add(it) }
+                buildMessages(messages.drop(leadingSystemCount)).forEach { add(it) }
             }
 
             // reasoning
@@ -320,7 +332,15 @@ class ResponseAPI(
                     }
                 }
                 if (useFunctionTools && params.toolChoice == me.rerere.ai.provider.ToolChoice.REQUIRED) {
-                    put("tool_choice", "required")
+                    val forced = params.forcedToolName?.takeIf { name -> params.tools.any { it.name == name } }
+                    if (forced != null) {
+                        put("tool_choice", buildJsonObject {
+                            put("type", "function")
+                            put("name", forced)
+                        })
+                    } else {
+                        put("tool_choice", "required")
+                    }
                 }
             }
         }.mergeCustomBody(params.customBody)
@@ -329,18 +349,17 @@ class ResponseAPI(
     internal fun buildMessages(messages: List<UIMessage>) = buildJsonArray {
         messages
             .filter { message ->
-                message.role != MessageRole.SYSTEM && (
-                    message.isValidToUpload() || message.parts.any { part ->
-                        part is UIMessagePart.Reasoning &&
-                            part.metadataAs<OpenAIReasoningMetadata>()?.encryptedContent != null
-                    }
-                    )
+                message.isValidToUpload() || message.parts.any { part ->
+                    part is UIMessagePart.Reasoning &&
+                        part.metadataAs<OpenAIReasoningMetadata>()?.encryptedContent != null
+                }
             }
             .forEach { message ->
-                if (message.role == MessageRole.ASSISTANT) {
-                    addAssistantItems(message)
+                val normalized = if (message.role == MessageRole.SYSTEM) message.copy(role = MessageRole.USER) else message
+                if (normalized.role == MessageRole.ASSISTANT) {
+                    addAssistantItems(normalized)
                 } else {
-                    addUserItems(message)
+                    addUserItems(normalized)
                 }
             }
     }

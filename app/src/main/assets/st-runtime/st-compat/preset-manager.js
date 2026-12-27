@@ -183,6 +183,17 @@ export { PresetManager };
 const cache = new Map();
 
 export function getPresetManager(apiId) {
+    try {
+        const ctx = typeof globalThis !== 'undefined' &&
+            globalThis.SillyTavern &&
+            typeof globalThis.SillyTavern.getContext === 'function'
+            ? globalThis.SillyTavern.getContext()
+            : null;
+        if (ctx && typeof ctx.getPresetManager === 'function' && ctx.getPresetManager !== getPresetManager) {
+            const live = ctx.getPresetManager(apiId);
+            if (live) return live;
+        }
+    } catch (_e) { /* fallback to local shim */ }
     const key = String(apiId || 'default');
     if (!cache.has(key)) cache.set(key, new PresetManager(key));
     return cache.get(key);

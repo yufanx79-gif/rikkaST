@@ -778,32 +778,91 @@ object RegexScriptEngine {
         // 全部可前置：后顾只在锚点位置求值，成本有界；仅「无界任意字符扫描起首」仍是二次方形态。
         if (!anyUnanchored) return startsWithUnanchoredScan(body)
 
-        // 3) 存在无法前置的变长后顾：保留旧判据——后顾外面是否还有可跨全文的扫描量词
-        val outside = StringBuilder(body.length)
-        var cursor = 0
-        for (r in lookbehindRanges) {
-            if (r.first > cursor) outside.append(body, cursor, r.first)
-            cursor = r.last + 1
-        }
-        if (cursor < body.length) outside.append(body, cursor, body.length)
-        val outStr = outside.toString()
-        var j = 0
-        while (j < outStr.length) {
-            val ch = outStr[j]
-            if (ch == '\\') { j += 2; continue }
-            if (ch == '[') { j = skipCharClass(outStr, j); continue }
-            if (ch == '*' || ch == '+') return true
-            if (ch == '{') {
-                val close = outStr.indexOf('}', j + 1)
-                if (close > j + 1) {
-                    val inner = outStr.substring(j + 1, close)
-                    val parts = inner.split(',')
-                    if (parts.size == 2 && parts[1].isEmpty()) return true // {m,} 无上界
+        // 3) 存在无法前置的变长后顾：按顶层交替分支（`|`）分别检测同一分支内是否还存在可跨全文的扫描量词，
+        // 避免如 `(?<=\bshe\s+is\s)(1)([0-7])\b` 因其它完全无关的 `|` 分支含有 `*`/`+` 而被误杀跳过。
+        val topBranches = splitTopLevelAlternations(body)
+        for (branch in topBranches) {
+            if (!branch.contains("(?<")) continue
+            val bLookbehinds = mutableListOf<IntRange>()
+            var bi = 0
+            var branchHasUnanchoredVar = false
+            while (bi < branch.length) {
+                val ch = branch[bi]
+                if (ch == '\\') { bi += 2; continue }
+                if (ch == '[') { bi = skipCharClass(branch, bi); continue }
+                if (ch == '(' && bi + 3 < branch.length && branch[bi + 1] == '?' && branch[bi + 2] == '<' &&
+                    (branch[bi + 3] == '=' || branch[bi + 3] == '!')
+                ) {
+                    val end = findMatchingParen(branch, bi)
+                    if (end < 0) break
+                    val inner = branch.substring(bi + 4, end)
+                    if (lookbehindHasQuantifier(inner)) {
+                        val anchoredAfter = literalRunAfter(branch, end + 1).length >= MIN_LOOKBEHIND_ANCHOR_LENGTH
+                        val anchoredBefore = isLookbehindCoveredByLeadingAnchor(branch, bi)
+                        if (!anchoredAfter && !anchoredBefore) branchHasUnanchoredVar = true
+                    }
+                    bLookbehinds.add(bi..end)
+                    bi = end + 1
+                    continue
                 }
+                bi++
             }
-            j++
+            if (!branchHasUnanchoredVar) continue
+            val outside = StringBuilder(branch.length)
+            var cursor = 0
+            for (r in bLookbehinds) {
+                if (r.first > cursor) outside.append(branch, cursor, r.first)
+                cursor = r.last + 1
+            }
+            if (cursor < branch.length) outside.append(branch, cursor, branch.length)
+            val outStr = outside.toString()
+            var j = 0
+            while (j < outStr.length) {
+                val ch = outStr[j]
+                if (ch == '\\') { j += 2; continue }
+                if (ch == '[') { j = skipCharClass(outStr, j); continue }
+                if (ch == '*' || ch == '+') return true
+                if (ch == '{') {
+                    val close = outStr.indexOf('}', j + 1)
+                    if (close > j + 1) {
+                        val inner = outStr.substring(j + 1, close)
+                        val parts = inner.split(',')
+                        if (parts.size == 2 && parts[1].isEmpty()) return true // {m,} 无上界
+                    }
+                }
+                j++
+            }
         }
         return false
+    }
+
+    private fun splitTopLevelAlternations(pattern: String): List<String> {
+        val result = mutableListOf<String>()
+        var depth = 0
+        var inCharClass = false
+        var start = 0
+        var i = 0
+        while (i < pattern.length) {
+            val ch = pattern[i]
+            if (ch == '\\') { i += 2; continue }
+            if (inCharClass) {
+                if (ch == ']') inCharClass = false
+                i++
+                continue
+            }
+            when (ch) {
+                '[' -> inCharClass = true
+                '(' -> depth++
+                ')' -> if (depth > 0) depth--
+                '|' -> if (depth == 0) {
+                    result += pattern.substring(start, i)
+                    start = i + 1
+                }
+            }
+            i++
+        }
+        result += pattern.substring(start)
+        return result
     }
 
     internal fun isPotentiallyCatastrophicRegex(pattern: String): Boolean {
@@ -1144,8 +1203,10 @@ object RegexScriptEngine {
     }
 
     private fun isGlobalPattern(pattern: String): Boolean {
+        // 对齐 ST 1.19.0 public/scripts/utils.js:1387-1402 (`regexFromString`)：
+        // 无 `/.../` 定界符的裸正则默认 flags=""（非全局，仅替换首个匹配）。
         val slashForm = parseSlashForm(pattern)
-            ?: return true
+            ?: return false
         return slashForm.second.contains('g', ignoreCase = true)
     }
 

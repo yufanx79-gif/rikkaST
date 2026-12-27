@@ -56,7 +56,9 @@ class RegexScriptEngineTest {
 
     @Test
     fun `basic replace is global for non slash pattern`() {
-        assertEquals("bbb", run("a", "b", "aaa"))
+        // ST 1.19.0 public/scripts/utils.js:1387-1398: bare pattern without /flags defaults to non-global
+        assertEquals("baa", run("a", "b", "aaa"))
+        assertEquals("bbb", run("/a/g", "b", "aaa"))
     }
 
     @Test
@@ -102,7 +104,8 @@ class RegexScriptEngineTest {
 
     @Test
     fun `numbered group refs`() {
-        assertEquals("<a><bb>", run("\\[(.*?)]", "<$1>", "[a][bb]"))
+        assertEquals("<a>[bb]", run("\\[(.*?)]", "<$1>", "[a][bb]"))
+        assertEquals("<a><bb>", run("/\\[(.*?)]/g", "<$1>", "[a][bb]"))
     }
 
     @Test
@@ -117,8 +120,9 @@ class RegexScriptEngineTest {
 
     @Test
     fun `match token is case insensitive`() {
-        assertEquals("a<1>b<2>", run("\\d+", "<{{match}}>", "a1b2"))
-        assertEquals("a<1>b<2>", run("\\d+", "<{{MATCH}}>", "a1b2"))
+        assertEquals("a<1>b2", run("\\d+", "<{{match}}>", "a1b2"))
+        assertEquals("a<1>b<2>", run("/\\d+/g", "<{{match}}>", "a1b2"))
+        assertEquals("a<1>b<2>", run("/\\d+/g", "<{{MATCH}}>", "a1b2"))
     }
 
     @Test
@@ -423,5 +427,21 @@ class RegexScriptEngineTest {
         assertEquals("Hello world", RegexScriptEngine.stripUnmatchedBoundaryWrappers("〔\nHello world"))
         assertEquals("Hello world", RegexScriptEngine.stripUnmatchedBoundaryWrappers("Hello world\n〕"))
         assertEquals("她翻开〔世界史〕笔记本", RegexScriptEngine.stripUnmatchedBoundaryWrappers("她翻开〔世界史〕笔记本"))
+    }
+
+    @Test
+    fun `bare pattern defaults to non-global and per-branch lookbehind executes on long input`() {
+        // ST utils.js:1390: bare regex without /flags defaults to non-global (first match only)
+        assertEquals("X foo foo", run("foo", "X", "foo foo foo"))
+        assertEquals("X X X", run("/foo/g", "X", "foo foo foo"))
+
+        // Variable lookbehind scoped per alternation branch: single-branch short lookbehind
+        // next to unrelated alternation branch must not be wrongly skipped on >= 4096 char inputs
+        val longText = "prefix ".repeat(700) + "<tag>keep</tag> tail"
+        assertTrue(longText.length >= 4096)
+        assertFalse(RegexScriptEngine.isDangerousVariableLookbehind("/(?<=<tag>)keep|other(?<=a+)b/g"))
+        val replaced = run("/(?<=<tag>)keep|other(?<=a+)b/g", "OK", longText)
+        assertTrue(replaced.contains("<tag>OK</tag>"))
+        assertTrue(RegexScriptEngine.isDangerousVariableLookbehind("/(?<!<details>\\s{0,20})[\\s\\S]*?x/g"))
     }
 }

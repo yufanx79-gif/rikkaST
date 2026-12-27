@@ -2250,7 +2250,9 @@ fun MessageHtmlBlock(
             val readyForSnapshot = mountState.renderReady
             // 捕获「内容级快照」（跨楼层共享）。注意：必须等 readyForSnapshot，
             // 否则会抓到未完成渲染的空图 —— 真机上已因此出现过整块面板空白。
-            if (readyForSnapshot && snapshotEntry == null && snapshotCompositeKey != null) {
+            val snapshotNeedsRefresh = snapshotEntry == null ||
+                kotlin.math.abs(boundedHeightDp - (snapshotEntry?.heightDp ?: 0)) > 12
+            if (readyForSnapshot && snapshotNeedsRefresh && snapshotCompositeKey != null) {
                 // 若面板在滑动中就绪或停滑 220ms 内再次起滑，循环等待真正静止后再捕获，避免永久漏抓快照
                 while (!mountState.isDisposed && mountState.mounted && TavernPanelLoadScheduler.isListScrollingFlow.value) {
                     TavernPanelLoadScheduler.isListScrollingFlow.first { !it }
@@ -2427,8 +2429,12 @@ fun MessageHtmlBlock(
                                 )
                                 mountStateRef = cachedEntry.mountState
                             }
-                            // 瞬时快照掩蔽：吸收 Detach->Attach 1~3 帧 GPU 瓦片重建短闪（OnDraw + 80ms 超时竞态淡出）
-                            if (reattachMaskSnapshot != null) {
+                            // 瞬时快照掩蔽：吸收 Detach->Attach 1~3 帧 GPU 瓦片重建短闪。
+                            // 仅在快照高度与当前高度接近（<=16dp）时才掩蔽，防止把折叠态旧快照闪到展开态面板上；
+                            // 优先用 postVisualStateCallback 等待渲染器真正提交新帧后再撤除遮罩（避免首次空白 onDraw 提前撤除）。
+                            val maskHeightMatches = reattachMaskSnapshot != null &&
+                                kotlin.math.abs(reattachMaskSnapshot.heightDp - boundedHeightDp) <= 16
+                            if (maskHeightMatches) {
                                 reattachMaskVisible = true
                                 val dismissed = AtomicBoolean(false)
                                 val dismissMask = {
@@ -2438,17 +2444,28 @@ fun MessageHtmlBlock(
                                 }
                                 val wvForDraw = cachedEntry.mountState.webView
                                 if (wvForDraw != null) {
-                                    val listener = object : ViewTreeObserver.OnDrawListener {
-                                        override fun onDraw() {
-                                            dismissMask()
-                                            handler.post {
-                                                runCatching { wvForDraw.viewTreeObserver.removeOnDrawListener(this) }
+                                    runCatching {
+                                        wvForDraw.postVisualStateCallback(
+                                            System.nanoTime(),
+                                            object : WebView.VisualStateCallback() {
+                                                override fun onComplete(requestId: Long) {
+                                                    dismissMask()
+                                                }
+                                            },
+                                        )
+                                    }.onFailure {
+                                        val listener = object : ViewTreeObserver.OnDrawListener {
+                                            override fun onDraw() {
+                                                dismissMask()
+                                                handler.post {
+                                                    runCatching { wvForDraw.viewTreeObserver.removeOnDrawListener(this) }
+                                                }
                                             }
                                         }
+                                        runCatching { wvForDraw.viewTreeObserver.addOnDrawListener(listener) }
                                     }
-                                    runCatching { wvForDraw.viewTreeObserver.addOnDrawListener(listener) }
                                 }
-                                handler.postDelayed({ dismissMask() }, 80L)
+                                handler.postDelayed({ dismissMask() }, 140L)
                             }
                             val frozenForCached = frozenExportHtml
                             if (frozenForCached != null) {
@@ -2674,9 +2691,6 @@ fun MessageHtmlBlock(
                                         if (mountState.isDisposed || rendererGoneHandled.get()) return@PanelBridge
                                         val currentKey = mountState.currentPendingKey().ifEmpty { messageKey.orEmpty() }
                                         val currentHash = mountState.currentPendingHtmlHash()
-                                        if (mountState.mounted && h >= minHeightDp) {
-                                            PanelHeightCache.put(currentKey, currentHash, h)
-                                        }
                                         val physicalPx = (h * density.density).toInt()
                                         if (this.layerType != View.LAYER_TYPE_NONE) {
                                             this.setLayerType(View.LAYER_TYPE_NONE, null)
@@ -2699,6 +2713,9 @@ fun MessageHtmlBlock(
                                                 maxHeightDp = safetyMaxHeightDp,
                                             )
                                             if (shouldUpdate) {
+                                                if (mountState.mounted && h >= minHeightDp) {
+                                                    PanelHeightCache.put(currentKey, currentHash, h)
+                                                }
                                                 val sink = mountState.heightSink
                                                 if (sink != null) {
                                                     sink(h)

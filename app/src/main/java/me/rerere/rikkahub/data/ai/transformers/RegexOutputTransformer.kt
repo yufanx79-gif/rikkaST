@@ -118,6 +118,7 @@ object RegexOutputTransformer : OutputMessageTransformer, KoinComponent {
                 conversationId = ctx.conversationId,
                 generationType = ctx.generationType,
                 swipeMeta = ctx.swipeMeta,
+                conversationModeInjectionIds = ctx.conversationModeInjectionIds,
             )
         }
         val substitute: (String) -> String = { text ->

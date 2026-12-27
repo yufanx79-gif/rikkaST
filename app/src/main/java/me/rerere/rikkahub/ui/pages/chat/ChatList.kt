@@ -209,23 +209,44 @@ fun ChatList(
 }
 
 // 顶部渐隐：消息滚到标题栏下面时逐渐透明，从状态栏一直淡出到标题栏下沿之外，保证标题可读。
-// 让内容自己变透明而不是盖一层背景色，背景图和动态渐变背景才不会被盖住。
-internal fun Modifier.topFadingEdge(height: Dp): Modifier = this
-    .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-    .drawWithCache {
+// 纯色背景走轻量前景渐变遮罩（零 Offscreen FBO），自定义背景图/渐变背景才走 DstIn 离屏合成，
+// 既避免背景被盖住，又避免纯色模式下每帧全屏 Offscreen FBO 与 WebView 瓦片争抢显存。
+internal fun Modifier.topFadingEdge(
+    height: Dp,
+    solidBackgroundColor: Color? = null,
+): Modifier = if (solidBackgroundColor != null) {
+    this.drawWithCache {
         val fadeHeight = height.toPx()
-        val brush = Brush.verticalGradient(
-            0f to Color.Transparent,
-            0.6f to Color.Black.copy(alpha = 0.15f),
-            1f to Color.Black,
+        val scrim = Brush.verticalGradient(
+            0f to solidBackgroundColor,
+            0.6f to solidBackgroundColor.copy(alpha = 0.85f),
+            1f to Color.Transparent,
             startY = 0f,
             endY = fadeHeight,
         )
         onDrawWithContent {
             drawContent()
-            drawRect(brush, size = Size(size.width, fadeHeight), blendMode = BlendMode.DstIn)
+            drawRect(scrim, size = Size(size.width, fadeHeight))
         }
     }
+} else {
+    this
+        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+        .drawWithCache {
+            val fadeHeight = height.toPx()
+            val brush = Brush.verticalGradient(
+                0f to Color.Transparent,
+                0.6f to Color.Black.copy(alpha = 0.15f),
+                1f to Color.Black,
+                startY = 0f,
+                endY = fadeHeight,
+            )
+            onDrawWithContent {
+                drawContent()
+                drawRect(brush, size = Size(size.width, fadeHeight), blendMode = BlendMode.DstIn)
+            }
+        }
+}
 
 @Composable
 private fun BoxScope.ChatScrollStateObserverAndJumper(
@@ -508,7 +529,10 @@ private fun ChatListNormal(
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier
                     .fillMaxSize()
-                    .topFadingEdge(innerPadding.calculateTopPadding() + 24.dp)
+                    .topFadingEdge(
+                        height = innerPadding.calculateTopPadding() + 24.dp,
+                        solidBackgroundColor = if (hasCustomBackground) null else backgroundColor,
+                    )
                     .then(
                         if (hazeState != null && ChatBlurPolicy.shouldAttachDualHazeSources(settings.displaySetting.enableBlurEffect, isMemoryCritical)) {
                             Modifier.hazeSource(state = hazeState, zIndex = 1f)

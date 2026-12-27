@@ -186,4 +186,15 @@ class StCompatRouteTest {
             assertEquals("真实插件路径 $url 必须解析成功", expected, route(url))
         }
     }
+
+    @Test
+    fun scriptJsRelativeDepsAndRootShimsResolve() {
+        assertEquals("st-runtime/shims/inject-shims.js", route("/shims/inject-shims.js"))
+        assertEquals("st-runtime/vendor/st/events.js", route("/vendor/st/events.js"))
+        assertEquals("st-runtime/st-compat/utils.js", route("/st-compat/utils.js"))
+        assertEquals("st-runtime/st-compat/message-formatter.js", route("/message-formatter.js"))
+        assertNull(route("/shims/../secret.js"))
+        assertNull(route("/vendor/../secret.js"))
+        assertNull(route("/nonexistent-root-module.js"))
+    }
 }

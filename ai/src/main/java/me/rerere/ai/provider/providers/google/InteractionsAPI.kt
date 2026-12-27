@@ -195,15 +195,24 @@ internal class InteractionsAPI(
 
         val outputsImage = params.model.outputModalities.contains(Modality.IMAGE)
 
-        val systemMessage = messages.firstOrNull { it.role == MessageRole.SYSTEM }
-        if (systemMessage != null && !outputsImage) {
-            put(
-                "system_instruction",
-                systemMessage.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text }
-            )
+        val leadingSystemCount = if (params.useSystemInstruction != false && !outputsImage) {
+            messages.indexOfFirst { it.role != MessageRole.SYSTEM }.let { if (it < 0) messages.size else it }
+        } else {
+            0
+        }
+        val leadingSystemText = if (leadingSystemCount > 0) {
+            messages.take(leadingSystemCount)
+                .map { msg -> msg.parts.filterIsInstance<UIMessagePart.Text>().joinToString("\n") { it.text } }
+                .filter { it.isNotBlank() }
+                .joinToString("\n\n")
+        } else {
+            ""
+        }
+        if (leadingSystemText.isNotEmpty() && !outputsImage) {
+            put("system_instruction", leadingSystemText)
         }
 
-        put("input", buildInput(messages))
+        put("input", buildInput(messages.drop(leadingSystemCount)))
 
         val generationConfig = buildJsonObject {
             if (params.temperature != null) put("temperature", params.temperature)
@@ -260,7 +269,7 @@ internal class InteractionsAPI(
 
     internal fun buildInput(messages: List<UIMessage>): JsonArray = buildJsonArray {
         messages
-            .filter { it.role != MessageRole.SYSTEM && it.isValidToUpload() }
+            .filter { it.isValidToUpload() }
             .forEach { message ->
                 if (message.role == MessageRole.ASSISTANT) {
                     addModelSteps(message)

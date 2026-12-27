@@ -93,7 +93,11 @@ internal object StMacroSupport {
             ?: ctx.assistant.name.ifBlank { "assistant" }
         val groupName = resolvePlaceholder(provider, "group", ctx)?.takeIf { it.isNotBlank() } ?: charName
         val tav = ctx.assistant.tavernData
-        val activeGroups = me.rerere.rikkahub.data.st.runtime.enabledPresetGroups(ctx.assistant, settings)
+        val activeGroups = me.rerere.rikkahub.data.st.runtime.enabledPresetGroups(
+            ctx.assistant,
+            settings,
+            ctx.conversationModeInjectionIds,
+        )
         val activePresetCfg = me.rerere.rikkahub.data.export.parseActiveStPresetConfig(settings.tavernPresets, activeGroups)
         val maxContextTokens = activePresetCfg.maxContext ?: 16384
         val maxResponseTokens = ctx.assistant.maxTokens ?: activePresetCfg.maxTokens ?: 2048

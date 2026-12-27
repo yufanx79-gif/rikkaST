@@ -14,9 +14,13 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
+import me.rerere.ai.provider.ToolChoice
+import me.rerere.ai.ui.GoogleThoughtMetadata
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.ai.ui.metadataAs
+import me.rerere.ai.ui.toMetadata
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -65,6 +69,17 @@ object SpresetCompat {
         tavernPresetsJson: String?,
         enabledGroups: Set<String>,
     ): StSpresetConfig = SpresetParser.parseActivePreset(tavernPresetsJson, enabledGroups)
+
+    fun enabledToolBindingNames(config: StSpresetConfig): Set<String> {
+        if (!config.enabled) return emptySet()
+        return config.toolBindings
+            .filter { it.enabled }
+            .mapIndexedNotNull { index, binding ->
+                val raw = binding.effectiveName.ifBlank { "spreset_tool_$index" }
+                sanitizeToolName(raw).takeIf { it.isNotBlank() }
+            }
+            .toSet()
+    }
 
     fun clearCaches() {
         resolvedToolCache.clear()
@@ -313,13 +328,32 @@ object SpresetCompat {
         messages.toMutableList().also { it[index] = message }
     }
 
+    data class FinalRequestResult(
+        val messages: List<UIMessage>,
+        val tools: List<Tool>,
+        val toolChoice: ToolChoice? = null,
+        val forcedToolName: String? = null,
+        val clearReasoningEffort: Boolean = false,
+    )
+
     suspend fun applyFinalRequestProcessing(
         messages: List<UIMessage>,
         tools: List<Tool>,
         p: StSpresetFinalRequestProcessing,
-    ): Pair<List<UIMessage>, List<Tool>>? = presetRunCatching(null) {
+        model: String? = null,
+        chatCompletionSource: String? = null,
+        toolChoice: ToolChoice? = null,
+        forcedToolName: String? = null,
+        reasoningEffort: String? = null,
+        temperature: Float? = null,
+        topP: Float? = null,
+        maxTokens: Int? = null,
+        stream: Boolean? = null,
+        webViewRunner: (suspend (script: String, requestJson: String) -> String?)? = null,
+    ): FinalRequestResult? = presetRunCatching(null) {
         if (!p.enabled || p.script.isBlank()) return@presetRunCatching null
 
+        val hadReasoningEffort = !reasoningEffort.isNullOrBlank()
         val requestJson = buildJsonObject {
             put("messages", buildJsonArray {
                 messages.forEach { add(it.toOpenAiStyleJson()) }
@@ -327,9 +361,60 @@ object SpresetCompat {
             put("tools", buildJsonArray {
                 tools.forEach { add(it.toOpenAiStyleJson()) }
             })
+            model?.takeIf(String::isNotBlank)?.let { put("model", it) }
+            chatCompletionSource?.takeIf(String::isNotBlank)?.let { put("chat_completion_source", it) }
+            when {
+                !forcedToolName.isNullOrBlank() -> put("tool_choice", buildJsonObject {
+                    put("type", "function")
+                    put("function", buildJsonObject { put("name", forcedToolName) })
+                })
+                toolChoice == ToolChoice.REQUIRED -> put("tool_choice", "required")
+                toolChoice == ToolChoice.AUTO -> put("tool_choice", "auto")
+            }
+            if (hadReasoningEffort) put("reasoning_effort", reasoningEffort)
+            temperature?.let { put("temperature", it) }
+            topP?.let { put("top_p", it) }
+            maxTokens?.let { put("max_tokens", it) }
+            stream?.let { put("stream", it) }
         }.toString()
 
-        val resultRaw = processFinalRequest(p, requestJson) ?: return@presetRunCatching null
+        var resultRaw: String? = null
+        if (webViewRunner != null) {
+            val wvRaw = runCatching { webViewRunner(p.script, requestJson) }
+                .onFailure { e ->
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager.appendLog(
+                        "warn",
+                        "[spreset-frp] WebView runner threw: ${e.message}",
+                    )
+                }
+                .getOrNull()
+            if (!wvRaw.isNullOrBlank()) {
+                val wvObj = parseJsonElementOrNull(wvRaw) as? JsonObject
+                val wvErr = wvObj?.stringValue("__rikkaError")
+                if (!wvErr.isNullOrBlank()) {
+                    me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager.appendLog(
+                        "warn",
+                        "[spreset-frp] WebView script error: $wvErr",
+                    )
+                } else {
+                    resultRaw = wvRaw
+                }
+            }
+        }
+        if (resultRaw == null) {
+            resultRaw = runCatching { processFinalRequest(p, requestJson) }
+                .onFailure { e ->
+                    if (e is kotlinx.coroutines.CancellationException) throw e
+                    me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager.appendLog(
+                        "warn",
+                        "[spreset-frp] QuickJS fallback threw: ${e.message}",
+                    )
+                }
+                .getOrNull()
+        }
+        if (resultRaw == null) return@presetRunCatching null
+
         val resultElement = parseJsonElementOrNull(resultRaw) ?: return@presetRunCatching null
         val resultObject = resultElement as? JsonObject
         val returnedMessages = when (val element = resultObject?.findPresetElement("messages") ?: resultElement) {
@@ -345,7 +430,55 @@ object SpresetCompat {
         } else {
             tools
         }
-        parsedMessages to finalTools
+
+        val (resolvedChoice, resolvedForcedName) = parseToolChoiceOverride(resultObject)
+        val hasReasoningKey = when {
+            resultObject == null -> true
+            resultObject.containsKey("__hasReasoningEffort") ->
+                (resultObject["__hasReasoningEffort"] as? JsonPrimitive)?.contentOrNull?.equals("true", ignoreCase = true) == true
+            else -> resultObject.containsKey("reasoning_effort")
+        }
+        val returnedEffort = resultObject?.get("reasoning_effort")
+        val clearedEffort = hadReasoningEffort &&
+            (!hasReasoningKey || returnedEffort == null || returnedEffort is JsonNull ||
+                (returnedEffort is JsonPrimitive && returnedEffort.contentOrNull.isNullOrBlank()))
+
+        FinalRequestResult(
+            messages = parsedMessages,
+            tools = finalTools,
+            toolChoice = resolvedChoice,
+            forcedToolName = resolvedForcedName,
+            clearReasoningEffort = clearedEffort,
+        )
+    }
+
+    private fun parseToolChoiceOverride(obj: JsonObject?): Pair<ToolChoice?, String?> {
+        if (obj == null) return null to null
+        val toolConfigFn = obj.findPresetElement("toolConfig")?.jsonObjectOrNull()
+            ?.findPresetElement("functionCallingConfig")?.jsonObjectOrNull()
+        val allowedNames = toolConfigFn?.findPresetElement("allowedFunctionNames")?.jsonArrayOrNull()
+            ?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull?.takeIf(String::isNotBlank) }
+            .orEmpty()
+        val tcMode = toolConfigFn?.stringValue("mode")?.uppercase()
+        when (tcMode) {
+            "ANY" -> return ToolChoice.REQUIRED to allowedNames.firstOrNull()
+            "AUTO" -> return ToolChoice.AUTO to null
+        }
+        val rawChoice = obj.findPresetElement("tool_choice") ?: return null to null
+        return when (rawChoice) {
+            is JsonPrimitive -> when (rawChoice.contentOrNull?.lowercase()) {
+                "required", "any" -> ToolChoice.REQUIRED to null
+                "auto" -> ToolChoice.AUTO to null
+                else -> null to null
+            }
+            is JsonObject -> {
+                val fnName = rawChoice.findPresetElement("function")?.jsonObjectOrNull()
+                    ?.stringValue("name")?.takeIf(String::isNotBlank)
+                    ?: rawChoice.stringValue("name")?.takeIf(String::isNotBlank)
+                if (fnName != null) ToolChoice.REQUIRED to fnName else null to null
+            }
+            else -> null to null
+        }
     }
 
     fun processStream(
@@ -462,15 +595,19 @@ object SpresetCompat {
         val reasoning = parts.filterIsInstance<UIMessagePart.Reasoning>()
             .joinToString("\n") { it.reasoning }
         val toolCalls = parts.filterIsInstance<UIMessagePart.Tool>()
+        val thoughtSig = parts.firstNotNullOfOrNull { it.metadataAs<GoogleThoughtMetadata>()?.thoughtSignature }
+            ?.takeIf(String::isNotBlank)
 
         return buildJsonObject {
             put("role", role.name.lowercase())
             put("content", content)
             name?.takeIf(String::isNotBlank)?.let { put("name", it) }
             if (reasoning.isNotBlank()) put("reasoning_content", reasoning)
+            if (thoughtSig != null) put("thoughtSignature", thoughtSig)
             if (toolCalls.isNotEmpty()) {
                 put("tool_calls", buildJsonArray {
                     toolCalls.forEach { part ->
+                        val partSig = part.metadataAs<GoogleThoughtMetadata>()?.thoughtSignature
                         add(buildJsonObject {
                             put("id", part.toolCallId)
                             put("type", "function")
@@ -478,6 +615,14 @@ object SpresetCompat {
                                 put("name", part.toolName)
                                 put("arguments", part.input.ifBlank { "{}" })
                             })
+                            if (!partSig.isNullOrBlank()) {
+                                put("signature", partSig)
+                                put("extra_content", buildJsonObject {
+                                    put("google", buildJsonObject {
+                                        put("thoughtSignature", partSig)
+                                    })
+                                })
+                            }
                         })
                     }
                 })
@@ -515,8 +660,32 @@ object SpresetCompat {
         else -> null
     }
 
+    private fun extractThoughtSignature(obj: JsonObject): String? {
+        return obj.stringValue("thoughtSignature", "thought_signature", "signature")?.takeIf(String::isNotBlank)
+            ?: obj.findPresetElement("extra_content")?.jsonObjectOrNull()
+                ?.findPresetElement("google")?.jsonObjectOrNull()
+                ?.stringValue("thoughtSignature", "thought_signature")
+                ?.takeIf(String::isNotBlank)
+    }
+
+    private fun extractMessageTextContent(obj: JsonObject): String = when (val content = obj.findPresetElement("content")) {
+        is JsonPrimitive -> content.contentOrNull.orEmpty()
+        is JsonArray -> content.mapNotNull { el ->
+            when (el) {
+                is JsonPrimitive -> el.contentOrNull
+                is JsonObject -> el.stringValue("text", "content")
+                else -> null
+            }
+        }.joinToString("\n")
+        is JsonObject -> content.stringValue("text", "content") ?: content.toString()
+        else -> ""
+    }
+
     private fun parseOpenAiStyleMessages(array: JsonArray): List<UIMessage> {
         val result = mutableListOf<UIMessage>()
+        // 追踪尚未配对的 assistant 工具调用：(resultIndex, partIndex, toolCallId, toolName)
+        val pendingToolCalls = mutableListOf<PendingToolCallRef>()
+
         array.forEach { element ->
             val obj = element as? JsonObject ?: return@forEach
             val role = obj.stringValue("role")
@@ -532,48 +701,117 @@ object SpresetCompat {
                 }
                 ?: return@forEach
 
+            if (role == MessageRole.TOOL) {
+                val callId = obj.stringValue("tool_call_id", "toolCallId", "call_id", "callId", "id").orEmpty()
+                val toolName = obj.stringValue("name", "tool_name", "toolName").orEmpty()
+                val outputText = extractMessageTextContent(obj)
+                val matchIdx = pendingToolCalls.indexOfFirst { ref ->
+                    (callId.isNotEmpty() && ref.toolCallId == callId) ||
+                        (callId.isEmpty() && toolName.isNotEmpty() && ref.toolName == toolName)
+                }.takeIf { it >= 0 } ?: pendingToolCalls.indexOfFirst { ref ->
+                    toolName.isNotEmpty() && ref.toolName == toolName
+                }.takeIf { it >= 0 } ?: if (pendingToolCalls.size == 1) 0 else -1
+
+                if (matchIdx >= 0) {
+                    val ref = pendingToolCalls.removeAt(matchIdx)
+                    val targetMsg = result[ref.messageIndex]
+                    val targetPart = targetMsg.parts.getOrNull(ref.partIndex) as? UIMessagePart.Tool
+                    if (targetPart != null) {
+                        val updatedParts = targetMsg.parts.toMutableList()
+                        updatedParts[ref.partIndex] = targetPart.copy(
+                            output = listOf(UIMessagePart.Text(outputText)),
+                        )
+                        result[ref.messageIndex] = targetMsg.copy(parts = updatedParts)
+                        return@forEach
+                    }
+                }
+                // 无匹配 tool_call 的孤立 tool 消息保留为独立消息（由 Provider 转为 user/functionResponse）
+                if (outputText.isNotEmpty()) {
+                    result += UIMessage(
+                        role = MessageRole.TOOL,
+                        parts = listOf(UIMessagePart.Text(outputText)),
+                        name = toolName.takeIf(String::isNotBlank),
+                    )
+                }
+                return@forEach
+            }
+
+            val msgSig = extractThoughtSignature(obj)
+            val msgThoughtMeta = msgSig?.let { GoogleThoughtMetadata(it).toMetadata() }
             val parts = mutableListOf<UIMessagePart>()
+
             when (val content = obj.findPresetElement("content")) {
                 is JsonPrimitive -> content.contentOrNull
                     ?.takeIf { it.isNotEmpty() }
-                    ?.let { parts += UIMessagePart.Text(it) }
+                    ?.let { parts += UIMessagePart.Text(it, metadata = msgThoughtMeta) }
                 is JsonArray -> content.forEach { partElement ->
-                    partElement.toUiContentPart()?.let(parts::add)
+                    partElement.toUiContentPart(msgThoughtMeta)?.let(parts::add)
                 }
-                is JsonObject -> content.toUiContentPart()?.let(parts::add)
+                is JsonObject -> content.toUiContentPart(msgThoughtMeta)?.let(parts::add)
                 else -> Unit
             }
 
             obj.stringValue("reasoning_content", "reasoning", "thinking")
                 ?.takeIf(String::isNotBlank)
-                ?.let { parts += UIMessagePart.Reasoning(reasoning = it) }
+                ?.let { parts += UIMessagePart.Reasoning(reasoning = it, metadata = msgThoughtMeta) }
 
+            val newMessageIndex = result.size
+            val newToolRefs = mutableListOf<PendingToolCallRef>()
             obj.findPresetElement("tool_calls", "toolCalls")
                 ?.jsonArrayOrNull()
                 ?.forEach { callElement ->
-                    callElement.toUiToolPart()?.let(parts::add)
+                    callElement.toUiToolPart(msgSig)?.let { toolPart ->
+                        val partIdx = parts.size
+                        parts += toolPart
+                        newToolRefs += PendingToolCallRef(
+                            messageIndex = newMessageIndex,
+                            partIndex = partIdx,
+                            toolCallId = toolPart.toolCallId,
+                            toolName = toolPart.toolName,
+                        )
+                    }
                 }
 
+            // 仅带 thoughtSignature 但无正文/工具调用的 assistant 消息也要保住签名占位
+            if (parts.isEmpty() && role == MessageRole.ASSISTANT && msgThoughtMeta != null) {
+                parts += UIMessagePart.Text("", metadata = msgThoughtMeta)
+            }
             if (parts.isEmpty() && role != MessageRole.ASSISTANT) return@forEach
+
             result += UIMessage(
                 role = role,
                 parts = parts,
                 name = obj.stringValue("name")?.takeIf(String::isNotBlank),
             )
+            if (role == MessageRole.ASSISTANT) {
+                pendingToolCalls += newToolRefs
+            } else if (role == MessageRole.USER) {
+                pendingToolCalls.clear()
+            }
         }
         return result
     }
 
-    private fun JsonElement.toUiContentPart(): UIMessagePart? {
+    private data class PendingToolCallRef(
+        val messageIndex: Int,
+        val partIndex: Int,
+        val toolCallId: String,
+        val toolName: String,
+    )
+
+    private fun JsonElement.toUiContentPart(fallbackThoughtMeta: JsonObject? = null): UIMessagePart? {
         if (this is JsonPrimitive) {
-            return contentOrNull?.takeIf { it.isNotEmpty() }?.let { value -> UIMessagePart.Text(value) }
+            return contentOrNull?.takeIf { it.isNotEmpty() }?.let { value ->
+                UIMessagePart.Text(value, metadata = fallbackThoughtMeta)
+            }
         }
         val obj = this as? JsonObject ?: return null
         val type = obj.stringValue("type")?.lowercase()
+        val partMeta = extractThoughtSignature(obj)?.let { GoogleThoughtMetadata(it).toMetadata() } ?: fallbackThoughtMeta
         return when (type) {
             "text", "input_text", "output_text" -> {
                 val text = obj.stringValue("text", "content")
-                text?.let { value -> UIMessagePart.Text(value) }
+                text?.let { value -> UIMessagePart.Text(value, metadata = partMeta) }
             }
             "image_url", "input_image", "image" -> {
                 val image = obj.findPresetElement("image_url", "imageUrl", "image")
@@ -582,15 +820,15 @@ object SpresetCompat {
                     is JsonObject -> image.stringValue("url", "data")
                     else -> obj.stringValue("url", "data")
                 }
-                url?.takeIf(String::isNotBlank)?.let { value -> UIMessagePart.Image(value) }
+                url?.takeIf(String::isNotBlank)?.let { value -> UIMessagePart.Image(value, metadata = partMeta) }
             }
             else -> obj.stringValue("text", "content")
                 ?.takeIf(String::isNotBlank)
-                ?.let { value -> UIMessagePart.Text(value) }
+                ?.let { value -> UIMessagePart.Text(value, metadata = partMeta) }
         }
     }
 
-    private fun JsonElement.toUiToolPart(): UIMessagePart.Tool? {
+    private fun JsonElement.toUiToolPart(fallbackSignature: String? = null): UIMessagePart.Tool? {
         val obj = this as? JsonObject ?: return null
         val function = obj.findPresetElement("function")?.jsonObjectOrNull()
         val id = obj.stringValue("id", "toolCallId", "tool_call_id", "callId", "call_id").orEmpty()
@@ -604,10 +842,13 @@ object SpresetCompat {
             is JsonObject, is JsonArray -> argumentsElement.toString()
             else -> "{}"
         }
+        val sig = extractThoughtSignature(obj) ?: fallbackSignature
+        val meta = sig?.takeIf(String::isNotBlank)?.let { GoogleThoughtMetadata(it).toMetadata() }
         return UIMessagePart.Tool(
             toolCallId = id,
             toolName = name,
             input = input.ifBlank { "{}" },
+            metadata = meta,
         )
     }
 
@@ -621,7 +862,26 @@ object SpresetCompat {
             val name = function.stringValue("name")?.trim()?.takeIf(String::isNotBlank)
                 ?: return@forEach
             if (!seen.add(name)) return@forEach
-            result += originalsByName[name] ?: buildNoopTool(name, function)
+            val existing = originalsByName[name]
+            if (existing != null) {
+                val updatedDesc = function.stringValue("description")?.takeIf(String::isNotBlank)
+                val updatedSchema = function.findPresetElement("parameters", "params")?.toSpresetParameterSchema()
+                result += existing.copy(
+                    description = updatedDesc ?: existing.description,
+                    parameters = if (updatedSchema != null) {
+                        {
+                            InputSchema.Obj(
+                                properties = updatedSchema.properties,
+                                required = updatedSchema.required.takeIf { it.isNotEmpty() },
+                            )
+                        }
+                    } else {
+                        existing.parameters
+                    },
+                )
+            } else {
+                result += buildNoopTool(name, function)
+            }
         }
         return result
     }

@@ -70,7 +70,11 @@ private fun scriptDedupeKey(obj: JsonObject): String {
     return "sig:" + name + "#" + content.hashCode()
 }
 
-fun buildTavernScriptsJson(assistant: Assistant?, settings: Settings?): String {
+fun buildTavernScriptsJson(
+    assistant: Assistant?,
+    settings: Settings?,
+    extraModeInjectionIds: Set<kotlin.uuid.Uuid> = emptySet(),
+): String {
     val helper = cardHelper(assistant)
     // 三源合并时统一去重（先到先得：全局 → 卡内 → 预设桶 → 预设原文）
     val seen = LinkedHashSet<String>()
@@ -97,7 +101,7 @@ fun buildTavernScriptsJson(assistant: Assistant?, settings: Settings?): String {
         //
         // 此前只读 (a)。而预设导入时从不写 (a)，于是「导入成功但脚本一个都不装载」：
         // 端到端测试 `transAmScriptsAreLoadable` 实测脚本数 = 0，就是这么暴露的。
-        val groups = enabledPresetGroups(assistant, settings)
+        val groups = enabledPresetGroups(assistant, settings, extraModeInjectionIds)
         if (groups.isNotEmpty()) {
             val buckets = parsePresetBucketsRaw(settings?.tavernPresetScripts)
             val presetRoot = runCatching {
@@ -145,9 +149,13 @@ fun buildTavernScriptsJson(assistant: Assistant?, settings: Settings?): String {
  *
  * 返回空串表示无生效预设；runtime 侧据此返回 null，脚本 `getPreset()?.prompts` 安全短路。
  */
-fun buildTavernPresetJson(assistant: Assistant?, settings: Settings?): String {
+fun buildTavernPresetJson(
+    assistant: Assistant?,
+    settings: Settings?,
+    extraModeInjectionIds: Set<kotlin.uuid.Uuid> = emptySet(),
+): String {
     if (settings == null) return ""
-    val groups = enabledPresetGroups(assistant, settings)
+    val groups = enabledPresetGroups(assistant, settings, extraModeInjectionIds)
     if (groups.isEmpty()) return ""
     val raw = runCatching {
         (Json.parseToJsonElement(settings.tavernPresets) as? JsonObject)

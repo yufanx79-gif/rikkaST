@@ -504,6 +504,34 @@ object PromptInjectionTransformer : InputMessageTransformer {
             }
         }
 
+        val settingsStoreForWi = runCatching {
+            org.koin.java.KoinJavaComponent.getOrNull<me.rerere.rikkahub.data.datastore.SettingsStore>(
+                me.rerere.rikkahub.data.datastore.SettingsStore::class.java
+            )
+        }.getOrNull()
+        val wiMacroSubstitute: ((String) -> String)? = settingsStoreForWi?.let { store ->
+            val vars = PlaceholderTransformer.createVars(store, ctx.settings)
+            val placeholderCtx = PlaceholderCtx(
+                context = ctx.context,
+                settingsStore = store,
+                settings = ctx.settings,
+                model = ctx.model,
+                assistant = runtimeAssistant,
+                messages = messages,
+                conversationId = ctx.conversationId,
+                generationType = ctx.generationType,
+                swipeMeta = ctx.swipeMeta,
+                conversationModeInjectionIds = runtimeConvModeIds,
+            )
+            val preparedEnv by lazy {
+                StMacroSupport.prepare(placeholderCtx, vars, DefaultPlaceholderProvider)
+            }
+            val substituteFn: (String) -> String = { text ->
+                if (!text.contains("{{")) text else StMacroSupport.substitute(text, preparedEnv)
+            }
+            substituteFn
+        }
+
         val result = transformMessages(
             messages = messages,
             assistant = runtimeAssistant,
@@ -562,6 +590,7 @@ object PromptInjectionTransformer : InputMessageTransformer {
                     developerMode = ctx.settings.developerMode,
                 )
             },
+            macroSubstitute = wiMacroSubstitute,
         )
 
         synchronized(timedEffectsLock) {
@@ -639,6 +668,7 @@ internal fun transformMessages(
     disabledMarkers: Set<String> = emptySet(),
     authorNote: String = "",
     authorNoteRole: MessageRole = MessageRole.SYSTEM,
+    macroSubstitute: ((String) -> String)? = null,
 ): List<UIMessage> {
     // 收集所有需要注入的内容（timedEffects 的前置检查与后置落盘已统一收敛在 collectInjections 内部）
     val injections = collectInjections(
@@ -679,6 +709,7 @@ internal fun transformMessages(
         personaDescription = personaDescription,
         onOverflow = onOverflow,
         worldInfoEventSink = worldInfoEventSink,
+        macroSubstitute = macroSubstitute,
     )
 
     if (injections.isEmpty()) {
@@ -688,12 +719,27 @@ internal fun transformMessages(
     }
 
     // 按位置分组（严格满足传递性的全序比较器，杜绝混排触发 JVM TimSort 传递性异常）：
-    // - 预设条目（presetGroup != null）与世界书条目（RegexInjection）归为第 0 桶，按 priority 升序保持 prompt_order / insertion_order；
-    // - 用户自建独立 ModeInjection（presetGroup == null）归为第 1 桶，按 priority 降序（高权重在前）。
+    // - 预览拖拽写入 explicitOrder 的条目排在第 0 桶，按 explicitOrder 升序（支持预设条目与独立规则跨组排序）；
+    // - 未拖拽过的预设条目（presetGroup != null）与世界书条目归第 1 桶，按 priority 升序；
+    // - 未拖拽过的独立规则（presetGroup == null）归第 2 桶，按 priority 降序（高权重在前）。
     val sortedInjections = injections.sortedWith(
         compareBy<PromptInjection>(
-            { if (it is PromptInjection.ModeInjection && it.presetGroup == null) 1 else 0 },
-            { if (it is PromptInjection.ModeInjection && it.presetGroup == null) -it.priority else it.priority },
+            { inj ->
+                val explicit = (inj as? PromptInjection.ModeInjection)?.explicitOrder
+                when {
+                    explicit != null -> 0
+                    inj is PromptInjection.ModeInjection && inj.presetGroup == null -> 2
+                    else -> 1
+                }
+            },
+            { inj ->
+                val explicit = (inj as? PromptInjection.ModeInjection)?.explicitOrder
+                when {
+                    explicit != null -> explicit
+                    inj is PromptInjection.ModeInjection && inj.presetGroup == null -> -inj.priority
+                    else -> inj.priority
+                }
+            },
         )
     )
     val byPosition = sortedInjections.groupBy { it.position }
@@ -720,6 +766,7 @@ internal fun transformMessages(
         authorNote = authorNote,
         authorNoteRole = authorNoteRole,
         orderedMarkers = orderedMarkers,
+        wiFormat = wiFormat,
     )
 }
 
@@ -781,6 +828,7 @@ internal fun collectInjections(
     maxContextTokens: Int = 0,
     userName: String = "User",
     disabledMarkers: Set<String> = emptySet(),
+    macroSubstitute: ((String) -> String)? = null,
 ): List<PromptInjection> {
     val injections = mutableListOf<PromptInjection>()
     val effectiveModeInjectionIds = if (assistant.allowConversationPromptInjection) {
@@ -987,8 +1035,9 @@ internal fun collectInjections(
             val cName = assistant.tavernData?.nickname?.takeIf { it.isNotBlank() } ?: assistant.name
             val uName = userName.ifBlank { "User" }
             val wiScanSub: (String) -> String = { s ->
-                s.replace("{{char}}", cName, ignoreCase = true)
+                val basic = s.replace("{{char}}", cName, ignoreCase = true)
                     .replace("{{user}}", uName, ignoreCase = true)
+                macroSubstitute?.invoke(basic) ?: basic
             }
             realMessages.mapIndexed { index, message ->
                 val regexDepth = realMessages.size - 1 - index
@@ -1054,8 +1103,9 @@ internal fun collectInjections(
         val charName = assistant.tavernData?.nickname?.takeIf { it.isNotBlank() } ?: assistant.name
         val resolvedUserName = userName.ifBlank { "User" }
         val wiMacroSub: (String) -> String = { s ->
-            s.replace("{{char}}", charName, ignoreCase = true)
+            val basic = s.replace("{{char}}", charName, ignoreCase = true)
                 .replace("{{user}}", resolvedUserName, ignoreCase = true)
+            macroSubstitute?.invoke(basic) ?: basic
         }
 
         // 记录每条目的所属世界书名与 sortedEntries 中的策略位次（保留 worldInfoCharacterStrategy 顺序）
@@ -1424,11 +1474,7 @@ internal fun collectInjections(
             } else {
                 entry.content
             }
-            val formattedContent = if (entry.position != InjectionPosition.OUTLET) {
-                formatWorldInfoContent(wiFormat, regexedContent)
-            } else {
-                regexedContent
-            }
+            val formattedContent = regexedContent
             val formattedEntry = if (formattedContent != entry.content) {
                 entry.copy(content = formattedContent)
             } else {
@@ -1854,6 +1900,26 @@ internal fun formatWorldInfoContent(wiFormat: String?, content: String): String 
     return out
 }
 
+private fun applyWorldInfoBlockFormat(
+    messages: List<UIMessage>,
+    wiFormat: String?,
+): List<UIMessage> {
+    if (messages.isEmpty() || wiFormat.isNullOrBlank()) return messages
+    if (wiFormat == "{0}" || wiFormat.trim().equals("{{text}}", ignoreCase = true)) return messages
+    return if (messages.size == 1) {
+        val msg = messages[0]
+        val text = msg.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { it.text }
+        if (text.isEmpty()) messages
+        else listOf(msg.copy(parts = listOf(UIMessagePart.Text(formatWorldInfoContent(wiFormat, text)))))
+    } else {
+        val joined = messages.joinToString("\n") {
+            it.parts.filterIsInstance<UIMessagePart.Text>().joinToString("") { p -> p.text }
+        }.trim()
+        if (joined.isEmpty()) messages
+        else listOf(UIMessage.system(formatWorldInfoContent(wiFormat, joined)).copy(isSynthetic = true))
+    }
+}
+
 internal fun applyInjections(
     messages: List<UIMessage>,
     byPosition: Map<InjectionPosition, List<PromptInjection>>,
@@ -1862,6 +1928,7 @@ internal fun applyInjections(
     authorNote: String = "",
     authorNoteRole: MessageRole = MessageRole.SYSTEM,
     orderedMarkers: List<String> = emptyList(),
+    wiFormat: String? = null,
 ): List<UIMessage> {
     val result = messages.toMutableList()
     val charSlotMarkers = setOf("charDescription", "charPersonality", "scenario")
@@ -1936,7 +2003,7 @@ internal fun applyInjections(
             result.removeAt(sentinelIdx)
             if (!beforeCharInjections.isNullOrEmpty()) {
                 var insertIndex = sentinelIdx
-                createMergedInjectionMessages(beforeCharInjections).forEach { message ->
+                applyWorldInfoBlockFormat(createMergedInjectionMessages(beforeCharInjections), wiFormat).forEach { message ->
                     result.add(insertIndex, message)
                     insertIndex++
                 }
@@ -1946,7 +2013,7 @@ internal fun applyInjections(
         if (!beforeCharInjections.isNullOrEmpty()) {
             var insertIndex = resolveMarkerInsertIndex("worldInfoBefore", defaultBeforeChar = true)
             insertIndex = findSafeInsertIndex(result, insertIndex)
-            createMergedInjectionMessages(beforeCharInjections).forEach { message ->
+            applyWorldInfoBlockFormat(createMergedInjectionMessages(beforeCharInjections), wiFormat).forEach { message ->
                 result.add(insertIndex, message)
                 insertIndex++
             }
@@ -1960,7 +2027,7 @@ internal fun applyInjections(
             result.removeAt(sentinelIdx)
             if (!afterCharInjections.isNullOrEmpty()) {
                 var insertIndex = sentinelIdx
-                createMergedInjectionMessages(afterCharInjections).forEach { message ->
+                applyWorldInfoBlockFormat(createMergedInjectionMessages(afterCharInjections), wiFormat).forEach { message ->
                     result.add(insertIndex, message)
                     insertIndex++
                 }
@@ -1970,7 +2037,7 @@ internal fun applyInjections(
         if (!afterCharInjections.isNullOrEmpty()) {
             var insertIndex = resolveMarkerInsertIndex("worldInfoAfter", defaultBeforeChar = false)
             insertIndex = findSafeInsertIndex(result, insertIndex)
-            createMergedInjectionMessages(afterCharInjections).forEach { message ->
+            applyWorldInfoBlockFormat(createMergedInjectionMessages(afterCharInjections), wiFormat).forEach { message ->
                 result.add(insertIndex, message)
                 insertIndex++
             }
@@ -2150,10 +2217,14 @@ internal fun applyInjections(
         val byDepth = atDepthInjections.groupBy { it.injectDepth }
         byDepth.keys.sortedDescending().forEach { depth ->
             val injections = byDepth[depth] ?: return@forEach
-            // 官方 populationInjectionPrompts（openai.js:846-868）：同一 depth 内按角色固定顺序
-            // [system, user, assistant] 生成多条消息（各角色内容 '\n' 连接），再整体 splice 到该深度。
-            // 此处先按该角色序稳定排序（同角色保持 priority 升序），再交给合并函数。
-            val ordered = injections.sortedWith(compareBy { atDepthRoleRank(it.role) })
+            // 官方 populationInjectionPrompts（openai.js:842-864）：同一 depth 内按 injection_order 降序
+            // （缺省 100），再在每个 order 组内按角色顺序 [system, user, assistant] 落位。
+            val ordered = injections.sortedWith(
+                compareByDescending<PromptInjection> {
+                    (it as? PromptInjection.ModeInjection)?.injectionOrder ?: 100
+                }.thenBy { atDepthRoleRank(it.role) }
+                    .thenByDescending { it.priority }
+            )
             // 计算插入位置：以聊天记录区尾部 chatEndExclusive 为基准向前数 depth 条
             // depth=0 表示在聊天区最后一条消息之后，depth=1 表示在最后一条消息之前...
             val chatEnd = resolveChatEndExclusive()

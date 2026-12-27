@@ -43,6 +43,7 @@ import me.rerere.ai.provider.providers.PartGroup
 import me.rerere.ai.provider.providers.google.resolveGoogleThinkingLevel
 import me.rerere.ai.provider.providers.groupPartsByToolBoundary
 import me.rerere.ai.registry.ModelRegistry
+import me.rerere.ai.ui.GoogleThoughtMetadata
 import me.rerere.ai.ui.StreamChunk
 import me.rerere.ai.ui.OpenRouterReasoningMetadata
 import me.rerere.ai.ui.UIMessage
@@ -469,7 +470,15 @@ class ChatCompletionsAPI(
                     }
                 }
                 if (params.toolChoice == ToolChoice.REQUIRED) {
-                    put("tool_choice", "required")
+                    val allowed = params.forcedToolName?.takeIf { name -> params.tools.any { it.name == name } }
+                    if (allowed != null) {
+                        put("tool_choice", buildJsonObject {
+                            put("type", "function")
+                            put("function", buildJsonObject { put("name", allowed) })
+                        })
+                    } else {
+                        put("tool_choice", "required")
+                    }
                 }
             }
         }.mergeCustomBody(params.customBody)
@@ -650,6 +659,7 @@ class ChatCompletionsAPI(
             if (tools.isNotEmpty()) {
                 put("tool_calls", buildJsonArray {
                     tools.forEach { tool ->
+                        val thoughtSig = tool.metadataAs<GoogleThoughtMetadata>()?.thoughtSignature
                         add(buildJsonObject {
                             put("id", tool.toolCallId)
                             put("type", "function")
@@ -658,6 +668,13 @@ class ChatCompletionsAPI(
                                 // 使用 inputAsJson() 归一化，避免流式中断导致的残缺 JSON 被发送
                                 put("arguments", tool.inputAsJson().toString())
                             })
+                            if (!thoughtSig.isNullOrBlank()) {
+                                put("extra_content", buildJsonObject {
+                                    put("google", buildJsonObject {
+                                        put("thoughtSignature", thoughtSig)
+                                    })
+                                })
+                            }
                         })
                     }
                 })

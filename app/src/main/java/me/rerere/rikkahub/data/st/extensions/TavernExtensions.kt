@@ -618,8 +618,10 @@ internal fun collectManifestResources(manifestText: String): List<String> {
     val root = Json.parseToJsonElement(manifestText) as? JsonObject ?: return emptyList()
     val out = mutableListOf<String>()
     fun add(p: String?) {
-        val s = p?.trim()?.trimStart('/') ?: return
-        if (s.isBlank() || "://" in s) return
+        val raw = p?.trim()?.trimStart('/') ?: return
+        if (raw.isBlank() || "://" in raw) return
+        val s = raw.substringBefore('?').substringBefore('#').trim()
+        if (s.isBlank()) return
         out += s
     }
     add((root["js"] as? JsonPrimitive)?.contentOrNull)

@@ -49,6 +49,8 @@ data class PlaceholderCtx(
     val generationType: GenerationType? = null,
     /** messageId → swipe 元数据（宏 `{{currentSwipeId}}` / `{{lastSwipeId}}` 数据源；缺省空表） */
     val swipeMeta: Map<Uuid, SwipeMeta> = emptyMap(),
+    /** 当前会话额外绑定的 modeInjectionIds（确保宏引擎解析启用预设组与 PromptInjectionTransformer 一致） */
+    val conversationModeInjectionIds: Set<Uuid> = emptySet(),
 )
 
 interface PlaceholderProvider {
@@ -355,7 +357,7 @@ private fun stripInjectedMarker(text: String): String =
 object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
     private val defaultProvider = DefaultPlaceholderProvider
 
-    private val trimRegex = Regex("""(?:\r?\n)?\s*\{\{?trim\}\}?\s*(?:\r?\n)?""", RegexOption.IGNORE_CASE)
+    private val trimRegex = Regex("""(?:\r?\n)*\{\{trim\}\}(?:\r?\n)*""", RegexOption.IGNORE_CASE)
     /** 供其他转换器复用：创建带 DataStore 持久化的宏变量层（如 ST 正则替换串的宏展开）。 */
     internal fun createVars(settingsStore: SettingsStore, settings: Settings): SettingsMacroVars =
         SettingsMacroVars(settingsStore, settings)
@@ -415,6 +417,7 @@ object PlaceholderTransformer : InputMessageTransformer, KoinComponent {
             conversationId = ctx.conversationId,
             generationType = ctx.generationType,
             swipeMeta = ctx.swipeMeta,
+            conversationModeInjectionIds = ctx.conversationModeInjectionIds,
         )
         val activePresetCfg = me.rerere.rikkahub.data.export.parseActiveStPresetConfig(
             ctx.settings.tavernPresets,

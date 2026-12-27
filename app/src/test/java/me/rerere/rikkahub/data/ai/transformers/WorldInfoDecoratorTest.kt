@@ -348,11 +348,28 @@ class WorldInfoDecoratorTest {
         )
         val fullText = textOf(outMsgs)
         assertFalse("disabledMarkers 中禁用 worldInfoBefore 时不应注入 BEFORE_CHARACTER 条目", fullText.contains("BEFORE_CHAR_LORE"))
-        assertTrue("WORLD_INFO 正则与 {{text}} 格式化应生效", fullText.contains("[WI: REGEXED_TOP_Alice]"))
-        val topPos = fullText.indexOf("[WI: REGEXED_TOP_Alice]")
+        // ST 1.19.0 openai.js:1376-1377: wi_format 仅包裹 worldInfoBefore / worldInfoAfter 整块，不包裹 ANTop / ANBottom
+        assertTrue("WORLD_INFO 正则应生效且不错误套用 wi_format 到 ANTop", fullText.contains("REGEXED_TOP_Alice"))
+        assertFalse("ANTop 不应套用 wi_format", fullText.contains("[WI: REGEXED_TOP_Alice]"))
+        val topPos = fullText.indexOf("REGEXED_TOP_Alice")
         val notePos = fullText.indexOf("CENTRAL_AUTHOR_NOTE")
-        val bottomPos = fullText.indexOf("[WI: RAW_BOTTOM_LORE]")
+        val bottomPos = fullText.indexOf("RAW_BOTTOM_LORE")
         assertTrue("ANTop 必须在作者备注之前且 ANBottom 在作者备注之后", topPos in 0 until notePos && notePos < bottomPos)
+
+        // 2b. 多条 AFTER_CHARACTER 世界书整块仅被 wi_format 包裹一次（ST 1.19.0 openai.js:1377）
+        val after1 = decoratorEntry("a1", "AFTER_ONE", constant = true).copy(position = InjectionPosition.AFTER_CHARACTER, priority = 10)
+        val after2 = decoratorEntry("a2", "AFTER_TWO", constant = true).copy(position = InjectionPosition.AFTER_CHARACTER, priority = 20)
+        val afterBook = Lorebook(id = Uuid.random(), name = "afterBook", enabled = true, entries = listOf(after1, after2))
+        val afterOut = transformMessages(
+            messages = listOf(UIMessage.user("hello")),
+            assistant = Assistant(name = "Alice", lorebookIds = setOf(afterBook.id)),
+            modeInjections = emptyList(),
+            lorebooks = listOf(afterBook),
+            wiFormat = "[WI: {{text}}]",
+        )
+        val afterText = textOf(afterOut)
+        assertEquals("wi_format 应整块仅包裹一次", 1, Regex("\\[WI: ").findAll(afterText).count())
+        assertTrue(afterText.contains("AFTER_ONE") && afterText.contains("AFTER_TWO"))
 
         // 3. 显示侧正则 depth 过滤与宏展开（maxDepth=0 仅在 depth=0 最新消息生效，depth=1 历史消息不生效）
         val displayRx = me.rerere.rikkahub.data.st.regex.RegexScript(

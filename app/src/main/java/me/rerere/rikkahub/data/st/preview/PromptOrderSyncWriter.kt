@@ -18,15 +18,23 @@ import me.rerere.rikkahub.data.model.InjectionPosition
 import me.rerere.rikkahub.data.model.PersonaInjectionPosition
 import kotlin.uuid.Uuid
 
-internal data class ModePatch(val position: InjectionPosition, val depth: Int?, val priority: Int)
+internal data class ModePatch(
+    val position: InjectionPosition,
+    val depth: Int?,
+    val priority: Int,
+    val injectionOrder: Int? = null,
+    val explicitOrder: Int? = null,
+)
 internal data class LorePatch(val position: InjectionPosition, val depth: Int?, val priority: Int)
 internal data class PresetPromptPatch(val injectionPosition: Int, val injectionDepth: Int?, val injectionOrder: Int)
 
 /**
  * 双向同步回写引擎（完整双写 Kotlin Settings + 原始 ST 预设 JSON）。
  *
- * - 严格按 `dirtyKeys` 保护未触碰的 `AT_DEPTH`（含 depth > 30）条目不被展开窗口截断；
- * - 自动区分 `presetGroup != null`（priority 升序）与 `presetGroup == null`（priority 降序）；
+ * - 严格按 `dirtyKeys` 保护未触碰的 `AT_DEPTH`（含 depth > 30）条目不被展开窗口截断，
+ *   但对与被拖动项落入**同一 depth** 的兄弟条目重排顺序，防止松手回弹；
+ * - 保护未触碰的次要预设组（`presetGroup != activePresetGroup`）不被主组拖拽误改；
+ * - 非 `AT_DEPTH` 相对位置绝不写入虚假 `injectDepth = 4`；
  * - 同步改写 `Settings.tavernPresets[group]` 中的 `prompts[]` 与 `prompt_order[]`，
  *   保证 Kotlin 发送管线与酒馆 JS 运行时 `getPreset()` 100% 一致；
  * - 单次原子 `preferencesStore.update` 落盘，复用已加锁的 `persistMutex` 链路。
@@ -48,7 +56,8 @@ class PromptOrderSyncWriter(
                     position = p.position,
                     injectDepth = p.depth ?: item.injectDepth,
                     priority = p.priority,
-                    injectionOrder = p.priority,
+                    injectionOrder = p.injectionOrder ?: item.injectionOrder,
+                    explicitOrder = p.explicitOrder ?: item.explicitOrder,
                 )
             }
             val updatedInjections = current.promptInjections.map { item ->
@@ -57,7 +66,8 @@ class PromptOrderSyncWriter(
                     position = p.position,
                     injectDepth = p.depth ?: item.injectDepth,
                     priority = p.priority,
-                    injectionOrder = p.priority,
+                    injectionOrder = p.injectionOrder ?: item.injectionOrder,
+                    explicitOrder = p.explicitOrder ?: item.explicitOrder,
                 )
             }
             val updatedLorebooks = current.lorebooks.map { book ->
@@ -87,7 +97,10 @@ class PromptOrderSyncWriter(
             val updatedPersonas = plan.personaUpdate?.let { (pid, pair) ->
                 current.personas.map { persona ->
                     if (persona.id == pid) {
-                        persona.copy(position = pair.first, depth = pair.second)
+                        persona.copy(
+                            position = pair.first,
+                            depth = pair.second ?: persona.depth,
+                        )
                     } else {
                         persona
                     }
@@ -116,7 +129,7 @@ class PromptOrderSyncWriter(
             val presetPromptJsonPatches: Map<String, PresetPromptPatch>,
             val newAuthorNotePos: AuthorNotePosition?,
             val newAuthorNoteDepth: Int?,
-            val personaUpdate: Pair<Uuid, Pair<PersonaInjectionPosition, Int>>?,
+            val personaUpdate: Pair<Uuid, Pair<PersonaInjectionPosition, Int?>>?,
         )
 
         /** 纯函数计算同步计划，供 JVM 单元测试直接验证全部边界情况 */
@@ -135,7 +148,17 @@ class PromptOrderSyncWriter(
             val presetPromptJsonPatches = mutableMapOf<String, PresetPromptPatch>()
             var newAuthorNotePos: AuthorNotePosition? = null
             var newAuthorNoteDepth: Int? = null
-            var personaUpdate: Pair<Uuid, Pair<PersonaInjectionPosition, Int>>? = null
+            var personaUpdate: Pair<Uuid, Pair<PersonaInjectionPosition, Int?>>? = null
+
+            // 先计算所有被拖动项的落位深度，以便只重排同深度的 AT_DEPTH 兄弟，不误触其他深度（如 depth=50）
+            val touchedChatDepths = mutableSetOf<Int>()
+            draftBlocks.forEachIndexed { index, block ->
+                val insideChat = headerIdx >= 0 && footerIdx > headerIdx && index in (headerIdx + 1) until footerIdx
+                if (block.key in dirtyKeys && insideChat) {
+                    val d = if (isChatExpanded) computeDepthFromExpandedChat(draftBlocks, index) else (block.injectDepth ?: 0)
+                    touchedChatDepths.add(d)
+                }
+            }
 
             val hasTouchedMode = draftBlocks.any {
                 it.key in dirtyKeys && (
@@ -174,15 +197,24 @@ class PromptOrderSyncWriter(
                     else -> Unit
                 }
 
-                // 未被拖动且原本已在聊天记录内（含 depth > 30）的条目：严格保留原 injectDepth，绝不误改！
-                if (!isTouched && block.isInsideChatHistory && insideChat) {
+                // 仅当未触碰项处于聊天内且其 depth 不属于本次被拖动的任何 depth 时，严格跳过保护原 injectDepth 与顺序
+                val currentChatDepth = if (insideChat) {
+                    if (isChatExpanded) computeDepthFromExpandedChat(draftBlocks, index) else (block.injectDepth ?: 0)
+                } else {
+                    null
+                }
+                val isSameDepthSibling = insideChat && !isTouched &&
+                    block.origin !is PromptSlotOrigin.ChatMessageAnchor &&
+                    (currentChatDepth in touchedChatDepths || block.injectDepth in touchedChatDepths) &&
+                    (block.injectDepth == null || block.injectDepth in touchedChatDepths)
+                if (!isTouched && block.isInsideChatHistory && insideChat && !isSameDepthSibling) {
                     return@forEachIndexed
                 }
 
-                val resolvedDepth = if (insideChat) {
-                    if (isChatExpanded) computeDepthFromExpandedChat(draftBlocks, index) else (block.injectDepth ?: 0)
+                val resolvedDepth: Int? = if (insideChat) {
+                    if (isTouched) currentChatDepth else block.injectDepth
                 } else {
-                    block.injectDepth ?: 4
+                    null
                 }
                 val resolvedPos = if (insideChat) {
                     InjectionPosition.AT_DEPTH
@@ -192,28 +224,37 @@ class PromptOrderSyncWriter(
 
                 when (val origin = block.origin) {
                     is PromptSlotOrigin.ModeInjectionItem -> {
-                        // 关键：预设条目 (presetGroup != null) 升序；独立自建规则 (presetGroup == null) 降序！
-                        val prio = if (origin.presetGroup != null) index * 10 else (draftBlocks.size - index) * 10
-                        if (isTouched || (hasTouchedMode && !insideChat)) {
-                            // 未触碰的相对区条目保留原 position 与原 injectDepth，仅重算相对顺序 priority，防止位置漂移与深度覆写
+                        val isSecondaryPreset = origin.presetGroup != null &&
+                            activePresetGroup != null &&
+                            origin.presetGroup != activePresetGroup
+                        val shouldUpdateRelative = !insideChat && hasTouchedMode && !isSecondaryPreset
+                        if (isTouched || shouldUpdateRelative || (isSameDepthSibling && hasTouchedMode)) {
+                            // 相对区：presetGroup != null 升序、独立规则降序，且同步写入 explicitOrder 支持跨组排序
+                            // AT_DEPTH：对齐 ST openai.js:842 降序 injection_order（列表中靠前的项值更大）
+                            val prio = if (origin.presetGroup != null) index * 10 else (draftBlocks.size - index) * 10
+                            val stInjOrder = if (insideChat) (draftBlocks.size - index) * 10 else prio
                             val finalPos = if (isTouched) resolvedPos else (block.position ?: resolvedPos)
-                            val finalDepth = if (isTouched) resolvedDepth else null
-                            modeUpdates[origin.id] = ModePatch(finalPos, finalDepth, prio)
+                            val finalDepth = if (isTouched && insideChat) resolvedDepth else null
+                            modeUpdates[origin.id] = ModePatch(
+                                position = finalPos,
+                                depth = finalDepth,
+                                priority = prio,
+                                injectionOrder = stInjOrder,
+                                explicitOrder = if (!insideChat) index * 10 else null,
+                            )
                             if (activePresetGroup != null && origin.presetGroup == activePresetGroup && !origin.presetIdentifier.isNullOrBlank()) {
                                 presetPromptJsonPatches[origin.presetIdentifier] = PresetPromptPatch(
                                     injectionPosition = if (finalPos == InjectionPosition.AT_DEPTH) 1 else 0,
                                     injectionDepth = finalDepth,
-                                    injectionOrder = prio,
+                                    injectionOrder = stInjOrder,
                                 )
                             }
                         }
                     }
                     is PromptSlotOrigin.LorebookEntry -> {
-                        // 拖动任一世界书词条时，同步按视觉顺序重算同相对区所有世界书词条的 priority（保留未触碰项原 position 与 injectDepth），
-                        // 避免旧词条保留默认 priority=100/500 导致新 priority=index*10 拖拽不生效。
-                        if (isTouched || (hasTouchedLore && !insideChat)) {
+                        if (isTouched || (hasTouchedLore && !insideChat) || (isSameDepthSibling && hasTouchedLore)) {
                             val finalPos = if (isTouched) resolvedPos else (block.position ?: resolvedPos)
-                            val finalDepth = if (isTouched) resolvedDepth else null
+                            val finalDepth = if (isTouched && insideChat) resolvedDepth else null
                             loreUpdates[origin.lorebookId to origin.entryId] =
                                 LorePatch(finalPos, finalDepth, index * 10)
                         }
@@ -232,26 +273,36 @@ class PromptOrderSyncWriter(
                         }
                     }
                     is PromptSlotOrigin.PresetMarker -> {
-                        // jailbreak 在真实发送路径中由 PromptInjectionTransformer 消费其确定性 ModeInjection，
-                        // 必须同步回写 ModeInjection 的 position/priority 与 prompts[] 补丁，保证预览与发包一致。
                         if (origin.identifier == "jailbreak" && activePresetGroup != null &&
                             (isTouched || (hasTouchedMode && !insideChat))
                         ) {
                             val jbId = deterministicPresetEntryId(activePresetGroup, "jailbreak")
                             val prio = index * 10
+                            val stInjOrder = if (insideChat) (draftBlocks.size - index) * 10 else prio
                             val finalPos = if (isTouched) resolvedPos else (block.position ?: resolvedPos)
-                            val finalDepth = if (isTouched) resolvedDepth else null
-                            modeUpdates[jbId] = ModePatch(finalPos, finalDepth, prio)
+                            val finalDepth = if (isTouched && insideChat) resolvedDepth else null
+                            modeUpdates[jbId] = ModePatch(
+                                position = finalPos,
+                                depth = finalDepth,
+                                priority = prio,
+                                injectionOrder = stInjOrder,
+                                explicitOrder = if (!insideChat) index * 10 else null,
+                            )
                             presetPromptJsonPatches["jailbreak"] = PresetPromptPatch(
                                 injectionPosition = if (finalPos == InjectionPosition.AT_DEPTH) 1 else 0,
                                 injectionDepth = finalDepth,
-                                injectionOrder = prio,
+                                injectionOrder = stInjOrder,
                             )
                         }
                     }
                     is PromptSlotOrigin.Persona -> {
                         if (isTouched) {
-                            val pPos = if (insideChat) PersonaInjectionPosition.AT_DEPTH else PersonaInjectionPosition.IN_PROMPT
+                            val pPos = when {
+                                insideChat -> PersonaInjectionPosition.AT_DEPTH
+                                headerIdx >= 0 && index == headerIdx - 1 -> PersonaInjectionPosition.TOP_OF_CHAT
+                                footerIdx >= 0 && index == footerIdx + 1 -> PersonaInjectionPosition.BOTTOM_OF_CHAT
+                                else -> PersonaInjectionPosition.IN_PROMPT
+                            }
                             personaUpdate = origin.personaId to (pPos to resolvedDepth)
                         }
                     }
@@ -295,32 +346,64 @@ class PromptOrderSyncWriter(
             val mainIdx = blocks.indexOfFirst {
                 (it.origin as? PromptSlotOrigin.PresetMarker)?.identifier == "main"
             }
+            val exIdx = blocks.indexOfFirst {
+                (it.origin as? PromptSlotOrigin.PresetMarker)?.identifier == "dialogueExamples"
+            }
+            val wibIdx = blocks.indexOfFirst {
+                (it.origin as? PromptSlotOrigin.PresetMarker)?.identifier == "worldInfoBefore"
+            }
             val firstCharIdx = blocks.indexOfFirst {
                 (it.origin as? PromptSlotOrigin.PresetMarker)?.identifier in setOf("charDescription", "charPersonality", "scenario")
             }
             val lastCharIdx = blocks.indexOfLast {
                 (it.origin as? PromptSlotOrigin.PresetMarker)?.identifier in setOf("charDescription", "charPersonality", "scenario")
             }
-            // 仅当聊天记录区确实位于 main 与角色卡之后（常规顺序）时，chatFooter 之后才映射为 AFTER_DIALOG；
-            // 若用户将 chatHistory 拖到前面，则后续位置继续按 main / 角色卡锚点准确判定。
+            // 显式保留特殊相对位置（拖动后若仍紧贴原锚点，不强制塌缩）
+            if (exIdx >= 0 && index == exIdx - 1 && previousPosition == InjectionPosition.EM_TOP) {
+                return InjectionPosition.EM_TOP
+            }
+            if (exIdx >= 0 && index == exIdx + 1 && previousPosition == InjectionPosition.EM_BOTTOM) {
+                return InjectionPosition.EM_BOTTOM
+            }
+            if (headerIdx >= 0 && index == headerIdx - 1 && previousPosition == InjectionPosition.TOP_OF_CHAT) {
+                return InjectionPosition.TOP_OF_CHAT
+            }
+            if (headerIdx >= 0 && index == headerIdx - 1 && previousPosition == InjectionPosition.ANTAGONIZE) {
+                return InjectionPosition.ANTAGONIZE
+            }
+            // 仅当聊天记录区确实位于 main 与角色卡之后（常规顺序）时，chatFooter 之后才映射为 AFTER_DIALOG / BOTTOM_OF_CHAT
             val chatIsAtTail = footerIdx >= 0 &&
                 (mainIdx < 0 || footerIdx > mainIdx) &&
                 (lastCharIdx < 0 || footerIdx > lastCharIdx)
             if (chatIsAtTail && index > footerIdx) {
-                return InjectionPosition.AFTER_DIALOG
+                return if (previousPosition == InjectionPosition.BOTTOM_OF_CHAT && index == footerIdx + 1) {
+                    InjectionPosition.BOTTOM_OF_CHAT
+                } else {
+                    InjectionPosition.AFTER_DIALOG
+                }
             }
             if (mainIdx >= 0 && index < mainIdx) {
                 return InjectionPosition.BEFORE_SYSTEM_PROMPT
             }
             if (firstCharIdx >= 0 && index < firstCharIdx) {
-                return if (previousPosition == InjectionPosition.AFTER_SYSTEM_PROMPT) {
-                    InjectionPosition.AFTER_SYSTEM_PROMPT
-                } else {
-                    InjectionPosition.BEFORE_CHARACTER
+                return when {
+                    wibIdx >= 0 && index > wibIdx -> InjectionPosition.BEFORE_CHARACTER
+                    mainIdx >= 0 && index > mainIdx && (wibIdx < 0 || index < wibIdx) -> InjectionPosition.AFTER_SYSTEM_PROMPT
+                    previousPosition == InjectionPosition.AFTER_SYSTEM_PROMPT -> InjectionPosition.AFTER_SYSTEM_PROMPT
+                    else -> InjectionPosition.BEFORE_CHARACTER
                 }
             }
             if (lastCharIdx >= 0 && index > lastCharIdx) {
-                return InjectionPosition.AFTER_CHARACTER
+                return if (exIdx >= 0 && index == exIdx - 1) {
+                    InjectionPosition.EM_TOP
+                } else if (exIdx >= 0 && index == exIdx + 1) {
+                    InjectionPosition.EM_BOTTOM
+                } else {
+                    InjectionPosition.AFTER_CHARACTER
+                }
+            }
+            if (headerIdx >= 0 && index == headerIdx - 1) {
+                return InjectionPosition.TOP_OF_CHAT
             }
             if (firstCharIdx in 0..index && index <= lastCharIdx) {
                 return InjectionPosition.AFTER_CHARACTER
@@ -489,12 +572,22 @@ class PromptOrderSyncWriter(
                 }
             }
             for (newId in newIds) {
-                resultList.add(
-                    buildJsonObject {
-                        put("identifier", JsonPrimitive(newId))
-                        put("enabled", JsonPrimitive(true))
-                    }
-                )
+                val entryJson = buildJsonObject {
+                    put("identifier", JsonPrimitive(newId))
+                    put("enabled", JsonPrimitive(true))
+                }
+                val newPosInOrdered = distinctOrdered.indexOf(newId)
+                val nextAnchorId = if (newPosInOrdered >= 0) {
+                    distinctOrdered.drop(newPosInOrdered + 1).firstOrNull { it in presentSet }
+                } else null
+                val insertAt = if (nextAnchorId != null) {
+                    resultList.indexOfFirst {
+                        (it as? JsonObject)?.get("identifier")?.jsonPrimitive?.contentOrNull == nextAnchorId
+                    }.takeIf { it >= 0 } ?: resultList.size
+                } else {
+                    resultList.size
+                }
+                resultList.add(insertAt, entryJson)
             }
             return buildJsonArray {
                 resultList.forEach { add(it) }

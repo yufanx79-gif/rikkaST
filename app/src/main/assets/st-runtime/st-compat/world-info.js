@@ -328,7 +328,13 @@ export async function getWorldInfoPrompt(chat = [], maxContext = 0, isDryRun = t
 
 export async function checkWorldInfo(chat = [], maxContext = 0, isDryRun = true, globalScanData = {}) {
     const res = await getWorldInfoPrompt(chat, maxContext, isDryRun, globalScanData);
-    return Object.assign({ found: Boolean(res.worldInfoString) }, res);
+    return Object.assign(
+        {
+            found: Boolean(res && (res.worldInfoString || (Array.isArray(res.allActivatedEntries) && res.allActivatedEntries.length > 0))),
+            allActivatedEntries: Array.isArray(res && res.allActivatedEntries) ? res.allActivatedEntries : [],
+        },
+        res,
+    );
 }
 
 export async function charUpdatePrimaryWorld(worldName) {

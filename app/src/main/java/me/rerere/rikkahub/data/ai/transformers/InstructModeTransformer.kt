@@ -40,6 +40,7 @@ object InstructModeTransformer : InputMessageTransformer, KoinComponent {
             conversationId = ctx.conversationId,
             generationType = ctx.generationType,
             swipeMeta = ctx.swipeMeta,
+            conversationModeInjectionIds = ctx.conversationModeInjectionIds,
         )
         val preparedEnv by lazy {
             StMacroSupport.prepare(placeholderCtx, vars, DefaultPlaceholderProvider)

@@ -355,12 +355,15 @@ export function extractMessageFromData(data, activeApi = main_api) {
     return String(data.mes ?? data.content ?? data.response ?? '');
 }
 
-export async function deleteMessage(messageId, swipeId = undefined, confirm = false, { deleteToolCalls = false } = {}) {
+export async function deleteMessage(messageId, swipeId = undefined, confirm = false, deleteToolCalls = true) {
     void swipeId; void confirm;
+    const shouldDeleteTools = (deleteToolCalls && typeof deleteToolCalls === 'object')
+        ? Boolean(deleteToolCalls.deleteToolCalls)
+        : Boolean(deleteToolCalls);
     try {
         const c = st();
         if (c && typeof c.deleteMessage === 'function') {
-            return await c.deleteMessage(messageId, swipeId, confirm, { deleteToolCalls });
+            return await c.deleteMessage(messageId, swipeId, confirm, shouldDeleteTools);
         }
         const arr = c.chat || chat;
         const idx = Number(messageId);
@@ -381,7 +384,7 @@ export async function deleteMessage(messageId, swipeId = undefined, confirm = fa
             window.RikkaBridge.updateChatMessages(JSON.stringify(arr));
         }
         if (c.eventSource && typeof c.eventSource.emit === 'function') {
-            await c.eventSource.emit(event_types.MESSAGE_DELETED || 'message_deleted', idx);
+            await c.eventSource.emit(event_types.MESSAGE_DELETED || 'message_deleted', arr.length);
         }
     } catch (_e) { /* noop */ }
 }

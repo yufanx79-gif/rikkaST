@@ -85,17 +85,9 @@ internal object SpresetStreamEngine {
                 return
             }
 
-            // output 回退（脚本 hold）时不做删除；只在存在真正新增尾部时增量发送。
-            val common = commonPrefixLength(alreadySent, desired)
-            if (desired.length > common) {
-                val suffix = desired.substring(common)
-                if (!textStarted) {
-                    send(StreamChunk.TextStart(outputTextId))
-                    textStarted = true
-                }
-                send(StreamChunk.TextDelta(outputTextId, suffix))
-                sentText.append(suffix)
-            }
+            // output 回退或前部被改写（如剥离野生 <think>...</think>）时，严禁把 common 后半段重复追加到已发前缀后面，
+            // 交由流结束时的 finalizeAssistantOutput 用终态完整文本一次性覆盖。
+            return
         }
 
         suspend fun QuickJs.finalizeOutputStream() {

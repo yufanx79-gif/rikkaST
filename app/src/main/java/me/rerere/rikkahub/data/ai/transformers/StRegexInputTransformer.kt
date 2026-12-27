@@ -49,6 +49,7 @@ object StRegexInputTransformer : InputMessageTransformer, KoinComponent {
             conversationId = ctx.conversationId,
             generationType = ctx.generationType,
             swipeMeta = ctx.swipeMeta,
+            conversationModeInjectionIds = ctx.conversationModeInjectionIds,
         )
         val substitute: (String) -> String = { text ->
             StMacroSupport.substitute(text, placeholderCtx, vars, DefaultPlaceholderProvider)

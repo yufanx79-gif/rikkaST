@@ -326,6 +326,11 @@ export async function deleteChatMessages(message_ids, options = {}) {
         try {
             bridge.deleteChatMessages(JSON.stringify(ids));
         } catch (_e) { /* ignore */ }
+    } else if (Array.isArray(rawChat)) {
+        const sortedDesc = [...new Set(ids)].sort((a, b) => b - a);
+        for (const id of sortedDesc) {
+            if (id >= 0 && id < rawChat.length) rawChat.splice(id, 1);
+        }
     }
     if (typeof rt.refreshAll === 'function') {
         try { rt.refreshAll(); } catch (_e) { /* ignore */ }

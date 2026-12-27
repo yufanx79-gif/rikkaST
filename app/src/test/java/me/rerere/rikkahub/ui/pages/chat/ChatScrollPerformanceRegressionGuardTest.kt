@@ -101,7 +101,13 @@ class ChatScrollPerformanceRegressionGuardTest {
         )
         assertTrue(
             "topFadingEdge 必须区分自定义背景与纯色背景，避免纯色模式下每帧全屏 Offscreen FBO",
-            s.contains("hasCustomBackground"),
+            codeLines(s).any {
+                it.contains(".topFadingEdge(") && it.contains("hasCustomBackground")
+            } || s.contains("solidBackgroundColor = if (hasCustomBackground) null else backgroundColor"),
+        )
+        assertTrue(
+            "topFadingEdge 定义中纯色分支不得挂 CompositingStrategy.Offscreen",
+            s.contains("internal fun Modifier.topFadingEdge(") && s.contains("if (solidBackgroundColor != null)"),
         )
         assertTrue(
             "selectedMessages 仅应在 showExportSheet 为真时过滤映射",

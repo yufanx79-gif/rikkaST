@@ -544,7 +544,7 @@ object ModeInjectionSerializer : ExportSerializer<PromptInjection.ModeInjection>
                 if (indexedList.size <= 1) continue
                 val indices = indexedList.map { it.index }
                 val sortedAtDepth = indexedList.map { it.value }
-                    .sortedWith(compareBy({ it.injectionOrder }, { it.priority }))
+                    .sortedWith(compareByDescending<PromptInjection.ModeInjection> { it.injectionOrder }.thenBy { it.priority })
                 indices.zip(sortedAtDepth).forEach { (slotIdx, item) ->
                     result[slotIdx] = item
                 }
@@ -1051,6 +1051,13 @@ data class StActivePresetConfig(
     val maxTokens: Int? = null,
     val seed: Int = -1,
     val wrapInQuotes: Boolean = false,
+    /** ST 1.19.0 根级模型与提示词控制参数（可空字段保持未配置时对旧行为零改变） */
+    val useSysPrompt: Boolean? = null,
+    val showThoughts: Boolean? = null,
+    val reasoningEffort: String? = null,
+    val functionCalling: Boolean? = null,
+    val continuePrefill: Boolean = false,
+    val namesBehavior: Int? = null,
 )
 
 /**
@@ -1185,7 +1192,13 @@ private fun parseActiveStPresetConfigUncached(
         val promptOrderArr = root["prompt_order"] as? JsonArray
         val activeOrderObj = promptOrderArr
             ?.mapNotNull { it as? JsonObject }
-            ?.firstOrNull { (it["character_id"] as? JsonPrimitive)?.contentOrNull == "100001" }
+            ?.firstOrNull {
+                (it["character_id"] as? JsonPrimitive)?.contentOrNull == "100001" &&
+                    (it["order"] as? JsonArray)?.isNotEmpty() == true
+            }
+            ?: promptOrderArr
+                ?.mapNotNull { it as? JsonObject }
+                ?.firstOrNull { (it["order"] as? JsonArray)?.isNotEmpty() == true }
             ?: promptOrderArr?.firstOrNull() as? JsonObject
         (activeOrderObj?.get("order") as? JsonArray)?.forEach { el ->
             val o = el as? JsonObject ?: return@forEach
@@ -1220,10 +1233,7 @@ private fun parseActiveStPresetConfigUncached(
             else if (en == false) spresetDisabledRx += rxId
         }
 
-        val macroNestObj = spreset?.get("MacroNest") as? JsonObject
-        val macroNestDepth = if ((macroNestObj?.get("enabled") as? JsonPrimitive)?.booleanOrNull == true) {
-            (macroNestObj["maxDepth"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull()?.coerceIn(1, 5) ?: 2
-        } else 0
+        val macroNestDepth = spresetConfig.macroNestDepth
 
         StActivePresetConfig(
             wiFormat = str("wi_format"),
@@ -1319,6 +1329,13 @@ private fun parseActiveStPresetConfigUncached(
                 ?: (root["max_tokens"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull(),
             seed = (root["seed"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: -1,
             wrapInQuotes = bool("wrap_in_quotes"),
+            useSysPrompt = (root["use_makersuite_sysprompt"] as? JsonPrimitive)?.booleanOrNull
+                ?: (root["use_sysprompt"] as? JsonPrimitive)?.booleanOrNull,
+            showThoughts = (root["show_thoughts"] as? JsonPrimitive)?.booleanOrNull,
+            reasoningEffort = str("reasoning_effort")?.takeIf { it.isNotBlank() },
+            functionCalling = (root["function_calling"] as? JsonPrimitive)?.booleanOrNull,
+            continuePrefill = bool("continue_prefill"),
+            namesBehavior = (root["names_behavior"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull(),
         )
     }.getOrDefault(StActivePresetConfig())
 }

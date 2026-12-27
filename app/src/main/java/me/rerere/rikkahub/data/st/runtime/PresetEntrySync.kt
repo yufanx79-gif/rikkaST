@@ -307,6 +307,27 @@ internal fun reconcileModeInjectionsFromPreset(
     // 从来不碰 assistant.modeInjectionIds —— 于是「面板里开了，消息里照样不发」。
     // 这里把「该组内 enabled 的条目」补进助手绑定，把「enabled 的条目」移除，
     // 让第四份存储跟着前两份一起收敛。
+    val promptPlacementByIdent = LinkedHashMap<String, JsonObject>()
+    (presetObj["prompts"] as? JsonArray)?.forEach { el ->
+        val o = el as? JsonObject ?: return@forEach
+        val ident = (o["identifier"] as? JsonPrimitive)?.contentOrNull
+            ?: (o["id"] as? JsonPrimitive)?.contentOrNull
+            ?: return@forEach
+        if (ident.isNotBlank()) promptPlacementByIdent[ident] = o
+    }
+    val orderBuckets = (presetObj["prompt_order"] as? JsonArray)
+        ?.mapNotNull { it as? JsonObject }
+        .orEmpty()
+    val activeBucket = orderBuckets.firstOrNull {
+        (it["character_id"] as? JsonPrimitive)?.contentOrNull == ST_PRESET_DEFAULT_CHARACTER_ID &&
+            (it["order"] as? JsonArray)?.isNotEmpty() == true
+    } ?: orderBuckets.firstOrNull { (it["order"] as? JsonArray)?.isNotEmpty() == true }
+    val orderIndexByIdent = LinkedHashMap<String, Int>()
+    (activeBucket?.get("order") as? JsonArray)?.forEachIndexed { idx, el ->
+        val ident = ((el as? JsonObject)?.get("identifier") as? JsonPrimitive)?.contentOrNull ?: return@forEachIndexed
+        orderIndexByIdent.putIfAbsent(ident, idx)
+    }
+
     val enabledIds = index.identifierById
         .filter { (id, ident) -> index.enabledByIdentifier[ident] == true }
         .keys
@@ -315,10 +336,37 @@ internal fun reconcileModeInjectionsFromPreset(
     val next = current.modeInjections.map { item ->
         if (item.presetGroup != group) return@map item
         val ident = index.identifierById[item.id] ?: return@map item
-        val enabled = index.enabledByIdentifier[ident] ?: return@map item
-        if (item.enabled == enabled) return@map item
+        val enabled = index.enabledByIdentifier[ident] ?: item.enabled
+        val promptObj = promptPlacementByIdent[ident]
+        val rawInjPos = (promptObj?.get("injection_position") as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+        val rawInjDepth = (promptObj?.get("injection_depth") as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+        val rawInjOrder = (promptObj?.get("injection_order") as? JsonPrimitive)?.contentOrNull?.toIntOrNull()
+        val orderIdx = orderIndexByIdent[ident]
+        val nextPosition = when {
+            rawInjPos == 1 -> me.rerere.rikkahub.data.model.InjectionPosition.AT_DEPTH
+            rawInjPos == 0 && item.position == me.rerere.rikkahub.data.model.InjectionPosition.AT_DEPTH ->
+                me.rerere.rikkahub.data.model.InjectionPosition.AFTER_SYSTEM_PROMPT
+            else -> item.position
+        }
+        val nextDepth = if (rawInjPos == 1 && rawInjDepth != null) rawInjDepth.coerceAtLeast(0) else item.injectDepth
+        val nextInjOrder = rawInjOrder ?: item.injectionOrder
+        val nextPriority = if (orderIdx != null && previousPresetObj != null) orderIdx * 10 else item.priority
+        if (item.enabled == enabled &&
+            item.position == nextPosition &&
+            item.injectDepth == nextDepth &&
+            item.injectionOrder == nextInjOrder &&
+            item.priority == nextPriority
+        ) {
+            return@map item
+        }
         changed = true
-        item.copy(enabled = enabled)
+        item.copy(
+            enabled = enabled,
+            position = nextPosition,
+            injectDepth = nextDepth,
+            injectionOrder = nextInjOrder,
+            priority = nextPriority,
+        )
     }
     var nextAssistants = current.assistants
     if (assistantId != null) {

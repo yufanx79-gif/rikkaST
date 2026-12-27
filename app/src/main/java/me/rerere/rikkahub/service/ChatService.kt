@@ -454,6 +454,30 @@ class ChatService(
                 )
             val (model, provider) = resolved
             val handler = providerManager.getProviderByType(provider)
+            val mergedHeaders = buildList {
+                addAll(model.customHeaders)
+                req.customIncludeHeaders.forEach { (k, v) ->
+                    if (none { it.name.equals(k, ignoreCase = true) }) {
+                        add(me.rerere.ai.provider.CustomHeader(name = k, value = v))
+                    }
+                }
+            }
+            val excluded = req.customExcludeBody.map { it.lowercase() }.toSet()
+            val mergedBodies = buildList {
+                model.customBodies.forEach { cb ->
+                    if (cb.key.lowercase() !in excluded) add(cb)
+                }
+                fun putOverride(k: String, v: kotlinx.serialization.json.JsonElement) {
+                    if (k.lowercase() in excluded) return
+                    removeAll { it.key.equals(k, ignoreCase = true) }
+                    add(me.rerere.ai.provider.CustomBody(key = k, value = v))
+                }
+                req.frequencyPenalty?.let { putOverride("frequency_penalty", kotlinx.serialization.json.JsonPrimitive(it)) }
+                req.presencePenalty?.let { putOverride("presence_penalty", kotlinx.serialization.json.JsonPrimitive(it)) }
+                req.topK?.let { putOverride("top_k", kotlinx.serialization.json.JsonPrimitive(it)) }
+                req.toolChoice?.let { putOverride("tool_choice", it) }
+                req.customIncludeBody?.forEach { (k, v) -> putOverride(k, v) }
+            }
             flow {
                 emitAll(
                     handler.streamText(
@@ -461,11 +485,11 @@ class ChatService(
                         messages = uiMessagesOf(req),
                         params = TextGenerationParams(
                             model = model,
-                            temperature = req.temperature?.toFloat(),
-                            topP = req.topP?.toFloat(),
-                            maxTokens = req.maxTokens,
-                            customHeaders = model.customHeaders,
-                            customBody = model.customBodies,
+                            temperature = if ("temperature" in excluded) null else req.temperature?.toFloat(),
+                            topP = if ("top_p" in excluded) null else req.topP?.toFloat(),
+                            maxTokens = if ("max_tokens" in excluded) null else req.maxTokens,
+                            customHeaders = mergedHeaders,
+                            customBody = mergedBodies,
                         ),
                     ),
                 )

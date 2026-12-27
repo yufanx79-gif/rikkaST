@@ -408,7 +408,28 @@ class GenerationLoop(
         var lastToolOutputFingerprint: String? = null
         var noProgressSteps = 0
         val toolPolicy = assistant.effectiveToolPolicy()
-        val effectiveTools = if (toolPolicy == me.rerere.rikkahub.data.model.ToolPolicy.NONE) emptyList<Tool>() else tools
+        val prePresetCfg = parseActiveStPresetConfig(
+            settings.tavernPresets,
+            enabledPresetGroups(assistant, settings, conversationModeInjectionIds),
+        )
+        val spresetBindingNames = if (
+            toolPolicy == me.rerere.rikkahub.data.model.ToolPolicy.NONE &&
+            prePresetCfg.spresetConfig.enabled &&
+            prePresetCfg.functionCalling != false
+        ) {
+            SpresetCompat.enabledToolBindingNames(prePresetCfg.spresetConfig)
+        } else {
+            emptySet()
+        }
+        val effectiveTools = if (toolPolicy == me.rerere.rikkahub.data.model.ToolPolicy.NONE) {
+            if (spresetBindingNames.isNotEmpty()) {
+                tools.filter { it.name in spresetBindingNames }
+            } else {
+                emptyList()
+            }
+        } else {
+            tools
+        }
         val effectiveMaxSteps = assistant.effectiveMaxToolSteps().let {
             if (toolPolicy == me.rerere.rikkahub.data.model.ToolPolicy.NONE) 1 else it
         }.coerceAtLeast(1)
@@ -1123,7 +1144,7 @@ class GenerationLoop(
 
             val mainAndCard = if (prebuiltSystemMessages.isNotEmpty()) {
                 prebuiltSystemMessages
-            } else if (fallbackSystem.isNotBlank()) {
+            } else if ("main" !in activePresetCfg.disabledMarkers && fallbackSystem.isNotBlank()) {
                 listOf(UIMessage.system(prompt = fallbackSystem))
             } else {
                 emptyList()
@@ -1159,7 +1180,7 @@ class GenerationLoop(
                 emptyList()
             }
             val chatHistoryMessages = if ("chatHistory" !in activePresetCfg.disabledMarkers) {
-                startChatMessages + limitedChat.withMessageNames()
+                startChatMessages + limitedChat.withMessageNames(activePresetCfg.namesBehavior)
             } else {
                 startChatMessages
             }
@@ -1227,6 +1248,38 @@ class GenerationLoop(
                             (chatEndExclusive - minOf(depth, limitedChat.size))
                                 .coerceIn(chatStart, chatEndExclusive),
                         )
+                        val personaMsg = when (persona.role) {
+                            MessageRole.ASSISTANT -> UIMessage.assistant(personaText)
+                            MessageRole.USER -> UIMessage.user(personaText)
+                            else -> UIMessage.system(personaText)
+                        }.copy(isSynthetic = true)
+                        base.take(idx) + personaMsg + base.drop(idx)
+                    }
+
+                    me.rerere.rikkahub.data.model.PersonaInjectionPosition.TOP_OF_CHAT -> {
+                        val firstUserIdx = base.indexOfFirst { !it.isSynthetic && it.role == MessageRole.USER }
+                            .takeIf { it >= 0 }
+                            ?: base.indexOfFirst { it.role != MessageRole.SYSTEM }.takeIf { it >= 0 }
+                            ?: base.size
+                        val idx = findSafeInsertIndex(base, firstUserIdx)
+                        val personaMsg = when (persona.role) {
+                            MessageRole.ASSISTANT -> UIMessage.assistant(personaText)
+                            MessageRole.USER -> UIMessage.user(personaText)
+                            else -> UIMessage.system(personaText)
+                        }.copy(isSynthetic = true)
+                        base.take(idx) + personaMsg + base.drop(idx)
+                    }
+
+                    me.rerere.rikkahub.data.model.PersonaInjectionPosition.BOTTOM_OF_CHAT -> {
+                        val lastChatIdx = base.indexOfLast { msg ->
+                            !msg.isSynthetic &&
+                                (msg.role == MessageRole.USER || msg.role == MessageRole.ASSISTANT) &&
+                                msg.annotations.none { a ->
+                                    a is me.rerere.ai.ui.UIMessageAnnotation.ExampleMessage ||
+                                        a is me.rerere.ai.ui.UIMessageAnnotation.CharacterCardData
+                                }
+                        }
+                        val idx = findSafeInsertIndex(base, if (lastChatIdx >= 0) lastChatIdx else base.size)
                         val personaMsg = when (persona.role) {
                             MessageRole.ASSISTANT -> UIMessage.assistant(personaText)
                             MessageRole.USER -> UIMessage.user(personaText)
@@ -1441,6 +1494,21 @@ class GenerationLoop(
             }
         }
         var messages: List<UIMessage> = messages
+        val effectiveReasoningLevel = if (
+            assistant.reasoningLevel == me.rerere.ai.core.ReasoningLevel.AUTO &&
+            !postPresetCfg.reasoningEffort.isNullOrBlank()
+        ) {
+            when (postPresetCfg.reasoningEffort.trim().lowercase()) {
+                "none", "off", "minimal" -> me.rerere.ai.core.ReasoningLevel.OFF
+                "low" -> me.rerere.ai.core.ReasoningLevel.LOW
+                "medium" -> me.rerere.ai.core.ReasoningLevel.MEDIUM
+                "high" -> me.rerere.ai.core.ReasoningLevel.HIGH
+                "xhigh" -> me.rerere.ai.core.ReasoningLevel.XHIGH
+                else -> me.rerere.ai.core.ReasoningLevel.AUTO
+            }
+        } else {
+            assistant.reasoningLevel
+        }
         var params = TextGenerationParams(
             model = model,
             temperature = assistant.temperature ?: postPresetCfg.temperature,
@@ -1454,7 +1522,9 @@ class GenerationLoop(
             } else {
                 me.rerere.ai.provider.ToolChoice.AUTO
             },
-            reasoningLevel = assistant.reasoningLevel,
+            reasoningLevel = effectiveReasoningLevel,
+            useSystemInstruction = postPresetCfg.useSysPrompt,
+            includeThoughtsOverride = postPresetCfg.showThoughts,
             // [v247] ST `power_user.request_token_probabilities` → 索取 token 概率。
             // ST openai.js:2858 固定用 5（OpenAI 上限）。默认 0 = 不下发，请求形状不变。
             logprobs = if (me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager.requestTokenProbabilities) 5 else 0,
@@ -1472,21 +1542,64 @@ class GenerationLoop(
         )
         // SPreset FinalRequestProcessing：在请求发出前执行预设私有 JS。
         // 典型用途：把 system 中的 <run_tool_replacement> 标记与 assistant 长上下文
-        // 折叠成 { system, user } + 一个 context 工具描述；失败时原请求直通。
+        // 折叠成 { system, user } + 一个 context 工具描述，并强制指定 soliumbra_reply。
         val finalRequestProcessor = spresetCfg.finalRequestProcessing
         if (spresetCfg.enabled && finalRequestProcessor.enabled && finalRequestProcessor.script.isNotBlank() &&
-            toolPolicy != me.rerere.rikkahub.data.model.ToolPolicy.NONE
+            postPresetCfg.functionCalling != false
         ) {
+            val chatCompletionSource = if (provider is ProviderSetting.Google) "makersuite" else "custom"
+            val reqReasoningEffort = if (params.reasoningLevel != me.rerere.ai.core.ReasoningLevel.AUTO) {
+                params.reasoningLevel.effort
+            } else {
+                postPresetCfg.reasoningEffort
+            }
             val rewritten = runCatching {
                 SpresetCompat.applyFinalRequestProcessing(
                     messages = internalMessages,
                     tools = params.tools,
                     p = finalRequestProcessor,
+                    model = model.modelId,
+                    chatCompletionSource = chatCompletionSource,
+                    toolChoice = params.toolChoice,
+                    forcedToolName = params.forcedToolName,
+                    reasoningEffort = reqReasoningEffort,
+                    temperature = params.temperature,
+                    topP = params.topP,
+                    maxTokens = params.maxTokens,
+                    stream = stream,
+                    webViewRunner = { sc, req ->
+                        TavernRuntimeManager.runSpresetFinalRequestProcessing(sc, req)
+                    },
                 )
+            }.onFailure { e ->
+                if (e is CancellationException) throw e
+                TavernRuntimeManager.appendLog("warn", "[spreset-frp] failed: ${e.message}")
             }.getOrNull()
-            if (rewritten != null && rewritten.first.isNotEmpty()) {
-                internalMessages = rewritten.first
-                params = params.copy(tools = rewritten.second)
+            if (rewritten != null && rewritten.messages.isNotEmpty()) {
+                internalMessages = rewritten.messages
+                val nextToolChoice = rewritten.toolChoice ?: params.toolChoice
+                val nextForcedTool = when {
+                    rewritten.forcedToolName != null -> rewritten.forcedToolName
+                    rewritten.toolChoice == me.rerere.ai.provider.ToolChoice.AUTO -> null
+                    else -> params.forcedToolName
+                }
+                val nextReasoning = if (rewritten.clearReasoningEffort) {
+                    me.rerere.ai.core.ReasoningLevel.AUTO
+                } else {
+                    params.reasoningLevel
+                }
+                params = params.copy(
+                    tools = rewritten.tools,
+                    toolChoice = nextToolChoice,
+                    forcedToolName = nextForcedTool,
+                    reasoningLevel = nextReasoning,
+                )
+                TavernRuntimeManager.appendLog(
+                    "info",
+                    "[spreset-frp] applied msgs=${internalMessages.size} tools=${params.tools.size} " +
+                        "toolChoice=${params.toolChoice} forcedTool=${params.forcedToolName ?: "none"} " +
+                        "clearedEffort=${rewritten.clearReasoningEffort}",
+                )
             }
         }
         giMark("gen-hooks-done(msgs=${internalMessages.size})", __tHooks)
@@ -2253,19 +2366,23 @@ internal fun squashAdjacentSystemMessages(
     return squashed
 }
 
-private fun List<UIMessage>.withMessageNames(): List<UIMessage> = map { message ->
-    if (message.role == MessageRole.SYSTEM) return@map message
-    val name = message.name?.takeIf { it.isNotBlank() } ?: return@map message
-    val textIndex = message.parts.indexOfFirst { it is UIMessagePart.Text }
-    if (textIndex >= 0) {
-        val part = message.parts[textIndex] as UIMessagePart.Text
-        message.copy(
-            parts = message.parts.toMutableList().also { list ->
-                list[textIndex] = part.copy(text = "$name: ${part.text}")
-            }
-        )
-    } else {
-        message.copy(parts = listOf(UIMessagePart.Text("$name: ")) + message.parts)
+private fun List<UIMessage>.withMessageNames(namesBehavior: Int? = null): List<UIMessage> {
+    // 对齐 ST 1.19.0 openai.js:595-612：0=NONE / 2=COMPLETION 不把名字拼进正文内容
+    if (namesBehavior == 0 || namesBehavior == 2) return this
+    return map { message ->
+        if (message.role == MessageRole.SYSTEM) return@map message
+        val name = message.name?.takeIf { it.isNotBlank() } ?: return@map message
+        val textIndex = message.parts.indexOfFirst { it is UIMessagePart.Text }
+        if (textIndex >= 0) {
+            val part = message.parts[textIndex] as UIMessagePart.Text
+            message.copy(
+                parts = message.parts.toMutableList().also { list ->
+                    list[textIndex] = part.copy(text = "$name: ${part.text}")
+                }
+            )
+        } else {
+            message.copy(parts = listOf(UIMessagePart.Text("$name: ")) + message.parts)
+        }
     }
 }
 
