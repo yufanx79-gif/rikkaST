@@ -154,27 +154,8 @@ object TavernRuntimeManager {
     /** 持久化日志滚动阈值（超过后保留尾部约一半）。 */
     private const val LOG_FILE_MAX_BYTES = 256 * 1024L
 
-    /** 需要本地化的 jsDelivr 镜像域名（卡脚本裸 import 的落点）。 */
-    private val CDN_HOSTS = setOf(
-        "cdn.jsdelivr.net",
-        "testingcf.jsdelivr.net",
-        "fastly.jsdelivr.net",
-        "gcore.jsdelivr.net",
-        "cdnjs.cloudflare.com",
-        "unpkg.com",
-        "esm.sh",
-        "cdn.bootcdn.net",
-        "s4.zstatic.net",
-    )
-
-    private val OFFLINE_FONT_AND_STYLE_HOSTS = setOf(
-        "fonts.googleapis.com",
-        "fonts.gstatic.com",
-        "use.fontawesome.com",
-        "kit.fontawesome.com",
-        "at.alicdn.com",
-        "ka-f.fontawesome.com",
-    )
+    private val CDN_HOSTS: Set<String> get() = TavernAssetRouting.CDN_HOSTS
+    private val OFFLINE_FONT_AND_STYLE_HOSTS: Set<String> get() = TavernAssetRouting.OFFLINE_FONT_AND_STYLE_HOSTS
 
     // 延迟创建：JVM 单元测试（android.jar 桩）下 Looper.getMainLooper() 会抛 "not mocked"，
     // 静态初始化失败会导致整个类不可用；改为首次 post 时再创建。
@@ -2453,25 +2434,13 @@ object TavernRuntimeManager {
                 deversionNpm(path)?.let { de ->
                     openAsset("st-runtime/vendor$de")?.let { return it }
                 }
-                // 针对 cdnjs / bootcdn / unpkg / jsdelivr 常见库文件名映射到内置 vendor/lib/
-                val fileName = lowerPath.substringAfterLast('/')
-                when {
-                    fileName.startsWith("jquery") && fileName.endsWith(".js") ->
-                        openAsset("st-runtime/vendor/lib/jquery-3.5.1.min.js")?.let { return it }
-                    fileName.startsWith("lodash") && fileName.endsWith(".js") ->
-                        openAsset("st-runtime/vendor/lib/lodash.min.js")?.let { return it }
-                    fileName.startsWith("toastr") && fileName.endsWith(".js") ->
-                        openAsset("st-runtime/vendor/lib/toastr.min.js")?.let { return it }
-                    fileName.startsWith("select2") && fileName.endsWith(".js") ->
-                        openAsset("st-runtime/vendor/lib/select2.min.js")?.let { return it }
-                    fileName.startsWith("select2") && fileName.endsWith(".css") ->
-                        openAsset("st-runtime/vendor/lib/select2.min.css")?.let { return it }
-                    fileName.startsWith("katex") && fileName.endsWith(".js") ->
-                        openAsset("st-runtime/vendor/katex/katex.min.js")?.let { return it }
-                    fileName.startsWith("katex") && fileName.endsWith(".css") ->
-                        openAsset("st-runtime/vendor/katex/katex.min.css")?.let { return it }
-                    (fileName.contains("font-awesome") || fileName.contains("fontawesome") || fileName.endsWith(".css") || fileName.endsWith(".woff2") || fileName.endsWith(".woff") || fileName.endsWith(".ttf")) ->
-                        return emptyOfflineStyleOrFontResponse(lowerPath)
+                // 针对 cdnjs / bootcdn / unpkg / jsdelivr 常见库文件名精确映射到内置 vendor/lib/（含 vue / vue-router）
+                when (val fallback = TavernAssetRouting.resolveCdnFallback(path)) {
+                    is TavernAssetRouting.CdnFallback.LocalAsset ->
+                        openAsset(fallback.assetPath)?.let { return it }
+                    is TavernAssetRouting.CdnFallback.EmptyOfflineStyleOrFont ->
+                        return emptyOfflineStyleOrFontResponse(fallback.lowerPath)
+                    null -> Unit
                 }
             }
         }
@@ -2495,12 +2464,7 @@ object TavernRuntimeManager {
         )
     }
 
-    /** /npm/name@1.2.3/rest → /npm/name/rest（兼容 scoped 包名 @scope/name@1.2.3）。 */
-    private fun deversionNpm(path: String): String? {
-        if (!path.startsWith("/npm/")) return null
-        val m = Regex("^/npm/((?:@[^/]+/)?[^/@]+)@[^/]+(.*)$").find(path) ?: return null
-        return "/npm/${m.groupValues[1]}${m.groupValues[2]}"
-    }
+    private fun deversionNpm(path: String): String? = TavernAssetRouting.deversionNpm(path)
 
     private fun notFound(): WebResourceResponse =
         WebResourceResponse("text/plain", "utf-8", 404, "Not Found", emptyMap(), null)
@@ -2537,36 +2501,7 @@ object TavernRuntimeManager {
         )
     }
 
-    internal fun mimeOf(path: String): String {
-        val clean = path.substringBefore('?').substringBefore('#').trim().lowercase(Locale.ROOT)
-        return when {
-            clean.endsWith(".html") || clean.endsWith(".htm") -> "text/html"
-            clean.endsWith(".js") || clean.endsWith(".mjs") || clean.endsWith("+esm") -> "application/javascript"
-            clean.endsWith(".css") -> "text/css"
-            clean.endsWith(".json") || clean.endsWith(".map") -> "application/json"
-            clean.endsWith(".wasm") -> "application/wasm"
-            clean.endsWith(".png") -> "image/png"
-            clean.endsWith(".jpg") || clean.endsWith(".jpeg") -> "image/jpeg"
-            clean.endsWith(".webp") -> "image/webp"
-            clean.endsWith(".gif") -> "image/gif"
-            clean.endsWith(".svg") -> "image/svg+xml"
-            clean.endsWith(".avif") -> "image/avif"
-            clean.endsWith(".bmp") -> "image/bmp"
-            clean.endsWith(".ico") -> "image/x-icon"
-            clean.endsWith(".woff2") -> "font/woff2"
-            clean.endsWith(".woff") -> "font/woff"
-            clean.endsWith(".ttf") -> "font/ttf"
-            clean.endsWith(".otf") -> "font/otf"
-            clean.endsWith(".mp3") -> "audio/mpeg"
-            clean.endsWith(".wav") -> "audio/wav"
-            clean.endsWith(".ogg") -> "audio/ogg"
-            clean.endsWith(".mp4") -> "video/mp4"
-            clean.endsWith(".webm") -> "video/webm"
-            clean.endsWith(".xml") -> "application/xml"
-            clean.endsWith(".txt") -> "text/plain"
-            else -> "application/octet-stream"
-        }
-    }
+    internal fun mimeOf(path: String): String = TavernAssetRouting.mimeOf(path)
 
     /**
      * [v228 S1] `/version` 上报的 ST 兼容版本号（**能力闸门口径，不是 rikkaST 自身版本**）。
@@ -5924,120 +5859,4 @@ object TavernRuntimeManager {
     fun chatCompletionError(message: String): String =
         TavernChatCompletionsApi.errorBody(message)
 
-}
-
-
-/**
- * ST 模块 URL → assets 内 shim 路径的纯映射（顶层函数，便于单元测试）。
- *
- * 返回 null 表示该路径不属于兼容层，应放行给后续资产链路。
- *
- * ## 为什么需要「层级归一化」
- *
- * 第三方插件位于 `/scripts/extensions/third-party/<folder>/`，入口可能在子目录
- * （如 `dist/index.js`）。它们用相对路径导入 ST 核心模块，上溯层数随入口深度变化，
- * 同一个模块会得到多种 URL 形态：
- *
- * | 插件入口 | 写法 | 归一化 URL |
- * |---|---|---|
- * | `index.js` | `../../../script.js` | `/scripts/script.js` |
- * | `dist/index.js` | `../../../script.js` | `/script.js` |
- * | `index.js` | `../../../lib/yaml.esm.js` | `/scripts/lib/yaml.esm.js` |
- * | `dist/index.js` | `../../../../lib/x.js` | `/scripts/extensions/lib/x.js` |
- *
- * 实测（dev-scripts/plugin_compat_lab.mjs，38 个真实社区插件）：
- * 不做归一化时有 7 个插件因落错层级而整模块加载失败；归一化后全部通过。
- */
-internal fun resolveStCompatShimPathPure(
-    path: String,
-    exists: (String) -> Boolean = { false },
-): String? {
-    // 根级文件名特判。
-    //
-    // `script.js` / `lib.js` 在 ST 里位于 public/ 根。插件上溯层数随入口深度变化，
-    // 同一个文件会得到 /script.js、/scripts/script.js、/scripts/extensions/script.js
-    // 等多种形态，全部映射回根级 shim（保持同一模块实例）。
-    //
-    // 注意：不能把「折叠 extensions/」当成通用规则——`/scripts/extensions/regex/engine.js`
-    // 是 ST 的真实路径（public/scripts/extensions/regex/engine.js），折叠会破坏它。
-    // 这里只对这两个根级文件名做后缀匹配。
-    if (path == "/script.js" || path.endsWith("/script.js") && path.startsWith("/scripts/")) {
-        return "st-runtime/st-compat/script.js"
-    }
-    if (path == "/lib.js" || path.endsWith("/lib.js") && path.startsWith("/scripts/")) {
-        return "st-runtime/st-compat/lib.js"
-    }
-    val collapsed = path
-
-    // public/lib 运行时库（yaml / zod / dompurify / eventemitter / dialog-polyfill …）
-    //
-    // 插件上溯层数不同会得到多种形态，全部要命中 vendor/lib：
-    //   /lib/yaml.esm.js
-    //   /scripts/lib/yaml.esm.js
-    //   /scripts/extensions/lib/yaml.esm.js
-    //   /scripts/extensions/third-party/x/lib/yaml.esm.js
-    Regex("^/(?:[A-Za-z0-9_.-]+/)*lib/([A-Za-z0-9_.-]+)$").find(collapsed)?.let { m ->
-        val rel = m.groupValues[1]
-        if (!isPlausibleStModulePathPure(rel)) return null
-        return "st-runtime/vendor/lib/$rel"
-    }
-
-    // 顶层 scripts 模块。
-    //
-    // 上溯过深时会多出一层 `extensions/`（如 /scripts/extensions/extensions.js）。
-    // 判断依据是「去掉这层之后是否对应一个真实存在的 st-compat 模块」——
-    // 这样既不会破坏 /scripts/extensions/regex/engine.js 这类真实子目录，
-    // 也不需要维护一份永远会漏的目录白名单。
-    if (collapsed.startsWith("/scripts/extensions/")) {
-        val inner = collapsed.removePrefix("/scripts/extensions/")
-        if (isPlausibleStModulePathPure(inner) && exists(inner)) {
-            return "st-runtime/st-compat/$inner"
-        }
-        val withoutExt = collapsed.removePrefix("/scripts/")
-        if (!isPlausibleStModulePathPure(withoutExt)) return null
-        return "st-runtime/st-compat/$withoutExt"
-    }
-    return when {
-        collapsed == "/scripts/events.js" -> "st-runtime/vendor/st/events.js"
-        collapsed == "/scripts/eventemitter.js" -> "st-runtime/vendor/st/eventemitter.js"
-        collapsed.startsWith("/shims/") -> {
-            val rel = collapsed.removePrefix("/shims/")
-            if (!isPlausibleStModulePathPure(rel)) return null
-            "st-runtime/shims/$rel"
-        }
-        collapsed.startsWith("/vendor/") -> {
-            val rel = collapsed.removePrefix("/vendor/")
-            if (!isPlausibleStModulePathPure(rel)) return null
-            "st-runtime/vendor/$rel"
-        }
-        collapsed.startsWith("/st-compat/") -> {
-            val rel = collapsed.removePrefix("/st-compat/")
-            if (!isPlausibleStModulePathPure(rel)) return null
-            "st-runtime/st-compat/$rel"
-        }
-        collapsed.startsWith("/scripts/") -> {
-            val rel = collapsed.removePrefix("/scripts/")
-            if (!isPlausibleStModulePathPure(rel)) return null
-            "st-runtime/st-compat/$rel"
-        }
-        // Root sibling imports resolved from /script.js or /lib.js (e.g. /message-formatter.js)
-        collapsed.startsWith("/") && collapsed.indexOf('/', 1) < 0 -> {
-            val rel = collapsed.removePrefix("/")
-            if (!isPlausibleStModulePathPure(rel) || !exists(rel)) return null
-            "st-runtime/st-compat/$rel"
-        }
-        else -> null
-    }
-}
-
-/** 兼容层路径形态校验：`xxx.js` 或 `a/b.js`（段字符白名单，防目录穿越）。 */
-internal fun isPlausibleStModulePathPure(rel: String): Boolean {
-    if (!(rel.endsWith(".js") || rel.endsWith(".mjs"))) return false
-    val segs = rel.split('/')
-    if (segs.isEmpty()) return false
-    return segs.all { seg ->
-        seg.isNotEmpty() && seg != "." && seg != ".." && seg.none { c ->
-            !(c.isLetterOrDigit() || c == '_' || c == '-' || c == '.')
-        }
-    }
 }

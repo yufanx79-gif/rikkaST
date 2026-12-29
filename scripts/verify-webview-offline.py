@@ -533,6 +533,227 @@ def test_runtime_host_and_ext_settings(browser):
         print(f"  OK [ST-BaiBai-Image] loaded {js_rel} local_hits={len(local_hits)} blocked_ext=0 errors=0")
 
 
+def test_optional_real_plugins(browser):
+    print("\n=== TEST 5: optional 6-plugin offline load (faithful asset routing) ===")
+    all_needs = Path("/home/antigravity/ext-plugins/all-needs-extracted")
+    baibai = Path("/home/antigravity/ext-plugins/ST-BaiBai-Image")
+    candidates = [
+        ("ST-Prompt-Template-1.16", all_needs / "ST-Prompt-Template-1.16"),
+        ("LittleWhiteBox-3.1.7", all_needs / "LittleWhiteBox-3.1.7"),
+        ("ST-iPhonie-main", all_needs / "ST-iPhonie-main"),
+        ("JS-Slash-Runner-main", all_needs / "JS-Slash-Runner-main"),
+        ("st-memory-enhancement-2.2.0", all_needs / "st-memory-enhancement-2.2.0"),
+        ("ST-BaiBai-Image", baibai),
+    ]
+    present = [(name, root) for name, root in candidates if (root / "manifest.json").is_file()]
+    if not present:
+        print("  [SKIP] No optional local plugin fixtures found on disk.")
+        return
+
+    import re
+    import urllib.parse
+
+    suffix_re = re.compile(r"(?i)-(?:main|master|dev|release|v?\d+(?:\.\d+)*(?:-[a-z0-9._-]+)?)$")
+    jquery_re = re.compile(r"^jquery(?:-\d+(?:\.\d+)*)?(?:\.min)?\.js$")
+    lodash_re = re.compile(r"^lodash(?:-\d+(?:\.\d+)*)?(?:\.min)?\.js$")
+    dever_re = re.compile(r"^/npm/((?:@[^/]+/)?[^/@]+)@[^/]+(.*)$")
+    offline_hosts = {"fonts.googleapis.com", "fonts.gstatic.com", "use.fontawesome.com", "kit.fontawesome.com", "at.alicdn.com", "ka-f.fontawesome.com"}
+    cdn_hosts = {"cdn.jsdelivr.net", "testingcf.jsdelivr.net", "fastly.jsdelivr.net", "gcore.jsdelivr.net", "cdnjs.cloudflare.com", "unpkg.com", "esm.sh", "cdn.bootcdn.net", "s4.zstatic.net"}
+
+    def is_plausible(rel: str) -> bool:
+        if not (rel.endswith(".js") or rel.endswith(".mjs")):
+            return False
+        return all(seg and seg not in (".", "..") and re.fullmatch(r"[A-Za-z0-9_.\-]+", seg) for seg in rel.split("/"))
+
+    def resolve_st_compat(path: str):
+        if path == "/script.js" or (path.endswith("/script.js") and path.startswith("/scripts/")):
+            return "st-runtime/st-compat/script.js"
+        if path == "/lib.js" or (path.endswith("/lib.js") and path.startswith("/scripts/")):
+            return "st-runtime/st-compat/lib.js"
+        m = re.fullmatch(r"/(?:[A-Za-z0-9_.-]+/)*lib/([A-Za-z0-9_.-]+)", path)
+        if m:
+            rel = m.group(1)
+            return f"st-runtime/vendor/lib/{rel}" if is_plausible(rel) else None
+        if path.startswith("/scripts/extensions/"):
+            inner = path[len("/scripts/extensions/"):]
+            if is_plausible(inner) and (ASSETS / "st-runtime/st-compat" / inner).is_file():
+                return f"st-runtime/st-compat/{inner}"
+            without_ext = path[len("/scripts/"):]
+            return f"st-runtime/st-compat/{without_ext}" if is_plausible(without_ext) else None
+        if path == "/scripts/events.js":
+            return "st-runtime/vendor/st/events.js"
+        if path == "/scripts/eventemitter.js":
+            return "st-runtime/vendor/st/eventemitter.js"
+        for prefix, target in (
+            ("/shims/", "st-runtime/shims/"),
+            ("/vendor/", "st-runtime/vendor/"),
+            ("/st-compat/", "st-runtime/st-compat/"),
+            ("/scripts/", "st-runtime/st-compat/"),
+        ):
+            if path.startswith(prefix):
+                rel = path[len(prefix):]
+                return f"{target}{rel}" if is_plausible(rel) else None
+        if path.startswith("/") and "/" not in path[1:]:
+            rel = path[1:]
+            if is_plausible(rel) and (ASSETS / "st-runtime/st-compat" / rel).is_file():
+                return f"st-runtime/st-compat/{rel}"
+        return None
+
+    def resolve_cdn_fallback(path: str):
+        lower = path.split("?", 1)[0].split("#", 1)[0].lower()
+        fname = lower.rsplit("/", 1)[-1]
+        if not fname:
+            return None
+        if jquery_re.match(fname):
+            return ("asset", "st-runtime/vendor/lib/jquery-3.5.1.min.js")
+        if fname in ("vue-router.global.prod.min.js", "vue-router.global.prod.js"):
+            return ("asset", "st-runtime/vendor/lib/vue-router.global.prod.js")
+        if fname in ("vue.runtime.global.prod.min.js", "vue.runtime.global.prod.js"):
+            return ("asset", "st-runtime/vendor/lib/vue.runtime.global.prod.js")
+        if lodash_re.match(fname):
+            return ("asset", "st-runtime/vendor/lib/lodash.min.js")
+        if fname.startswith("toastr") and fname.endswith(".js"):
+            return ("asset", "st-runtime/vendor/lib/toastr.min.js")
+        if fname.startswith("select2") and fname.endswith(".js"):
+            return ("asset", "st-runtime/vendor/lib/select2.min.js")
+        if fname.startswith("select2") and fname.endswith(".css"):
+            return ("asset", "st-runtime/vendor/lib/select2.min.css")
+        if fname.startswith("katex") and fname.endswith(".js"):
+            return ("asset", "st-runtime/vendor/katex/katex.min.js")
+        if fname.startswith("katex") and fname.endswith(".css"):
+            return ("asset", "st-runtime/vendor/katex/katex.min.css")
+        if "font-awesome" in fname or "fontawesome" in fname or fname.endswith((".css", ".woff2", ".woff", ".ttf")):
+            return ("empty", lower)
+        return None
+
+    for folder, root in present:
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        js_rel = manifest.get("js", "index.js")
+        alias = suffix_re.sub("", folder.strip()).lower()
+        blocked_ext, missing_local, page_errors, local_hits = [], [], [], []
+
+        def make_router(root=root, folder=folder, alias=alias, blocked_ext=blocked_ext, missing_local=missing_local, local_hits=local_hits):
+            def serve_tp(route, tp_path):
+                rest = tp_path[len("/scripts/extensions/third-party/"):]
+                segs = [s for s in rest.split("/") if s]
+                if len(segs) >= 2 and (segs[0] == folder or suffix_re.sub("", segs[0].strip()).lower() == alias):
+                    fp = root / "/".join(segs[1:])
+                    if fp.is_file():
+                        local_hits.append(f"ext:{folder}")
+                        route.fulfill(status=200, content_type=mime_for(fp), body=fp.read_bytes())
+                        return
+                missing_local.append(tp_path)
+                route.fulfill(status=404, body="missing tp")
+
+            def handler(route):
+                url = route.request.url
+                if url.startswith(("data:", "about:", "blob:")):
+                    route.continue_()
+                    return
+                parsed = urllib.parse.urlparse(url)
+                host = (parsed.hostname or "").lower()
+                path = urllib.parse.unquote(parsed.path or "")
+                lower = path.lower()
+                if host == "api.muyoo.com.cn":
+                    route.fulfill(status=200, content_type="application/json", body='{"success":true,"isLatest":true}')
+                    return
+                if host in offline_hosts:
+                    is_font = lower.endswith((".woff2", ".woff", ".ttf", ".otf"))
+                    route.fulfill(status=200, content_type="font/woff2" if is_font else "text/css", body=b"" if is_font else b"/* offline */")
+                    return
+                if host in cdn_hosts:
+                    cand = ASSETS / ("st-runtime/vendor" + path)
+                    if cand.is_file():
+                        local_hits.append(f"cdn:{path}")
+                        route.fulfill(status=200, content_type=mime_for(cand), body=cand.read_bytes())
+                        return
+                    m = dever_re.match(path)
+                    if m:
+                        cand2 = ASSETS / ("st-runtime/vendor/npm/" + m.group(1) + m.group(2))
+                        if cand2.is_file():
+                            local_hits.append(f"cdn-dever:{path}")
+                            route.fulfill(status=200, content_type=mime_for(cand2), body=cand2.read_bytes())
+                            return
+                    fb = resolve_cdn_fallback(path)
+                    if fb:
+                        kind, val = fb
+                        if kind == "asset":
+                            fp = ASSETS / val
+                            if fp.is_file():
+                                local_hits.append(f"cdn-fb:{val}")
+                                route.fulfill(status=200, content_type=mime_for(fp), body=fp.read_bytes())
+                                return
+                        else:
+                            is_font = val.endswith((".woff2", ".woff", ".ttf", ".otf"))
+                            route.fulfill(status=200, content_type="font/woff2" if is_font else "text/css", body=b"" if is_font else b"/* offline */")
+                            return
+                    blocked_ext.append(url)
+                    route.abort()
+                    return
+                if host != "appassets.androidplatform.net":
+                    blocked_ext.append(url)
+                    route.abort()
+                    return
+                if path.startswith("/scripts/extensions/third-party/"):
+                    serve_tp(route, path); return
+                if path.startswith("/st-runtime/scripts/extensions/third-party/"):
+                    serve_tp(route, path[len("/st-runtime"):]); return
+                if path.startswith("/third-party/"):
+                    serve_tp(route, "/scripts/extensions" + path); return
+                if path == "/version":
+                    route.fulfill(status=200, content_type="application/json", body='{"pkgVersion":"1.19.0","gitBranch":"release"}'); return
+                if path.startswith("/api/"):
+                    route.fulfill(status=200, content_type="application/json", body='{}'); return
+                mapped = resolve_st_compat(path)
+                if mapped and (ASSETS / mapped).is_file():
+                    fp = ASSETS / mapped
+                    route.fulfill(status=200, content_type=mime_for(fp), body=fp.read_bytes()); return
+                if path.startswith("/npm/") and (ASSETS / ("st-runtime/vendor" + path)).is_file():
+                    fp = ASSETS / ("st-runtime/vendor" + path)
+                    route.fulfill(status=200, content_type=mime_for(fp), body=fp.read_bytes()); return
+                fp = ASSETS / path.lstrip("/")
+                if fp.is_file():
+                    route.fulfill(status=200, content_type=mime_for(fp), body=fp.read_bytes()); return
+                missing_local.append(url)
+                route.fulfill(status=404, body="not found")
+            return handler
+
+        ctx = browser.new_context()
+        page = ctx.new_page()
+        page.on("pageerror", lambda e, pe=page_errors: pe.append(str(e)))
+        page.add_init_script("""
+            window.__ev = [];
+            window.RikkaBridge = {
+                emitEvent: (n) => window.__ev.push(n),
+                log: () => {},
+                getSettingsJson: () => '{}', getChatJson: () => '[]', getCharacterJson: () => '{}',
+                getPresetsJson: () => '{}', getActivePresetName: () => '', getLorebooksJson: () => '[]',
+                getRegexScriptsJson: () => '[]', getQuickRepliesJson: () => '[]', getTavernScriptsJson: () => '[]',
+                getAllThirdPartyExtensionsJson: () => '[]', getThirdPartyDisabledJson: () => '[]',
+                getVariablesJson: () => '{}', getGlobalVariablesJson: () => '{}', getWorldInfoSettingsJson: () => '{}',
+                getPersonasJson: () => '[]', getGroupChatsJson: () => '[]', getApiConnectionsJson: () => '[]',
+            };
+        """)
+        page.route("**/*", make_router())
+        page.goto("https://appassets.androidplatform.net/st-runtime/index.html", wait_until="load")
+        page.wait_for_function("() => window.__ev.includes('runtime_imported')", timeout=10000)
+        res = page.evaluate(
+            """async (url) => {
+                try { await import(url); return { ok: true, err: '' }; }
+                catch (e) { return { ok: false, err: String(e && e.stack ? e.stack : e) }; }
+            }""",
+            f"https://appassets.androidplatform.net/scripts/extensions/third-party/{folder}/{js_rel}",
+        )
+        page.wait_for_timeout(600)
+        page.unroute_all(behavior="ignoreErrors")
+        ctx.close()
+        assert res["ok"], f"{folder} import failed: {res['err']}"
+        assert not page_errors, f"{folder} pageerrors: {page_errors}"
+        if folder == "JS-Slash-Runner-main":
+            assert not any("vue.runtime" in u or "vue-router" in u for u in blocked_ext), f"Vue CDN leaked externally: {blocked_ext}"
+        print(f"  OK [{folder}] js={js_rel} page_err=0 missing_local={len(missing_local)} blocked_ext={len(blocked_ext)}")
+
+
 def main() -> int:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -541,6 +762,7 @@ def main() -> int:
             test_chat_stream(browser)
             test_panel_lite_anti_flicker(browser)
             test_runtime_host_and_ext_settings(browser)
+            test_optional_real_plugins(browser)
         finally:
             browser.close()
     print("\nALL OFFLINE PLAYWRIGHT SMOKE TESTS PASSED!")
