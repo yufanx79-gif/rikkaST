@@ -49,7 +49,7 @@ test('WebView boot lifecycle reports onPanelRuntimeReady and structured boot mil
     'utf8'
   );
   const htmlBlockSrc = fs.readFileSync(
-    path.join(repoRoot, 'app/src/main/java/me/rerere/rikkahub/ui/components/message/MessageHtmlBlock.kt'),
+    path.join(repoRoot, 'app/src/main/java/me/rerere/rikkahub/ui/components/message/PanelMountBridge.kt'),
     'utf8'
   );
   const managerSrc = fs.readFileSync(
@@ -63,7 +63,7 @@ test('WebView boot lifecycle reports onPanelRuntimeReady and structured boot mil
   );
   assert.ok(
     htmlBlockSrc.includes('fun onPanelRuntimeReady()'),
-    'PanelBridge in MessageHtmlBlock.kt should expose @JavascriptInterface fun onPanelRuntimeReady()'
+    'PanelBridge in PanelMountBridge.kt should expose @JavascriptInterface fun onPanelRuntimeReady()'
   );
   assert.ok(
     managerSrc.includes('recordWebViewBootStage'),

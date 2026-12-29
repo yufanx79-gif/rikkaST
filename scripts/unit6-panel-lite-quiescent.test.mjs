@@ -116,7 +116,7 @@ test('1. panel-lite-bootstrap.js real execution: boot mount, quiescent rAF/inter
 
 test('2. Anti-phantom RikkaPanel contract guard for panel-lite-bootstrap.js', () => {
     const mhbSrc = fs.readFileSync(
-        path.join(REPO_ROOT, 'app/src/main/java/me/rerere/rikkahub/ui/components/message/MessageHtmlBlock.kt'),
+        path.join(REPO_ROOT, 'app/src/main/java/me/rerere/rikkahub/ui/components/message/PanelMountBridge.kt'),
         'utf8',
     );
     const realMethods = new Set();
