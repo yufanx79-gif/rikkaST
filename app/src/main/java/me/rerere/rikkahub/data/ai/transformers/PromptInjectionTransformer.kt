@@ -722,26 +722,7 @@ internal fun transformMessages(
     // - 预览拖拽写入 explicitOrder 的条目排在第 0 桶，按 explicitOrder 升序（支持预设条目与独立规则跨组排序）；
     // - 未拖拽过的预设条目（presetGroup != null）与世界书条目归第 1 桶，按 priority 升序；
     // - 未拖拽过的独立规则（presetGroup == null）归第 2 桶，按 priority 降序（高权重在前）。
-    val sortedInjections = injections.sortedWith(
-        compareBy<PromptInjection>(
-            { inj ->
-                val explicit = (inj as? PromptInjection.ModeInjection)?.explicitOrder
-                when {
-                    explicit != null -> 0
-                    inj is PromptInjection.ModeInjection && inj.presetGroup == null -> 2
-                    else -> 1
-                }
-            },
-            { inj ->
-                val explicit = (inj as? PromptInjection.ModeInjection)?.explicitOrder
-                when {
-                    explicit != null -> explicit
-                    inj is PromptInjection.ModeInjection && inj.presetGroup == null -> -inj.priority
-                    else -> inj.priority
-                }
-            },
-        )
-    )
+    val sortedInjections = injections.sortedWith(PROMPT_INJECTION_ORDER_COMPARATOR)
     val byPosition = sortedInjections.groupBy { it.position }
 
     // 官方 outlet（position=7，world-info.js:5203,5254）：在 order 降序遍历中 push 汇聚（高 order 在前），
@@ -2388,3 +2369,28 @@ private fun atDepthRoleRank(role: MessageRole): Int = when (role) {
     MessageRole.ASSISTANT -> 2
     else -> 3
 }
+
+/**
+ * 统一的注入条目排序比较器（同时供发包 [transformMessages] 与消息结构预览 [PromptPreviewAssembler] 复用）：
+ * - 桶 0：拖拽写入 explicitOrder 的 ModeInjection（按 explicitOrder 升序）
+ * - 桶 1：presetGroup != null 的预设 ModeInjection 与世界书 RegexInjection（按 priority 升序混排）
+ * - 桶 2：未拖拽过的独立 ModeInjection（presetGroup == null，按 priority 降序）
+ */
+internal val PROMPT_INJECTION_ORDER_COMPARATOR: Comparator<PromptInjection> = compareBy(
+    { inj ->
+        val explicit = (inj as? PromptInjection.ModeInjection)?.explicitOrder
+        when {
+            explicit != null -> 0
+            inj is PromptInjection.ModeInjection && inj.presetGroup == null -> 2
+            else -> 1
+        }
+    },
+    { inj ->
+        val explicit = (inj as? PromptInjection.ModeInjection)?.explicitOrder
+        when {
+            explicit != null -> explicit
+            inj is PromptInjection.ModeInjection && inj.presetGroup == null -> -inj.priority
+            else -> inj.priority
+        }
+    },
+)

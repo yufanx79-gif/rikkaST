@@ -326,6 +326,29 @@ class PromptPreviewAssembler(
         val emittedModeIds = HashSet<Uuid>()
         val hasDialogueExamples = assistant.tavernData?.mesExample.orEmpty().isNotBlank() &&
             "dialogueExamples" !in presetCfg.disabledMarkers
+        fun MutableList<PromptPreviewBlock>.emitMergedRelative(
+            modes: List<PromptInjection.ModeInjection>,
+            lores: List<Triple<Uuid, String, Pair<PromptInjection.RegexInjection, String?>>>,
+        ) {
+            if (modes.isEmpty() && lores.isEmpty()) return
+            val merged: List<Pair<PromptInjection, Triple<Uuid, String, Pair<PromptInjection.RegexInjection, String?>>?>> = buildList {
+                modes.forEach { add(it to null) }
+                lores.forEach { triple -> add(triple.third.first to triple) }
+            }.sortedWith(Comparator { a, b ->
+                me.rerere.rikkahub.data.ai.transformers.PROMPT_INJECTION_ORDER_COMPARATOR.compare(a.first, b.first)
+            })
+            merged.forEach { (inj, loreTriple) ->
+                if (loreTriple != null) {
+                    val (bookId, bookName, pair) = loreTriple
+                    add(pair.first.toRelativeLoreBlock(bookId, bookName, pair.second, charName, userName))
+                } else {
+                    val mode = inj as PromptInjection.ModeInjection
+                    emittedModeIds.add(mode.id)
+                    add(mode.toRelativePreviewBlock(presetIdentifierById[mode.id], charName, userName))
+                }
+            }
+        }
+
         val blocks = buildList {
             // Author's Note (BEFORE_PROMPT) 位于最顶部
             if (settings.authorNoteEnabled && settings.authorNote.isNotBlank() && settings.authorNotePosition == AuthorNotePosition.BEFORE_PROMPT) {
@@ -390,20 +413,20 @@ class PromptPreviewAssembler(
                                 )
                             )
                         }
-                        // AFTER_SYSTEM_PROMPT 相对条目
-                        relativeModes.filter { it.position == InjectionPosition.AFTER_SYSTEM_PROMPT }
-                            .sortedWith(modeComparator())
-                            .forEach {
-                                emittedModeIds.add(it.id)
-                                add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
-                            }
+                        // AFTER_SYSTEM_PROMPT 相对条目（与 PromptInjectionTransformer.kt:2104 对齐：模式规则与世界书同桶混排紧随 main）
+                        emitMergedRelative(
+                            modes = relativeModes.filter { it.position == InjectionPosition.AFTER_SYSTEM_PROMPT },
+                            lores = relativeLores.filter { it.third.first.position == InjectionPosition.AFTER_SYSTEM_PROMPT },
+                        )
                         if (!hasDialogueExamples) {
-                            relativeModes.filter { it.position == InjectionPosition.EM_TOP || it.position == InjectionPosition.EM_BOTTOM }
-                                .sortedWith(modeComparator())
-                                .forEach {
-                                    emittedModeIds.add(it.id)
-                                    add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
-                                }
+                            emitMergedRelative(
+                                modes = relativeModes.filter { it.position == InjectionPosition.EM_TOP },
+                                lores = relativeLores.filter { it.third.first.position == InjectionPosition.EM_TOP },
+                            )
+                            emitMergedRelative(
+                                modes = relativeModes.filter { it.position == InjectionPosition.EM_BOTTOM },
+                                lores = relativeLores.filter { it.third.first.position == InjectionPosition.EM_BOTTOM },
+                            )
                         }
                         // Author's Note (IN_PROMPT) 紧跟主系统提示词之后（对齐 PromptInjectionTransformer.kt）
                         if (settings.authorNoteEnabled && settings.authorNote.isNotBlank() && settings.authorNotePosition == AuthorNotePosition.IN_PROMPT) {
@@ -439,17 +462,10 @@ class PromptPreviewAssembler(
                                 draggable = primaryGroup != null,
                             )
                         )
-                        relativeLores.filter { it.third.first.position == InjectionPosition.BEFORE_CHARACTER || it.third.first.position == InjectionPosition.AFTER_SYSTEM_PROMPT }
-                            .sortedBy { it.third.first.priority }
-                            .forEach { (bookId, bookName, pair) ->
-                                add(pair.first.toRelativeLoreBlock(bookId, bookName, pair.second, charName, userName))
-                            }
-                        relativeModes.filter { it.position == InjectionPosition.BEFORE_CHARACTER }
-                            .sortedWith(modeComparator())
-                            .forEach {
-                                emittedModeIds.add(it.id)
-                                add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
-                            }
+                        emitMergedRelative(
+                            modes = relativeModes.filter { it.position == InjectionPosition.BEFORE_CHARACTER },
+                            lores = relativeLores.filter { it.third.first.position == InjectionPosition.BEFORE_CHARACTER },
+                        )
                     }
                     "personaDescription" -> {
                         if (activePersona != null && activePersona.position == PersonaInjectionPosition.IN_PROMPT) {
@@ -541,32 +557,16 @@ class PromptPreviewAssembler(
                                 draggable = primaryGroup != null,
                             )
                         )
-                        relativeLores.filter {
-                            it.third.first.position == InjectionPosition.AFTER_CHARACTER
-                        }.sortedBy { it.third.first.priority }
-                            .forEach { (bookId, bookName, pair) ->
-                                add(pair.first.toRelativeLoreBlock(bookId, bookName, pair.second, charName, userName))
-                            }
-                        relativeModes.filter {
-                            it.position == InjectionPosition.AFTER_CHARACTER
-                        }.sortedWith(modeComparator())
-                            .forEach {
-                                emittedModeIds.add(it.id)
-                                add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
-                            }
+                        emitMergedRelative(
+                            modes = relativeModes.filter { it.position == InjectionPosition.AFTER_CHARACTER },
+                            lores = relativeLores.filter { it.third.first.position == InjectionPosition.AFTER_CHARACTER },
+                        )
                     }
                     "dialogueExamples" -> {
-                        relativeModes.filter { it.position == InjectionPosition.EM_TOP }
-                            .sortedWith(modeComparator())
-                            .forEach {
-                                emittedModeIds.add(it.id)
-                                add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
-                            }
-                        relativeLores.filter { it.third.first.position == InjectionPosition.EM_TOP }
-                            .sortedBy { it.third.first.priority }
-                            .forEach { (bookId, bookName, pair) ->
-                                add(pair.first.toRelativeLoreBlock(bookId, bookName, pair.second, charName, userName))
-                            }
+                        emitMergedRelative(
+                            modes = relativeModes.filter { it.position == InjectionPosition.EM_TOP },
+                            lores = relativeLores.filter { it.third.first.position == InjectionPosition.EM_TOP },
+                        )
                         val ex = assistant.tavernData?.mesExample.orEmpty()
                         if (ex.isNotBlank()) {
                             add(
@@ -584,17 +584,10 @@ class PromptPreviewAssembler(
                                 )
                             )
                         }
-                        relativeModes.filter { it.position == InjectionPosition.EM_BOTTOM }
-                            .sortedWith(modeComparator())
-                            .forEach {
-                                emittedModeIds.add(it.id)
-                                add(it.toRelativePreviewBlock(presetIdentifierById[it.id], charName, userName))
-                            }
-                        relativeLores.filter { it.third.first.position == InjectionPosition.EM_BOTTOM }
-                            .sortedBy { it.third.first.priority }
-                            .forEach { (bookId, bookName, pair) ->
-                                add(pair.first.toRelativeLoreBlock(bookId, bookName, pair.second, charName, userName))
-                            }
+                        emitMergedRelative(
+                            modes = relativeModes.filter { it.position == InjectionPosition.EM_BOTTOM },
+                            lores = relativeLores.filter { it.third.first.position == InjectionPosition.EM_BOTTOM },
+                        )
                     }
                     "chatHistory" -> {
                         val chatDisabled = "chatHistory" in presetCfg.disabledMarkers

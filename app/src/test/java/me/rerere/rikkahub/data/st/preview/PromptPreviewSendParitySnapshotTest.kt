@@ -313,4 +313,109 @@ class PromptPreviewSendParitySnapshotTest {
         assertTrue(sysText.indexOf("SYS_MAIN") < sysText.indexOf("REL_AFTER"))
         assertEquals("REL_TAIL", outgoingTexts.last())
     }
+
+    @Test
+    fun `BEFORE_CHARACTER and AFTER_CHARACTER interleave ModeInjection and LorebookEntry identically between preview and send`() = runTest {
+        val mExplicit = PromptInjection.ModeInjection(
+            id = Uuid.random(),
+            name = "DraggedMode",
+            content = "T_EXPLICIT",
+            enabled = true,
+            position = InjectionPosition.BEFORE_CHARACTER,
+            priority = 999,
+            explicitOrder = 1,
+        )
+        val mPreset10 = PromptInjection.ModeInjection(
+            id = Uuid.random(),
+            name = "Preset10",
+            content = "T_PRESET_10",
+            enabled = true,
+            position = InjectionPosition.BEFORE_CHARACTER,
+            priority = 10,
+            presetGroup = "TestPreset",
+        )
+        val mPreset80 = PromptInjection.ModeInjection(
+            id = Uuid.random(),
+            name = "Preset80",
+            content = "T_PRESET_80",
+            enabled = true,
+            position = InjectionPosition.BEFORE_CHARACTER,
+            priority = 80,
+            presetGroup = "TestPreset",
+        )
+        val mStandalone = PromptInjection.ModeInjection(
+            id = Uuid.random(),
+            name = "Standalone",
+            content = "T_STANDALONE",
+            enabled = true,
+            position = InjectionPosition.BEFORE_CHARACTER,
+            priority = 1,
+            presetGroup = null,
+        )
+        val bookId = Uuid.random()
+        val lore50 = PromptInjection.RegexInjection(
+            id = Uuid.random(),
+            name = "Lore50",
+            content = "T_LORE_50",
+            enabled = true,
+            position = InjectionPosition.BEFORE_CHARACTER,
+            priority = 50,
+            constantActive = true,
+            ignoreBudget = true,
+        )
+        val loreAfterSys = PromptInjection.RegexInjection(
+            id = Uuid.random(),
+            name = "AfterSysLore",
+            content = "T_AFTER_SYS_LORE",
+            enabled = true,
+            position = InjectionPosition.AFTER_SYSTEM_PROMPT,
+            priority = 5,
+            constantActive = true,
+            ignoreBudget = true,
+        )
+        val book = Lorebook(id = bookId, name = "ParityBook", enabled = true, entries = listOf(lore50, loreAfterSys))
+        val modes = listOf(mStandalone, mPreset80, mExplicit, mPreset10)
+        val assistant = Assistant(
+            name = "Char",
+            systemPrompt = "SYS_MAIN",
+            modeInjectionIds = modes.map { it.id }.toSet(),
+            lorebookIds = setOf(bookId),
+        )
+        val settings = Settings(modeInjections = modes, lorebooks = listOf(book))
+        val chat = listOf(UIMessage.user("U1"))
+
+        val snap = PromptPreviewAssembler(context = null).buildSnapshot(
+            settings = settings,
+            assistant = assistant,
+            conversation = buildConversation(assistant.id, chat),
+        )
+        val previewBefore = snap.blocks
+            .map { it.plainBodyPreview }
+            .filter { it in setOf("T_EXPLICIT", "T_PRESET_10", "T_LORE_50", "T_PRESET_80", "T_STANDALONE") }
+
+        val idxMain = snap.blocks.indexOfFirst { it.key == "marker_main" }
+        val idxAfterSysLore = snap.blocks.indexOfFirst { it.plainBodyPreview == "T_AFTER_SYS_LORE" }
+        val idxWib = snap.blocks.indexOfFirst { it.key == "marker_worldInfoBefore" }
+        assertTrue(
+            "AFTER_SYSTEM_PROMPT lore must appear after main and before worldInfoBefore, got main=$idxMain lore=$idxAfterSysLore wib=$idxWib",
+            idxMain in 0 until idxAfterSysLore && idxAfterSysLore < idxWib,
+        )
+
+        val outgoingTexts = extractTexts(
+            transformMessages(
+                messages = listOf(UIMessage.system("SYS_MAIN")) + chat,
+                assistant = assistant,
+                modeInjections = modes,
+                lorebooks = listOf(book),
+            )
+        )
+        val sendBefore = outgoingTexts
+            .flatMap { it.lines() }
+            .filter { it in setOf("T_EXPLICIT", "T_PRESET_10", "T_LORE_50", "T_PRESET_80", "T_STANDALONE") }
+        val expected = listOf("T_EXPLICIT", "T_PRESET_10", "T_LORE_50", "T_PRESET_80", "T_STANDALONE")
+
+        assertEquals(expected, sendBefore)
+        assertEquals(sendBefore, previewBefore)
+        assertTrue(outgoingTexts.first().contains("T_AFTER_SYS_LORE"))
+    }
 }
