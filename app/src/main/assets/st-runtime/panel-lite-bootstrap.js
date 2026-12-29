@@ -1,4 +1,4 @@
-/** rikkaST Unit 6 + Dim 8: panel-lite-bootstrap.js (<15KB) */
+/** rikkaST Unit 6 + Dim 8 + Route 1 anti-flicker: panel-lite-bootstrap.js (<25KB) */
 (() => {
   'use strict';
   const root = typeof window !== 'undefined' ? window : globalThis;
@@ -276,12 +276,23 @@
           if (typeof root.__rikkaReportZones === 'function') root.__rikkaReportZones();
           root.__rikkaPanelAwaitSettled();
         };
-        const waitFonts = (document.fonts && document.fonts.ready)
-          ? Promise.race([document.fonts.ready.catch(() => {}), new Promise((r) => setTimeout(r, 800))])
-          : Promise.resolve();
-        waitFonts.then(() => {
+        const scheduleFire = () => {
           if (origRaf) origRaf(() => origRaf(fire)); else setTimeout(fire, 32);
-        });
+        };
+        if (document.fonts && document.fonts.ready && document.fonts.status !== 'loaded') {
+          let settled = false;
+          let fontTimer = null;
+          const onFontsDone = () => {
+            if (settled) return;
+            settled = true;
+            if (fontTimer != null) { clearTimeout(fontTimer); fontTimer = null; }
+            scheduleFire();
+          };
+          fontTimer = setTimeout(onFontsDone, 800);
+          document.fonts.ready.then(onFontsDone, onFontsDone);
+        } else {
+          scheduleFire();
+        }
       };
       const pendingImgs = Array.from(container.querySelectorAll ? container.querySelectorAll('img') : []).filter((img) => !img.complete && img.loading !== 'lazy');
       if (pendingImgs.length === 0) {
