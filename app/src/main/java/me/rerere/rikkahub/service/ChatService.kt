@@ -1327,6 +1327,7 @@ class ChatService(
                     }
                     _generationDoneFlow.emit(conversationId)
                 } catch (e: Exception) {
+                    if (e is CancellationException) throw e
                     e.printStackTrace()
                     addError(e, conversationId, title = context.getString(R.string.error_title_send_message))
                 }
@@ -3371,6 +3372,9 @@ class ChatService(
 
                 // Save the conversation after translation is complete
                 saveConversation(conversationId, getConversationFlow(conversationId).value)
+            } catch (e: CancellationException) {
+                clearTranslationField(conversationId, message.id)
+                throw e
             } catch (e: Exception) {
                 // Clear translation field on error
                 clearTranslationField(conversationId, message.id)

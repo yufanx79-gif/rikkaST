@@ -3145,15 +3145,18 @@ object TavernRuntimeManager {
                 try {
                     val batch = StringBuilder(4096)
                     for (first in logWriteChannel) {
-                        batch.setLength(0)
-                        batch.append(first).append('\n')
-                        var count = 1
-                        while (count < 64) {
-                            val next = logWriteChannel.tryReceive().getOrNull() ?: break
-                            batch.append(next).append('\n')
-                            count++
+                        // 串行化 drain + append，避免与 flushLogsSync() 并发排空造成日志乱序
+                        synchronized(logFileLock) {
+                            batch.setLength(0)
+                            batch.append(first).append('\n')
+                            var count = 1
+                            while (count < 64) {
+                                val next = logWriteChannel.tryReceive().getOrNull() ?: break
+                                batch.append(next).append('\n')
+                                count++
+                            }
+                            persistLogBatchSync(batch.toString())
                         }
-                        persistLogBatchSync(batch.toString())
                     }
                 } finally {
                     logWriterStarted.set(false)
@@ -3179,13 +3182,15 @@ object TavernRuntimeManager {
 
     /** 立即排空内存中待落盘的日志行并同步写入磁盘（供导出/分享使用）。 */
     fun flushLogsSync() {
-        val batch = StringBuilder(4096)
-        while (true) {
-            val next = logWriteChannel.tryReceive().getOrNull() ?: break
-            batch.append(next).append('\n')
-        }
-        if (batch.isNotEmpty()) {
-            persistLogBatchSync(batch.toString())
+        synchronized(logFileLock) {
+            val batch = StringBuilder(4096)
+            while (true) {
+                val next = logWriteChannel.tryReceive().getOrNull() ?: break
+                batch.append(next).append('\n')
+            }
+            if (batch.isNotEmpty()) {
+                persistLogBatchSync(batch.toString())
+            }
         }
     }
 
