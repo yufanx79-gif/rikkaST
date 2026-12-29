@@ -32,5 +32,3 @@ class SearchServiceConfiguredTest {
         assertTrue(SearchServiceOptions.SearXNGOptions().isConfigured)
     }
 }
-EOF2
-echo done

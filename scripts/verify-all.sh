@@ -2,9 +2,9 @@
 # Unified offline verification gate for rikkaST (zero network, zero third-party mirrors).
 #
 # Usage:
-#   scripts/verify-all.sh           # Full gate: JS + ESM + SQLite + 17 Node suites + Playwright + 4-module JVM tests
+#   scripts/verify-all.sh           # Full gate: JS + ESM + SQLite + 17 Node suites + Playwright + 14-module JVM tests
 #   scripts/verify-all.sh --quick   # Skip Gradle JVM unit tests (fast JS/Playwright iteration)
-#   scripts/verify-all.sh --jvm     # Only run 4-module JVM unit tests
+#   scripts/verify-all.sh --jvm     # Only run 14-module JVM unit tests
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -60,13 +60,18 @@ run_js_and_smoke() {
 }
 
 run_jvm_tests() {
-  echo "=== [JVM] 4-module unit tests (pure offline, zero third-party mirrors) ==="
+  local modules=(common document highlight material3 mediagen oauth search speech ui videogen web workspace ai app)
+  local tasks=()
+  for m in "${modules[@]}"; do
+    tasks+=(":${m}:testDebugUnitTest")
+  done
+  echo "=== [JVM] ${#modules[@]}-module unit tests (pure offline, zero third-party mirrors) ==="
   if [[ ! -d "$LOCAL_M2" ]]; then
     echo "Local Maven2 cache missing at $LOCAL_M2; building from ~/.gradle/caches..."
     python3 scripts/build-local-offline-m2.py "$LOCAL_M2"
   fi
   mkdir -p "$GRADLE_TMP"
-  ./gradlew :ui:testDebugUnitTest :ai:testDebugUnitTest :workspace:testDebugUnitTest :app:testDebugUnitTest \
+  ./gradlew "${tasks[@]}" \
     --init-script scripts/offline-build.init.gradle \
     -DlocalM2Dir="$LOCAL_M2" \
     -Djava.io.tmpdir="$GRADLE_TMP" \
@@ -74,8 +79,9 @@ run_jvm_tests() {
 
   python3 - <<'PY'
 import glob, xml.etree.ElementTree as ET
-total_t = total_f = total_e = total_s = 0
-for mod in ["ui", "ai", "workspace", "app"]:
+modules = ["common", "document", "highlight", "material3", "mediagen", "oauth", "search", "speech", "ui", "videogen", "web", "workspace", "ai", "app"]
+total_suites = total_t = total_f = total_e = total_s = 0
+for mod in modules:
     t = f = e = s = 0
     files = sorted(glob.glob(f"{mod}/build/test-results/testDebugUnitTest/TEST-*.xml"))
     for p in files:
@@ -84,9 +90,9 @@ for mod in ["ui", "ai", "workspace", "app"]:
         f += int(r.attrib.get("failures", 0))
         e += int(r.attrib.get("errors", 0))
         s += int(r.attrib.get("skipped", 0))
-    total_t += t; total_f += f; total_e += e; total_s += s
+    total_suites += len(files); total_t += t; total_f += f; total_e += e; total_s += s
     print(f":{mod}: suites={len(files)} tests={t} pass={t-f-e-s} fail={f} err={e} skip={s}")
-print(f"TOTAL: tests={total_t} pass={total_t-total_f-total_e-total_s} fail={total_f} err={total_e} skip={total_s}")
+print(f"TOTAL: modules={len(modules)} suites={total_suites} tests={total_t} pass={total_t-total_f-total_e-total_s} fail={total_f} err={total_e} skip={total_s}")
 if total_f or total_e:
     raise SystemExit(1)
 PY

@@ -6,11 +6,11 @@ This directory contains active offline quality gates, helper scripts, and histor
 
 | Script | Purpose |
 | --- | --- |
-| `verify-all.sh` | Single offline gate: JS syntax, ESM graph, Room SQLite migrations, 17 live Node parity/regression suites, Playwright offline smoke, and 4-module JVM unit tests (`--quick` skips Gradle, `--jvm` runs Gradle only). |
+| `verify-all.sh` | Single offline gate: JS syntax, ESM graph, Room SQLite migrations, 17 live Node parity/regression suites, Playwright offline smoke, and 14-module JVM unit tests (`--quick` skips Gradle, `--jvm` runs Gradle only). |
 | `release-preflight.sh` | Read-only pre-release safety check (clean git tree, version code, zero third-party mirrors, keystore presence without printing secrets, optional APK signature/VCI/SHA-256 verification). Does **not** build an APK. |
 | `build-local-offline-m2.py` | Flattens `~/.gradle/caches/modules-2/files-2.1` into a standard Maven2 layout (including `.module` aliases) for pure offline, zero-mirror builds. |
 | `offline-build.init.gradle` | Gradle init script pointing exclusively at the local Maven2 tree (`-DlocalM2Dir=...` or `/var/tmp/local-m2`) and `mavenLocal()`. |
-| `verify-webview-offline.py` | Self-contained Playwright Chromium smoke tests with all external network traffic blocked (`mark.html`, `chat-stream.html`, `panel-lite-bootstrap.js`). |
+| `verify-webview-offline.py` | Self-contained Playwright Chromium smoke tests with all external network traffic blocked (`mark.html`, `chat-stream.html`, `panel-lite-bootstrap.js`, `runtime.js` 3 modes + `/api/extensions/discover`, and optional 6-plugin offline load). |
 | `esm-graph-validator.mjs` | Validates ES module import graph integrity in `st-runtime`. |
 | `verify_room_migration_sqlite.py` | Verifies Room SQLite migrations across `28 -> 29 -> 30 -> 31 -> 32` including interrupted recovery. |
 
