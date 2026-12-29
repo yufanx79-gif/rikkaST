@@ -1939,6 +1939,8 @@ private fun ChatPageContent(
                                     context.getString(R.string.slash_toast_checkpoint_created, checkpoint.title),
                                     type = ToastType.Success,
                                 )
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
                             } catch (e: Exception) {
                                 toaster.show(
                                     context.getString(

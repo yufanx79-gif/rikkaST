@@ -293,6 +293,8 @@ class LocalEmbeddingModelManager(
             val installed = installFromZipFile(tempZip, isCustom = true, fallbackDisplayName = fallbackName)
             _downloadState.value = LocalModelDownloadState.Idle
             Result.success(installed)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "importFromZipUri failed: ${e.message}", e)
             _downloadState.value = LocalModelDownloadState.Error(e.message ?: "导入模型包失败")

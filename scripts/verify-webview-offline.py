@@ -357,6 +357,182 @@ def test_panel_lite_anti_flicker(browser):
     print(f"  OK ({fixture_name}): h0={before['h0']} -> hOpen={expanded['hOpen']} reports={expanded['reports']} snap={snap}")
 
 
+def test_runtime_host_and_ext_settings(browser):
+    print("\n=== TEST 4: runtime.js host + ext-settings offline boot ===")
+    ext_root = Path("/home/antigravity/ext-plugins/ST-BaiBai-Image")
+
+    def make_runtime_router(blocked_ext, local_hits, enable_baibai=False):
+        def handler(route):
+            url = route.request.url
+            if url == "https://appassets.androidplatform.net/version" or url.startswith("https://appassets.androidplatform.net/version?"):
+                local_hits.append("version")
+                route.fulfill(status=200, content_type="application/json; charset=utf-8", body='{"pkgVersion":"1.19.0","gitBranch":"release"}')
+                return
+            if url.startswith("https://appassets.androidplatform.net/st-runtime/"):
+                rel = url.split("/st-runtime/", 1)[1].split("?", 1)[0].split("#", 1)[0].lstrip("/")
+                fp = ASSETS / "st-runtime" / rel
+                if fp.is_file():
+                    local_hits.append(rel)
+                    route.fulfill(status=200, content_type=mime_for(fp), body=fp.read_bytes())
+                    return
+                route.fulfill(status=404, body=f"missing st-runtime asset: {rel}")
+                return
+            if url.startswith("https://appassets.androidplatform.net/scripts/"):
+                rel = url.split("/scripts/", 1)[1].split("?", 1)[0].split("#", 1)[0].lstrip("/")
+                for cand in (ASSETS / "st-runtime/st-compat" / rel, ASSETS / "st-runtime" / rel):
+                    if cand.is_file():
+                        local_hits.append(f"scripts/{rel}")
+                        route.fulfill(status=200, content_type=mime_for(cand), body=cand.read_bytes())
+                        return
+                route.fulfill(status=200, content_type="application/javascript; charset=utf-8", body="export default {};\n")
+                return
+            if enable_baibai and url.startswith("https://appassets.androidplatform.net/st-extensions/ST-BaiBai-Image/"):
+                rel = url.split("/st-extensions/ST-BaiBai-Image/", 1)[1].split("?", 1)[0].split("#", 1)[0].lstrip("/")
+                fp = ext_root / rel
+                if fp.is_file():
+                    local_hits.append(f"ext/ST-BaiBai-Image/{rel}")
+                    route.fulfill(status=200, content_type=mime_for(fp), body=fp.read_bytes())
+                    return
+                route.fulfill(status=404, body=f"missing ext asset: {rel}")
+                return
+            if url.startswith("data:") or url.startswith("about:") or url.startswith("blob:"):
+                route.continue_()
+                return
+            blocked_ext.append(url)
+            route.abort()
+        return handler
+
+    for page_name, expected_mode in (("index.html", "host"), ("extension-settings.html", "ext-settings"), ("panel.html", "panel")):
+        blocked_ext, local_hits, page_errors = [], [], []
+        ctx = browser.new_context()
+        page = ctx.new_page()
+        page.on("pageerror", lambda e: page_errors.append(str(e)))
+        page.add_init_script("""
+            window.__emittedEvents = [];
+            window.RikkaPanel = {
+                onPanelRuntimeReady: () => {},
+                getPendingHtml: () => '',
+                getPendingKey: () => 'rt-smoke',
+                onRenderReady: () => {},
+                panelResize: () => {},
+                onPanelResourcesSettled: () => {},
+                onPanelError: () => {},
+            };
+            window.RikkaBridge = {
+                emitEvent: (name, payload) => {
+                    let parsed = null;
+                    try { parsed = payload ? JSON.parse(payload) : null; } catch (_) {}
+                    window.__emittedEvents.push({ name, payload: parsed });
+                },
+                log: () => {},
+                getSettingsJson: () => '{}',
+                getChatJson: () => '[]',
+                getCharacterJson: () => '{}',
+                getPresetsJson: () => '{}',
+                getActivePresetName: () => '',
+                getLorebooksJson: () => '[]',
+                getRegexScriptsJson: () => '[]',
+                getQuickRepliesJson: () => '[]',
+                getTavernScriptsJson: () => '[]',
+                getAllThirdPartyExtensionsJson: () => '[]',
+                getThirdPartyDisabledJson: () => '[]',
+                getVariablesJson: () => '{}',
+                getGlobalVariablesJson: () => '{}',
+                getWorldInfoSettingsJson: () => '{}',
+                getPersonasJson: () => '[]',
+                getGroupChatsJson: () => '[]',
+                getApiConnectionsJson: () => '[]',
+            };
+        """)
+        page.route("**/*", make_runtime_router(blocked_ext, local_hits))
+        t0 = time.perf_counter()
+        page.goto(f"https://appassets.androidplatform.net/st-runtime/{page_name}", wait_until="load")
+        page.wait_for_function(
+            "() => window.__emittedEvents.some(e => e.name === 'runtime_imported')",
+            timeout=10000,
+        )
+        if expected_mode == "panel":
+            page.wait_for_function(
+                "() => typeof window.__rikkaSetHeightTransitionDisabled === 'function'",
+                timeout=5000,
+            )
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        info = page.evaluate("""() => {
+            const ev = window.__emittedEvents.find(e => e.name === 'runtime_imported');
+            const ctx = window.SillyTavern && typeof window.SillyTavern.getContext === 'function'
+                ? window.SillyTavern.getContext() : null;
+            return {
+                mode: ev && ev.payload ? ev.payload.mode : '',
+                hasCtx: !!ctx,
+                hasPresetMgr: !!(ctx && typeof ctx.getPresetManager === 'function'),
+                hasSlashParser: !!(ctx && ctx.SlashCommandParser && ctx.SlashCommandParser.commands),
+                hasSnapHook: typeof window.__rikkaSetHeightTransitionDisabled === 'function',
+            };
+        }""")
+        ctx.close()
+        assert info["mode"] == expected_mode, f"{page_name}: expected mode={expected_mode}, got {info}"
+        assert info["hasCtx"] and info["hasPresetMgr"] and info["hasSlashParser"], info
+        if expected_mode == "panel":
+            assert info["hasSnapHook"], f"{page_name} missing __rikkaSetHeightTransitionDisabled: {info}"
+        assert not blocked_ext, f"{page_name} leaked external requests: {blocked_ext}"
+        assert not page_errors, f"{page_name} pageerror: {page_errors}"
+        print(f"  OK [{page_name}] mode={info['mode']} elapsed={elapsed_ms}ms snapHook={info['hasSnapHook']} local_hits={len(local_hits)} blocked_ext=0 errors=0")
+
+    if (ext_root / "manifest.json").is_file():
+        manifest = json.loads((ext_root / "manifest.json").read_text(encoding="utf-8"))
+        js_rel = manifest.get("js", "dist/index.js")
+        blocked_ext, local_hits, page_errors = [], [], []
+        ctx = browser.new_context()
+        page = ctx.new_page()
+        page.on("pageerror", lambda e: page_errors.append(str(e)))
+        page.add_init_script("""
+            window.__emittedEvents = [];
+            window.RikkaBridge = {
+                emitEvent: (name, payload) => window.__emittedEvents.push({ name, payload }),
+                log: () => {},
+                getSettingsJson: () => '{}',
+                getChatJson: () => '[]',
+                getCharacterJson: () => '{}',
+                getPresetsJson: () => '{}',
+                getActivePresetName: () => '',
+                getLorebooksJson: () => '[]',
+                getRegexScriptsJson: () => '[]',
+                getQuickRepliesJson: () => '[]',
+                getTavernScriptsJson: () => '[]',
+                getAllThirdPartyExtensionsJson: () => '[]',
+                getThirdPartyDisabledJson: () => '[]',
+                getVariablesJson: () => '{}',
+                getGlobalVariablesJson: () => '{}',
+                getWorldInfoSettingsJson: () => '{}',
+                getPersonasJson: () => '[]',
+                getGroupChatsJson: () => '[]',
+                getApiConnectionsJson: () => '[]',
+            };
+        """)
+        page.route("**/*", make_runtime_router(blocked_ext, local_hits, enable_baibai=True))
+        page.goto("https://appassets.androidplatform.net/st-runtime/index.html", wait_until="load")
+        page.wait_for_function(
+            "() => window.__emittedEvents.some(e => e.name === 'runtime_imported')",
+            timeout=10000,
+        )
+        plugin_res = page.evaluate(
+            """async (url) => {
+                try {
+                    await import(url);
+                    return { ok: true, err: '' };
+                } catch (e) {
+                    return { ok: false, err: String(e && e.stack ? e.stack : e) };
+                }
+            }""",
+            f"https://appassets.androidplatform.net/st-extensions/ST-BaiBai-Image/{js_rel}",
+        )
+        ctx.close()
+        assert plugin_res["ok"], f"ST-BaiBai-Image import failed: {plugin_res['err']}"
+        assert not blocked_ext, f"ST-BaiBai-Image external requests: {blocked_ext}"
+        assert not page_errors, f"ST-BaiBai-Image pageerrors: {page_errors}"
+        print(f"  OK [ST-BaiBai-Image] loaded {js_rel} local_hits={len(local_hits)} blocked_ext=0 errors=0")
+
+
 def main() -> int:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -364,6 +540,7 @@ def main() -> int:
             test_mark_html(browser)
             test_chat_stream(browser)
             test_panel_lite_anti_flicker(browser)
+            test_runtime_host_and_ext_settings(browser)
         finally:
             browser.close()
     print("\nALL OFFLINE PLAYWRIGHT SMOKE TESTS PASSED!")

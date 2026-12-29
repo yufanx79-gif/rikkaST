@@ -139,6 +139,8 @@ object TavernVectorStore {
                 }
             }
             out.toList()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_e: Exception) {
             // 没配 embedding 模型 / 网络失败：条目照存，查询时跳过
             texts.map { null }

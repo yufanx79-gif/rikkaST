@@ -18,6 +18,7 @@ class SoundEffectPlayer(private val context: Context) {
 
     private val loadedSounds = mutableMapOf<Int, Int>()
     private val readySounds = mutableSetOf<Int>()
+    private val pendingPlay = mutableMapOf<Int, Float>()
 
     init {
         soundPool.setOnLoadCompleteListener { _, sampleId, status ->
@@ -30,8 +31,6 @@ class SoundEffectPlayer(private val context: Context) {
             }
         }
     }
-
-    private val pendingPlay = mutableMapOf<Int, Float>()
 
     fun preload(@RawRes vararg resIds: Int) {
         for (resId in resIds) {

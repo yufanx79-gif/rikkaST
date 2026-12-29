@@ -308,6 +308,8 @@ object TavernNodeServiceManager {
                     assistantId = assistantId,
                     conversationId = conversationId,
                 )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 JSONObject().apply {
                     put("status", 503)

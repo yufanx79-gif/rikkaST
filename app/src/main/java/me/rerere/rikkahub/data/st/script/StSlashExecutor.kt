@@ -345,10 +345,13 @@ object StSlashExecutor {
             val rawArgs = expandSegmentMacrosOutsideClosures(seg.args, pipe, host, scope)
             val output = try {
                 runCommand(seg, rawArgs, host, pipe, isFirst, scope)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 "命令执行失败：/${seg.command}（${e.message ?: e.javaClass.simpleName}）"
             }
-            debugLogger?.invoke("[slash] /${seg.command} -> ${output.take(180)}")
+            val loggedOutput = if (seg.command.startsWith("secret-")) "[REDACTED]" else output.take(180)
+            debugLogger?.invoke("[slash] /${seg.command} -> $loggedOutput")
             pipe = output
             cmdIndex++
         }
@@ -1843,6 +1846,7 @@ object StSlashExecutor {
     }
     private val headlessTags = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
     private val headlessProfiles = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private fun jsonQuote(value: String): String = kotlinx.serialization.json.JsonPrimitive(value).toString()
 
     internal fun runFallbackExtendedCommand(
         cmd: String,
@@ -1925,7 +1929,7 @@ object StSlashExecutor {
             }
             "db-list", "db" -> {
                 val allNames = headlessDataBank.values.flatMap { it.keys }.distinct()
-                allNames.joinToString(prefix = "[", postfix = "]", separator = ",") { "\"$it\"" }
+                allNames.joinToString(prefix = "[", postfix = "]", separator = ",") { jsonQuote(it) }
             }
             "db-enable", "db-disable", "db-ingest", "db-purge" -> {
                 if (cmd == "db-purge") headlessDataBank.clear()
@@ -1946,7 +1950,7 @@ object StSlashExecutor {
                     .sortedByDescending { it.third }
                     .take(topK)
                 if (named["return"] == "names") {
-                    scored.joinToString(prefix = "[", postfix = "]", separator = ",") { "\"${it.first}\"" }
+                    scored.joinToString(prefix = "[", postfix = "]", separator = ",") { jsonQuote(it.first) }
                 } else {
                     scored.joinToString("\n") { it.second }
                 }
@@ -1954,7 +1958,7 @@ object StSlashExecutor {
             "tag-add" -> {
                 val charKey = (named["name"] ?: "default").trim()
                 val tag = unnamed.trim()
-                if (tag.isNotEmpty()) headlessTags.getOrPut(charKey) { mutableSetOf() }.add(tag)
+                if (tag.isNotEmpty()) headlessTags.getOrPut(charKey) { java.util.concurrent.ConcurrentHashMap.newKeySet() }.add(tag)
                 tag
             }
             "tag-remove" -> {
@@ -2008,7 +2012,7 @@ object StSlashExecutor {
                 existed.toString()
             }
             "tools-list" -> {
-                headlessTools.keys.joinToString(prefix = "[", postfix = "]", separator = ",") { "\"$it\"" }
+                headlessTools.keys.joinToString(prefix = "[", postfix = "]", separator = ",") { jsonQuote(it) }
             }
             "tools-invoke" -> {
                 val name = (named["name"] ?: unnamed).trim()
@@ -2029,10 +2033,10 @@ object StSlashExecutor {
             }
             "profile-get" -> {
                 val name = (named["name"] ?: unnamed).trim().ifEmpty { scope.scopedVars["__active_profile__"].orEmpty() }
-                if (name.isEmpty()) "" else "{\"name\":\"$name\",\"api\":\"${headlessProfiles[name] ?: "openai"}\"}"
+                if (name.isEmpty()) "" else "{\"name\":${jsonQuote(name)},\"api\":${jsonQuote(headlessProfiles[name] ?: "openai")}}"
             }
             "profile-list" -> {
-                headlessProfiles.keys.joinToString(prefix = "[", postfix = "]", separator = ",") { "\"$it\"" }
+                headlessProfiles.keys.joinToString(prefix = "[", postfix = "]", separator = ",") { jsonQuote(it) }
             }
             "profile-genstream" -> "true"
             "loader-wrap" -> {

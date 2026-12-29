@@ -556,6 +556,8 @@ internal fun buildChatSlashHost(
                         context.getString(R.string.slash_toast_checkpoint_created, checkpoint.title),
                         type = ToastType.Success,
                     )
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     toast(
                         context.getString(
@@ -634,6 +636,8 @@ internal fun buildChatSlashHost(
                 try {
                     val fork = vm.forkMessage(message)
                     runOnUiThread { onOpenConversation?.invoke(fork.id) }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     toast(
                         context.getString(

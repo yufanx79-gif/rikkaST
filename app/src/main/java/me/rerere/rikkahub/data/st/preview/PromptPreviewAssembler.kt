@@ -309,13 +309,17 @@ class PromptPreviewAssembler(
             }
         }
 
-        // 折叠态下所有内嵌 AT_DEPTH 条目与 PromptInjectionTransformer / ST openai.js:842-864 对齐：
-        // depth 降序 -> injection_order 降序 -> 同 order 角色序 (system/user/assistant) -> priority 升序
+        // 折叠态下所有内嵌 AT_DEPTH 条目与 PromptInjectionTransformer.kt:2222-2229 / ST openai.js:842-864 对齐：
+        // depth 降序 -> injection_order 降序 -> 同 order 角色序 (system/user/assistant) ->
+        // 世界书（LorebookEntry）priority 升序（world-info.js:88,5238），预设规则（ModeInjection）priority 降序
         val sortedEmbeddedDepthBlocks = embeddedDepthBlocksWithOrder.sortedWith(
             compareByDescending<Pair<Int, PromptPreviewBlock>> { it.second.injectDepth ?: 0 }
                 .thenByDescending { it.first }
                 .thenBy { previewAtDepthRoleRank(it.second.role) }
-                .thenBy { it.second.priority ?: 0 }
+                .thenByDescending {
+                    val p = it.second.priority ?: 0
+                    if (it.second.origin is PromptSlotOrigin.LorebookEntry) -p else p
+                }
         ).map { it.second }
 
         val orderedSlots = if (presetCfg.orderedMarkers.isNotEmpty()) presetCfg.orderedMarkers else ST_BUILTIN_MARKERS

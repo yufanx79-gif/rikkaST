@@ -3002,6 +3002,8 @@ object TavernRuntimeManager {
             } else {
                 null
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         } finally {
@@ -3044,6 +3046,8 @@ object TavernRuntimeManager {
             } else {
                 "Error: ${obj.optString("error", "tool execution failed")}"
             }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_: Exception) {
             null
         } finally {
