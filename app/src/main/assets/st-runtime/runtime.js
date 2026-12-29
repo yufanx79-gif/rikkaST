@@ -3146,7 +3146,7 @@ class ConnectionManagerRequestService {
      * 上游 shared.js:423
      *
      * 非流式：走 A1 fetch 通道（同 JSR generate()），返回上游 ExtractedData 形状。
-     * 流式：明确 throw（DIVERGENCE，见文件头注释）。
+     * 流式：返回 async generator（读取 SSE resp.body.getReader()，不支持 ReadableStream 时回退 JSON）。
      */
     static async sendRequest(profileId, prompt, maxTokens, custom = CMRS_DEFAULT_PARAMS, overridePayload = {}) {
         const opts = Object.assign({}, CMRS_DEFAULT_PARAMS, custom || {});

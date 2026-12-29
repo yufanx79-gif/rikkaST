@@ -161,6 +161,7 @@ class ChatScrollPerformanceRegressionGuardTest {
     @Test
     fun `MessageHtmlBlock 滚动隔离、停滑补抓快照与单次 PNG 编码不变量`() {
         val s = src("app/src/main/java/me/rerere/rikkahub/ui/components/message/MessageHtmlBlock.kt")
+        val caches = src("app/src/main/java/me/rerere/rikkahub/ui/components/message/PanelCachesAndStores.kt")
         assertFalse(
             "MessageHtmlBlock 不应顶层裸订阅 isListScrollingFlow 导致已挂载面板起停滑全屏重组",
             codeLines(s).any { it.contains("val isListScrolling by TavernPanelLoadScheduler.isListScrollingFlow.collectAsState()") },
@@ -171,12 +172,12 @@ class ChatScrollPerformanceRegressionGuardTest {
         )
         assertTrue(
             "PanelSnapshotStore 应复用单例 snapshotIoScope 并在 captureFromWebView 中复用同一份 PNG 字节",
-            s.contains("private val snapshotIoScope =") && s.contains("writeDisk = false"),
+            caches.contains("private val snapshotIoScope =") && s.contains("writeDisk = false"),
         )
         assertTrue(
             "markRenderedOnce 必须先去重再追加写盘，isRenderedOnce 必须异步预加载不得阻塞主线程",
-            s.contains("if (!renderedOnceKeys.add(contentKey)) return") &&
-                s.contains("renderedOnceLoadStarted.compareAndSet(false, true)"),
+            caches.contains("if (!renderedOnceKeys.add(contentKey)) return") &&
+                caches.contains("renderedOnceLoadStarted.compareAndSet(false, true)"),
         )
     }
 

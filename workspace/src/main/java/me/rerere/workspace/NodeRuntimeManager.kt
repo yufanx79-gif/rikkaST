@@ -866,17 +866,17 @@ class NodeRuntimeManager(
             val ubuntuArch = if (arch == "x64" || arch == "x86_64") "amd64" else "arm64"
             val fileName = "ubuntu-base-24.04.3-base-$ubuntuArch.tar.gz"
             return listOf(
+                "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/$fileName",
                 "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-cdimage/ubuntu-base/releases/24.04/release/$fileName",
                 "https://mirrors.ustc.edu.cn/ubuntu-cdimage/ubuntu-base/releases/24.04/release/$fileName",
-                "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/$fileName",
             )
         }
 
         fun resolveNodeMirrorUrls(spec: NodeArchiveSpec): List<String> {
             return listOf(
+                spec.url,
                 "https://npmmirror.com/mirrors/node/${spec.version}/${spec.fileName}",
                 "https://mirrors.tuna.tsinghua.edu.cn/nodejs-release/${spec.version}/${spec.fileName}",
-                spec.url,
             ).distinct()
         }
 

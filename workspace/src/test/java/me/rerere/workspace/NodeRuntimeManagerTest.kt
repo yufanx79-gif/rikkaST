@@ -43,7 +43,7 @@ class NodeRuntimeManagerTest {
     fun `verifySha256 matches known digest`() {
         val file = tmp.newFile("sample.bin")
         file.writeText("rikkahub-node-runtime-test")
-        val expected = "9e70a325c42b62163686f3f217ea239f1e99b5670709ff4842f8bd3fd94731f4"
+        val expected = "c52ac2dcb14080496df3f67992202546db923c91e2024db4942642dd1cec32ac"
         assertTrue(NodeRuntimeManager.verifySha256(file, expected))
         assertFalse(NodeRuntimeManager.verifySha256(file, "0".repeat(64)))
     }

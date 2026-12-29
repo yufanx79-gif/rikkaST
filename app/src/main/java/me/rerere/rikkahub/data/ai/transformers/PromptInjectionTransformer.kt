@@ -2223,7 +2223,9 @@ internal fun applyInjections(
                 compareByDescending<PromptInjection> {
                     (it as? PromptInjection.ModeInjection)?.injectionOrder ?: 100
                 }.thenBy { atDepthRoleRank(it.role) }
-                    .thenByDescending { it.priority }
+                    // 对齐 ST 1.19.0 world-info.js:88,5238：世界书（RegexInjection）经 order 降序遍历后 unshift，
+                    // 同 (depth, role, order) 组内最终为 priority 升序；预设规则（ModeInjection）保持 priority 降序。
+                    .thenByDescending { if (it is PromptInjection.RegexInjection) -it.priority else it.priority }
             )
             // 计算插入位置：以聊天记录区尾部 chatEndExclusive 为基准向前数 depth 条
             // depth=0 表示在聊天区最后一条消息之后，depth=1 表示在最后一条消息之前...

@@ -114,10 +114,15 @@ class StConnectionManagerContractTest {
             "runtime.js 里必须存在 chatCompletionStart 桥调用（宿主生成通道）。",
             runtimeJs.contains("chatCompletionStart"),
         )
-        // 流式必须明确 throw，不能静默假装成功
+        // 流式走真实 SSE async generator，并在不支持 ReadableStream 时回退 JSON
         assertTrue(
-            "sendRequest 在 stream:true 时必须明确 throw（不允许静默假成功）。",
-            Regex("""stream:true 暂不支持""").containsMatchIn(runtimeJs),
+            "sendRequest 在 stream:true 时必须返回 SSE streamData async generator。",
+            Regex("""async function\*\s*streamData\(\)""").containsMatchIn(runtimeJs) &&
+                runtimeJs.contains("resp.body.getReader()"),
+        )
+        assertTrue(
+            "sendRequest SSE 解析必须处理 [DONE] 终止标记。",
+            runtimeJs.contains("dataStr === '[DONE]'"),
         )
     }
 

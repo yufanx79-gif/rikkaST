@@ -616,124 +616,162 @@ class SettingsStore internal constructor(
             persistSettings(context.settingsStore, settings.copy(launchCount = launchCount))
         }
 
-        private suspend fun persistSettings(dataStore: DataStore<Preferences>, settings: Settings) {
+        private suspend fun persistSettings(
+            dataStore: DataStore<Preferences>,
+            settings: Settings,
+            previous: Settings? = null,
+            forceKeys: Set<Preferences.Key<*>> = emptySet(),
+        ) {
             dataStore.edit { preferences ->
-                preferences[DYNAMIC_COLOR] = settings.dynamicColor
-                preferences[ENABLE_WEB_SEARCH] = settings.enableWebSearch
-                preferences[THEME_ID] = settings.themeId
-                preferences[CUSTOM_THEMES] = JsonInstant.encodeToString(settings.customThemes)
-                preferences[DEVELOPER_MODE] = settings.developerMode
-                preferences[DISPLAY_SETTING] = JsonInstant.encodeToString(settings.displaySetting)
-                preferences[MESSAGE_STYLE] = encodeMessageStyle(settings.messageStyle)
+                fun <T> putIfChanged(key: Preferences.Key<T>, value: T, prevValue: T?) {
+                    if (previous == null || key in forceKeys || value != prevValue) {
+                        preferences[key] = value
+                    }
+                }
+                fun putNullableStringIfChanged(key: Preferences.Key<String>, value: String?, prevValue: String?) {
+                    if (previous == null || key in forceKeys || value != prevValue) {
+                        if (value != null) preferences[key] = value else preferences.remove(key)
+                    }
+                }
+                fun <T> putEncodedIfChanged(
+                    key: Preferences.Key<String>,
+                    value: T,
+                    prevValue: T?,
+                    encode: (T) -> String,
+                ) {
+                    if (previous == null || key in forceKeys || value != prevValue) {
+                        preferences[key] = encode(value)
+                    }
+                }
 
-                preferences[FAVORITE_MODELS] = JsonInstant.encodeToString(settings.favoriteModels)
-                preferences[SELECT_MODEL] = settings.chatModelId.toString()
-                preferences[FAST_MODEL] = settings.fastModelId.toString()
-                preferences[FAST_MODEL_REASONING_LEVEL] = settings.fastModelReasoningLevel.name
-                settings.titleModelId?.let {
-                    preferences[TITLE_MODEL] = it.toString()
-                } ?: preferences.remove(TITLE_MODEL)
-                preferences[TRANSLATE_MODEL] = settings.translateModeId.toString()
-                preferences[ENABLE_SUGGESTION] = settings.enableSuggestion
-                preferences[DEEPSEEK_CACHE_OPTIMIZATION] = settings.deepseekCacheOptimization
-                preferences[TAVERN_EJS_RENDERING] = settings.tavernEjsRendering
-                settings.suggestionModelId?.let {
-                    preferences[SUGGESTION_MODEL] = it.toString()
-                } ?: preferences.remove(SUGGESTION_MODEL)
-                preferences[IMAGE_GENERATION_MODEL] = settings.imageGenerationModelId.toString()
-                preferences[ENABLE_AUTO_TITLE] = settings.enableAutoTitle
-                preferences[ENABLE_AUTO_COMPRESS] = settings.enableAutoCompress
-                preferences[AUTO_COMPRESS_THRESHOLD] = settings.autoCompressThreshold
-                preferences[TITLE_PROMPT] = settings.titlePrompt
-                preferences[TRANSLATION_PROMPT] = settings.translatePrompt
-                preferences[TRANSLATE_THINKING_BUDGET] = settings.translateThinkingBudget
-                preferences[TRANSLATE_TARGET_LANGUAGE] = settings.translateTargetLanguage
-                preferences[SUGGESTION_PROMPT] = settings.suggestionPrompt
-                preferences[OCR_MODEL] = settings.ocrModelId.toString()
-                preferences[OCR_PROMPT] = settings.ocrPrompt
-                preferences[COMPRESS_MODEL] = settings.compressModelId.toString()
-                preferences[COMPRESS_PROMPT] = settings.compressPrompt
-                settings.embeddingModelId?.let {
-                    preferences[EMBEDDING_MODEL] = it.toString()
-                } ?: preferences.remove(EMBEDDING_MODEL)
-                preferences[KB_INJECTION_SETTINGS] = JsonInstant.encodeToString(settings.kbInjectionSettings)
+                putIfChanged(DYNAMIC_COLOR, settings.dynamicColor, previous?.dynamicColor)
+                putIfChanged(ENABLE_WEB_SEARCH, settings.enableWebSearch, previous?.enableWebSearch)
+                putIfChanged(THEME_ID, settings.themeId, previous?.themeId)
+                putEncodedIfChanged(CUSTOM_THEMES, settings.customThemes, previous?.customThemes) { JsonInstant.encodeToString(it) }
+                putIfChanged(DEVELOPER_MODE, settings.developerMode, previous?.developerMode)
+                putEncodedIfChanged(DISPLAY_SETTING, settings.displaySetting, previous?.displaySetting) { JsonInstant.encodeToString(it) }
+                putEncodedIfChanged(MESSAGE_STYLE, settings.messageStyle, previous?.messageStyle) { encodeMessageStyle(it) }
 
-                preferences[PROVIDERS] = JsonInstant.encodeToString(settings.providers)
+                putEncodedIfChanged(FAVORITE_MODELS, settings.favoriteModels, previous?.favoriteModels) { JsonInstant.encodeToString(it) }
+                putIfChanged(SELECT_MODEL, settings.chatModelId.toString(), previous?.chatModelId?.toString())
+                putIfChanged(FAST_MODEL, settings.fastModelId.toString(), previous?.fastModelId?.toString())
+                putIfChanged(FAST_MODEL_REASONING_LEVEL, settings.fastModelReasoningLevel.name, previous?.fastModelReasoningLevel?.name)
+                putNullableStringIfChanged(TITLE_MODEL, settings.titleModelId?.toString(), previous?.titleModelId?.toString())
+                putIfChanged(TRANSLATE_MODEL, settings.translateModeId.toString(), previous?.translateModeId?.toString())
+                putIfChanged(ENABLE_SUGGESTION, settings.enableSuggestion, previous?.enableSuggestion)
+                putIfChanged(DEEPSEEK_CACHE_OPTIMIZATION, settings.deepseekCacheOptimization, previous?.deepseekCacheOptimization)
+                putIfChanged(TAVERN_EJS_RENDERING, settings.tavernEjsRendering, previous?.tavernEjsRendering)
+                putNullableStringIfChanged(SUGGESTION_MODEL, settings.suggestionModelId?.toString(), previous?.suggestionModelId?.toString())
+                putIfChanged(IMAGE_GENERATION_MODEL, settings.imageGenerationModelId.toString(), previous?.imageGenerationModelId?.toString())
+                putIfChanged(ENABLE_AUTO_TITLE, settings.enableAutoTitle, previous?.enableAutoTitle)
+                putIfChanged(ENABLE_AUTO_COMPRESS, settings.enableAutoCompress, previous?.enableAutoCompress)
+                putIfChanged(AUTO_COMPRESS_THRESHOLD, settings.autoCompressThreshold, previous?.autoCompressThreshold)
+                putIfChanged(TITLE_PROMPT, settings.titlePrompt, previous?.titlePrompt)
+                putIfChanged(TRANSLATION_PROMPT, settings.translatePrompt, previous?.translatePrompt)
+                putIfChanged(TRANSLATE_THINKING_BUDGET, settings.translateThinkingBudget, previous?.translateThinkingBudget)
+                putIfChanged(TRANSLATE_TARGET_LANGUAGE, settings.translateTargetLanguage, previous?.translateTargetLanguage)
+                putIfChanged(SUGGESTION_PROMPT, settings.suggestionPrompt, previous?.suggestionPrompt)
+                putIfChanged(OCR_MODEL, settings.ocrModelId.toString(), previous?.ocrModelId?.toString())
+                putIfChanged(OCR_PROMPT, settings.ocrPrompt, previous?.ocrPrompt)
+                putIfChanged(COMPRESS_MODEL, settings.compressModelId.toString(), previous?.compressModelId?.toString())
+                putIfChanged(COMPRESS_PROMPT, settings.compressPrompt, previous?.compressPrompt)
+                putNullableStringIfChanged(EMBEDDING_MODEL, settings.embeddingModelId?.toString(), previous?.embeddingModelId?.toString())
+                putEncodedIfChanged(KB_INJECTION_SETTINGS, settings.kbInjectionSettings, previous?.kbInjectionSettings) { JsonInstant.encodeToString(it) }
 
-                preferences[ASSISTANTS] = JsonInstant.encodeToString(settings.assistants)
-                preferences[SELECT_ASSISTANT] = settings.assistantId.toString()
-                preferences[ASSISTANT_TAGS] = JsonInstant.encodeToString(settings.assistantTags)
+                putEncodedIfChanged(PROVIDERS, settings.providers, previous?.providers) { JsonInstant.encodeToString(it) }
 
-                preferences[SEARCH_SERVICES] = JsonInstant.encodeToString(settings.searchServices)
-                preferences[SEARCH_COMMON] = JsonInstant.encodeToString(settings.searchCommonOptions)
-                preferences[SEARCH_SELECTED] = settings.searchServiceSelected.coerceIn(0, (settings.searchServices.size - 1).coerceAtLeast(0))
+                putEncodedIfChanged(ASSISTANTS, settings.assistants, previous?.assistants) { JsonInstant.encodeToString(it) }
+                putIfChanged(SELECT_ASSISTANT, settings.assistantId.toString(), previous?.assistantId?.toString())
+                putEncodedIfChanged(ASSISTANT_TAGS, settings.assistantTags, previous?.assistantTags) { JsonInstant.encodeToString(it) }
 
-                preferences[MCP_SERVERS] = JsonInstant.encodeToString(settings.mcpServers)
-                preferences[WEBDAV_CONFIG] = JsonInstant.encodeToString(settings.webDavConfig)
-                preferences[S3_CONFIG] = JsonInstant.encodeToString(settings.s3Config)
-                preferences[UPLOAD_S3_CONFIG] = JsonInstant.encodeToString(settings.uploadS3Config)
-                preferences[MEDIA_GENERATION_PROVIDERS] = JsonInstant.encodeToString(settings.mediaGenerationProviders)
-                preferences[TTS_PROVIDERS] = JsonInstant.encodeToString(settings.ttsProviders)
-                preferences[SELECTED_TTS_PROVIDER] = settings.selectedTTSProviderId.toString()
-                preferences[DEFAULT_TTS_PLAYBACK_SPEED] = settings.defaultTTSPlaybackSpeed.coerceIn(0.5f, 2.0f)
-                preferences[ASR_PROVIDERS] = JsonInstant.encodeToString(settings.asrProviders)
-                settings.selectedASRProviderId?.let {
-                    preferences[SELECTED_ASR_PROVIDER] = it.toString()
-                } ?: preferences.remove(SELECTED_ASR_PROVIDER)
-                preferences[MODE_INJECTIONS] = JsonInstant.encodeToString(settings.modeInjections)
-                preferences[PROMPT_INJECTIONS] = JsonInstant.encodeToString(settings.promptInjections)
-                preferences[TAVERN_PRESETS] = settings.tavernPresets
-                preferences[TAVERN_GLOBAL_SCRIPTS] = settings.tavernGlobalScripts
-                preferences[TAVERN_GLOBAL_SCRIPTS_ENABLED] = settings.tavernGlobalScriptsEnabled
-                preferences[TAVERN_PRESET_SCRIPTS] = settings.tavernPresetScripts
-                preferences[TAVERN_THIRD_PARTY_DISABLED] = JsonInstant.encodeToString(settings.tavernThirdPartyDisabled)
-                preferences[TAVERN_EXTENSION_SETTINGS] = settings.tavernExtensionSettings
-                preferences[LOREBOOKS] = JsonInstant.encodeToString(settings.lorebooks)
-                preferences[REGEX_SCRIPTS] = JsonInstant.encodeToString(settings.regexScripts)
-                preferences[WORLD_INFO_BUDGET] = settings.worldInfoBudget
-                preferences[WORLD_INFO_BUDGET_CAP] = settings.worldInfoBudgetCap
-                preferences[WORLD_INFO_MIN_ACTIVATIONS] = settings.worldInfoMinActivations
-                preferences[WORLD_INFO_MIN_ACTIVATIONS_DEPTH_MAX] = settings.worldInfoMinActivationsDepthMax
-                preferences[WORLD_INFO_RECURSIVE] = settings.worldInfoRecursive
-                preferences[WORLD_INFO_MAX_RECURSION_STEPS] = settings.worldInfoMaxRecursionSteps
-                preferences[WORLD_INFO_DEPTH] = settings.worldInfoDepth
-                preferences[WORLD_INFO_CHARACTER_STRATEGY] = settings.worldInfoCharacterStrategy
-                preferences[WORLD_INFO_OVERFLOW_ALERT] = settings.worldInfoOverflowAlert
-                preferences[WORLD_INFO_USE_GROUP_SCORING] = settings.worldInfoUseGroupScoring
-                preferences[QUICK_MESSAGES] = JsonInstant.encodeToString(settings.quickMessages)
-                preferences[WEB_SERVER_ENABLED] = settings.webServerEnabled
-                preferences[WEB_SERVER_PORT] = settings.webServerPort
-                preferences[WEB_SERVER_JWT_ENABLED] = settings.webServerJwtEnabled
-                preferences[WEB_SERVER_ACCESS_PASSWORD] = settings.webServerAccessPassword
-                preferences[WEB_SERVER_LOCALHOST_ONLY] = settings.webServerLocalhostOnly
-                preferences[GITHUB_TOKEN] = settings.githubToken
-                preferences[BACKUP_REMINDER_CONFIG] = JsonInstant.encodeToString(settings.backupReminderConfig)
-                preferences[LAUNCH_COUNT] = settings.launchCount
-                preferences[SPONSOR_ALERT_DISMISSED_AT] = settings.sponsorAlertDismissedAt
-                preferences[PERSONAS] = JsonInstant.encodeToString(settings.personas)
-                settings.activePersonaId?.let { preferences[ACTIVE_PERSONA_ID] = it.toString() }
-                    ?: preferences.remove(ACTIVE_PERSONA_ID)
-                preferences[AUTHOR_NOTE] = settings.authorNote
-                preferences[AUTHOR_NOTE_ENABLED] = settings.authorNoteEnabled
-                preferences[AUTHOR_NOTE_POSITION] = settings.authorNotePosition.name
-                preferences[AUTHOR_NOTE_DEPTH] = settings.authorNoteDepth
-                preferences[AUTHOR_NOTE_ROLE] = settings.authorNoteRole.name
-                preferences[AUTHOR_NOTE_INTERVAL] = settings.authorNoteInterval
-                preferences[EXPRESSION_ENABLED] = settings.expressionEnabled
-                preferences[EXPRESSION_CLASSIFIER] = settings.expressionClassifier.name.lowercase()
-                preferences[EXPRESSION_FALLBACK_LABEL] = settings.expressionFallbackLabel
-                preferences[TOKENIZER_MODE] = when (settings.tokenizerMode) {
+                putEncodedIfChanged(SEARCH_SERVICES, settings.searchServices, previous?.searchServices) { JsonInstant.encodeToString(it) }
+                putEncodedIfChanged(SEARCH_COMMON, settings.searchCommonOptions, previous?.searchCommonOptions) { JsonInstant.encodeToString(it) }
+                val clampedSearch = settings.searchServiceSelected.coerceIn(0, (settings.searchServices.size - 1).coerceAtLeast(0))
+                putIfChanged(SEARCH_SELECTED, clampedSearch, previous?.searchServiceSelected)
+
+                putEncodedIfChanged(MCP_SERVERS, settings.mcpServers, previous?.mcpServers) { JsonInstant.encodeToString(it) }
+                putEncodedIfChanged(WEBDAV_CONFIG, settings.webDavConfig, previous?.webDavConfig) { JsonInstant.encodeToString(it) }
+                putEncodedIfChanged(S3_CONFIG, settings.s3Config, previous?.s3Config) { JsonInstant.encodeToString(it) }
+                putEncodedIfChanged(UPLOAD_S3_CONFIG, settings.uploadS3Config, previous?.uploadS3Config) { JsonInstant.encodeToString(it) }
+                putEncodedIfChanged(MEDIA_GENERATION_PROVIDERS, settings.mediaGenerationProviders, previous?.mediaGenerationProviders) { JsonInstant.encodeToString(it) }
+                putEncodedIfChanged(TTS_PROVIDERS, settings.ttsProviders, previous?.ttsProviders) { JsonInstant.encodeToString(it) }
+                putIfChanged(SELECTED_TTS_PROVIDER, settings.selectedTTSProviderId.toString(), previous?.selectedTTSProviderId?.toString())
+                val clampedTts = settings.defaultTTSPlaybackSpeed.coerceIn(0.5f, 2.0f)
+                putIfChanged(DEFAULT_TTS_PLAYBACK_SPEED, clampedTts, previous?.defaultTTSPlaybackSpeed)
+                putEncodedIfChanged(ASR_PROVIDERS, settings.asrProviders, previous?.asrProviders) { JsonInstant.encodeToString(it) }
+                putNullableStringIfChanged(SELECTED_ASR_PROVIDER, settings.selectedASRProviderId?.toString(), previous?.selectedASRProviderId?.toString())
+                putEncodedIfChanged(MODE_INJECTIONS, settings.modeInjections, previous?.modeInjections) { JsonInstant.encodeToString(it) }
+                putEncodedIfChanged(PROMPT_INJECTIONS, settings.promptInjections, previous?.promptInjections) { JsonInstant.encodeToString(it) }
+                putIfChanged(TAVERN_PRESETS, settings.tavernPresets, previous?.tavernPresets)
+                putIfChanged(TAVERN_GLOBAL_SCRIPTS, settings.tavernGlobalScripts, previous?.tavernGlobalScripts)
+                putIfChanged(TAVERN_GLOBAL_SCRIPTS_ENABLED, settings.tavernGlobalScriptsEnabled, previous?.tavernGlobalScriptsEnabled)
+                putIfChanged(TAVERN_PRESET_SCRIPTS, settings.tavernPresetScripts, previous?.tavernPresetScripts)
+                putEncodedIfChanged(TAVERN_THIRD_PARTY_DISABLED, settings.tavernThirdPartyDisabled, previous?.tavernThirdPartyDisabled) { JsonInstant.encodeToString(it) }
+                putIfChanged(TAVERN_EXTENSION_SETTINGS, settings.tavernExtensionSettings, previous?.tavernExtensionSettings)
+                putEncodedIfChanged(LOREBOOKS, settings.lorebooks, previous?.lorebooks) { JsonInstant.encodeToString(it) }
+                putEncodedIfChanged(REGEX_SCRIPTS, settings.regexScripts, previous?.regexScripts) { JsonInstant.encodeToString(it) }
+                putIfChanged(WORLD_INFO_BUDGET, settings.worldInfoBudget, previous?.worldInfoBudget)
+                putIfChanged(WORLD_INFO_BUDGET_CAP, settings.worldInfoBudgetCap, previous?.worldInfoBudgetCap)
+                putIfChanged(WORLD_INFO_MIN_ACTIVATIONS, settings.worldInfoMinActivations, previous?.worldInfoMinActivations)
+                putIfChanged(WORLD_INFO_MIN_ACTIVATIONS_DEPTH_MAX, settings.worldInfoMinActivationsDepthMax, previous?.worldInfoMinActivationsDepthMax)
+                putIfChanged(WORLD_INFO_RECURSIVE, settings.worldInfoRecursive, previous?.worldInfoRecursive)
+                putIfChanged(WORLD_INFO_MAX_RECURSION_STEPS, settings.worldInfoMaxRecursionSteps, previous?.worldInfoMaxRecursionSteps)
+                putIfChanged(WORLD_INFO_DEPTH, settings.worldInfoDepth, previous?.worldInfoDepth)
+                putIfChanged(WORLD_INFO_CHARACTER_STRATEGY, settings.worldInfoCharacterStrategy, previous?.worldInfoCharacterStrategy)
+                putIfChanged(WORLD_INFO_OVERFLOW_ALERT, settings.worldInfoOverflowAlert, previous?.worldInfoOverflowAlert)
+                putIfChanged(WORLD_INFO_USE_GROUP_SCORING, settings.worldInfoUseGroupScoring, previous?.worldInfoUseGroupScoring)
+                putEncodedIfChanged(QUICK_MESSAGES, settings.quickMessages, previous?.quickMessages) { JsonInstant.encodeToString(it) }
+                putIfChanged(WEB_SERVER_ENABLED, settings.webServerEnabled, previous?.webServerEnabled)
+                putIfChanged(WEB_SERVER_PORT, settings.webServerPort, previous?.webServerPort)
+                putIfChanged(WEB_SERVER_JWT_ENABLED, settings.webServerJwtEnabled, previous?.webServerJwtEnabled)
+                putIfChanged(WEB_SERVER_ACCESS_PASSWORD, settings.webServerAccessPassword, previous?.webServerAccessPassword)
+                putIfChanged(WEB_SERVER_LOCALHOST_ONLY, settings.webServerLocalhostOnly, previous?.webServerLocalhostOnly)
+                putIfChanged(GITHUB_TOKEN, settings.githubToken, previous?.githubToken)
+                putEncodedIfChanged(BACKUP_REMINDER_CONFIG, settings.backupReminderConfig, previous?.backupReminderConfig) { JsonInstant.encodeToString(it) }
+                putIfChanged(LAUNCH_COUNT, settings.launchCount, previous?.launchCount)
+                putIfChanged(SPONSOR_ALERT_DISMISSED_AT, settings.sponsorAlertDismissedAt, previous?.sponsorAlertDismissedAt)
+                putEncodedIfChanged(PERSONAS, settings.personas, previous?.personas) { JsonInstant.encodeToString(it) }
+                putNullableStringIfChanged(ACTIVE_PERSONA_ID, settings.activePersonaId?.toString(), previous?.activePersonaId?.toString())
+                putIfChanged(AUTHOR_NOTE, settings.authorNote, previous?.authorNote)
+                putIfChanged(AUTHOR_NOTE_ENABLED, settings.authorNoteEnabled, previous?.authorNoteEnabled)
+                putIfChanged(AUTHOR_NOTE_POSITION, settings.authorNotePosition.name, previous?.authorNotePosition?.name)
+                putIfChanged(AUTHOR_NOTE_DEPTH, settings.authorNoteDepth, previous?.authorNoteDepth)
+                putIfChanged(AUTHOR_NOTE_ROLE, settings.authorNoteRole.name, previous?.authorNoteRole?.name)
+                putIfChanged(AUTHOR_NOTE_INTERVAL, settings.authorNoteInterval, previous?.authorNoteInterval)
+                putIfChanged(EXPRESSION_ENABLED, settings.expressionEnabled, previous?.expressionEnabled)
+                putIfChanged(EXPRESSION_CLASSIFIER, settings.expressionClassifier.name.lowercase(), previous?.expressionClassifier?.name?.lowercase())
+                putIfChanged(EXPRESSION_FALLBACK_LABEL, settings.expressionFallbackLabel, previous?.expressionFallbackLabel)
+                val tokMode = when (settings.tokenizerMode) {
                     TokenizerMode.OFF -> "off"
                     TokenizerMode.CL100K -> "cl100k"
                     TokenizerMode.O200K -> "o200k"
                 }
-                preferences[GROUP_CHATS] = JsonInstant.encodeToString(settings.groupChats)
-                preferences[MACRO_GLOBAL_VARIABLES] = JsonInstant.encodeToString(settings.macroGlobalVariables)
-                preferences[MACRO_CHAT_VARIABLES] = JsonInstant.encodeToString(settings.macroChatVariables)
-                preferences[NETWORK_SETTING] = JsonInstant.encodeToString(settings.networkSetting)
+                val prevTokMode = previous?.tokenizerMode?.let {
+                    when (it) {
+                        TokenizerMode.OFF -> "off"
+                        TokenizerMode.CL100K -> "cl100k"
+                        TokenizerMode.O200K -> "o200k"
+                    }
+                }
+                putIfChanged(TOKENIZER_MODE, tokMode, prevTokMode)
+                putEncodedIfChanged(GROUP_CHATS, settings.groupChats, previous?.groupChats) { JsonInstant.encodeToString(it) }
+                putEncodedIfChanged(MACRO_GLOBAL_VARIABLES, settings.macroGlobalVariables, previous?.macroGlobalVariables) { JsonInstant.encodeToString(it) }
+                putEncodedIfChanged(MACRO_CHAT_VARIABLES, settings.macroChatVariables, previous?.macroChatVariables) { JsonInstant.encodeToString(it) }
+                putEncodedIfChanged(NETWORK_SETTING, settings.networkSetting, previous?.networkSetting) { JsonInstant.encodeToString(it) }
             }
         }
     }
+
+    // Must be declared before settingsFlowRaw and init { scope.launch { ... } }
+    // so Dispatchers.Default never observes null stateLock / dirtyLoadedKeys during construction.
+    private val stateLock = Any()
+    private val persistMutex = Mutex()
+    private val dirtyLoadedKeys = java.util.concurrent.ConcurrentHashMap.newKeySet<Preferences.Key<*>>()
+    @Volatile
+    private var lastPersistedSettings: Settings? = null
+    private val persistWriteSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile
+    private var lastFullPersistedSeq: Long = 0L
 
     val settingsFlowRaw = dataStore.data
         .retryWhen { cause, attempt ->
@@ -814,7 +852,11 @@ class SettingsStore internal constructor(
                 searchCommonOptions = decodeObjectOrDefault(preferences[SEARCH_COMMON], SearchCommonOptions()),
                 // 与写盘时同样的收敛规则，保证读出来的下标一定落在 searchServices 范围内。
                 searchServiceSelected = (preferences[SEARCH_SELECTED] ?: 0)
-                    .coerceIn(0, (loadedSearchServices.size - 1).coerceAtLeast(0)),
+                    .coerceIn(0, (loadedSearchServices.size - 1).coerceAtLeast(0))
+                    .also { clamped ->
+                        val raw = preferences[SEARCH_SELECTED]
+                        if (raw != null && raw != clamped) dirtyLoadedKeys.add(SEARCH_SELECTED)
+                    },
                 mcpServers = decodeListResilient<McpServerConfig>(preferences[MCP_SERVERS], "mcpServers"),
                 webDavConfig = decodeObjectOrDefault(preferences[WEBDAV_CONFIG], WebDavConfig()),
                 s3Config = decodeObjectOrDefault(preferences[S3_CONFIG], S3Config()),
@@ -825,7 +867,11 @@ class SettingsStore internal constructor(
                 ),
                 ttsProviders = decodeListResilient<TTSProviderSetting>(preferences[TTS_PROVIDERS], "ttsProviders"),
                 selectedTTSProviderId = parseUuidOrDefault(preferences[SELECTED_TTS_PROVIDER], DEFAULT_SYSTEM_TTS_ID),
-                defaultTTSPlaybackSpeed = preferences[DEFAULT_TTS_PLAYBACK_SPEED]?.coerceIn(0.5f, 2.0f) ?: 1.0f,
+                defaultTTSPlaybackSpeed = (preferences[DEFAULT_TTS_PLAYBACK_SPEED]?.coerceIn(0.5f, 2.0f) ?: 1.0f)
+                    .also { clamped ->
+                        val raw = preferences[DEFAULT_TTS_PLAYBACK_SPEED]
+                        if (raw != null && raw != clamped) dirtyLoadedKeys.add(DEFAULT_TTS_PLAYBACK_SPEED)
+                    },
                 asrProviders = decodeListResilient<ASRProviderSetting>(preferences[ASR_PROVIDERS], "asrProviders"),
                 selectedASRProviderId = parseUuidOrNull(preferences[SELECTED_ASR_PROVIDER]),
                 // 首次安装时 MODE_INJECTIONS 这个 key 还不存在，decodeListResilient(null) 返回空列表。
@@ -998,9 +1044,18 @@ class SettingsStore internal constructor(
                     }
                 }
                 .collect { incoming ->
-                    if (echoGate.accept(incoming)) {
-                        settingsFlow.value = incoming
-                    } else {
+                    val accepted = synchronized(stateLock) {
+                        if (echoGate.accept(incoming)) {
+                            if (settingsFlow.value.init && lastPersistedSettings == null) {
+                                lastPersistedSettings = incoming
+                            }
+                            settingsFlow.value = incoming
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    if (!accepted) {
                         val n = echoGate.droppedCount()
                         if (n <= 3L || n % 20L == 0L) {
                             Log.d(TAG, "[a4] dropped stale DataStore echo #$n (pending local write)")
@@ -1010,10 +1065,27 @@ class SettingsStore internal constructor(
         }
     }
 
-    private val persistMutex = Mutex()
-    private val persistWriteSeq = java.util.concurrent.atomic.AtomicLong(0L)
-    @Volatile
-    private var lastFullPersistedSeq: Long = 0L
+    private suspend fun flushPendingFullPersist(mySeq: Long) {
+        withContext(NonCancellable + Dispatchers.IO) {
+            persistMutex.withLock {
+                if (lastFullPersistedSeq >= mySeq) return@withLock
+                val targetSeq = persistWriteSeq.get()
+                val latest = settingsFlow.value
+                if (!latest.init) {
+                    val force = if (dirtyLoadedKeys.isEmpty()) emptySet() else HashSet(dirtyLoadedKeys)
+                    persistSettings(
+                        dataStore = dataStore,
+                        settings = latest,
+                        previous = lastPersistedSettings,
+                        forceKeys = force,
+                    )
+                    if (force.isNotEmpty()) dirtyLoadedKeys.removeAll(force)
+                    lastPersistedSettings = latest
+                    lastFullPersistedSeq = targetSeq
+                }
+            }
+        }
+    }
 
     suspend fun update(settings: Settings) {
         if (settings.init) {
@@ -1021,94 +1093,79 @@ class SettingsStore internal constructor(
             TavernRuntimeManager.appendLog("warn", "[settings] update rejected: dummy (init=true)")
             return
         }
-        // 注意：这里**不要**调用 normalized()。
-        //
-        // 曾经试过在写回前统一规范化，结果破坏了「未改动的对象保持引用不变」的约定：
-        // normalized() 每次都会 copy() 出新对象（providers/assistants/ttsProviders），
-        // 于是 SettingsStoreTest 的 `objects that an update did not touch keep their identity` 失败。
-        // 上层（Compose 重组、Koin 缓存）依赖未改动对象引用稳定，无谓地换新对象会导致整片重组。
-        //
-        // 规范化仍然存在，但只在两处生效：
-        //   1. 读盘后的兜底（collect 的 catch 分支）
-        //   2. 调用方显式需要时自行 normalized()
-        val previous = settingsFlow.value
-        markLocalWrite(settings)
-        // 必须在 markLocalWrite（更新 settingsFlow.value）之后再递增序号，
-        // 保证 persister 先读 persistWriteSeq 再读 settingsFlow.value 时必然看到 >= targetSeq 的最新值。
-        val mySeq = persistWriteSeq.incrementAndGet()
-        fireSettingsEvents(previous, settings)
-        // 内存状态已经改好，落盘这一步必须跑完。
-        // 否则「用户改完设置立刻退出页面/切走」时 viewModelScope 被取消，
-        // 这次修改只停留在内存里，重启后就丢了（真机 2026-11-15 排查）。
-        withContext(NonCancellable + Dispatchers.IO) {
-            persistMutex.withLock {
-                if (lastFullPersistedSeq >= mySeq) return@withLock
-                val targetSeq = persistWriteSeq.get()
-                val latest = settingsFlow.value
-                if (!latest.init) {
-                    persistSettings(dataStore, latest)
-                    lastFullPersistedSeq = targetSeq
-                }
-            }
+        val normalized = settings.normalized()
+        val previous: Settings
+        val mySeq: Long
+        synchronized(stateLock) {
+            previous = settingsFlow.value
+            markLocalWrite(normalized)
+            // 必须在 markLocalWrite（更新 settingsFlow.value）之后再递增序号，
+            // 保证 persister 先读 persistWriteSeq 再读 settingsFlow.value 时必然看到 >= targetSeq 的最新值。
+            mySeq = persistWriteSeq.incrementAndGet()
         }
+        fireSettingsEvents(previous, normalized)
+        flushPendingFullPersist(mySeq)
     }
 
     /**
-     * 基于**当前已加载**的设置做一次变换后写回。
+     * 基于**当前已加载**的设置做一次原子变换后写回。
      *
-     * ## 为什么这里要 awaitLoaded()
-     *
-     * 旧实现直接取 `settingsFlow.value`。应用刚启动、磁盘还没读完时，这个值是
-     * [Settings.dummy]（`init = true`）。此时调用本方法的后果有两种，都很糟：
-     *   - 走 [update] 的重载后被 `init` 检查拦下 → **用户的修改被静默丢弃**
-     *   - 绕过检查 → 用 dummy 覆盖盘上已有的真实设置 → **数据丢失**
-     * 真机复现（2026-11-15）：启动早期改设置，重启后改动不见了。
-     *
-     * 改为先等首帧加载完成再变换，语义就是「在已存设置之上应用这次修改」。
-     * [awaitLoaded] 依赖 init 块里的 collector，构造后即启动，不会死锁；
-     * 若读取失败，catch 分支会把 init 置为 false，同样能返回。
+     * 尚未加载时先 awaitLoaded()，避免拿 dummy 覆盖盘上数据；
+     * 内存变换在 stateLock 内原子执行并经引用稳定的 [normalized] 规整，杜绝并发丢写。
      */
     suspend fun update(fn: (Settings) -> Settings) {
-        // 已加载时直接用当前值（不额外等一次，保持原有调用时序）；
-        // 尚未加载时才等待，避免拿 dummy 当基底覆盖盘上数据。
-        val base = if (settingsFlow.value.init) awaitLoaded() else settingsFlow.value
-        update(fn(base))
+        if (settingsFlow.value.init) awaitLoaded()
+        val previous: Settings
+        val next: Settings
+        val mySeq: Long
+        synchronized(stateLock) {
+            previous = settingsFlow.value
+            if (previous.init) return
+            next = fn(previous).normalized()
+            markLocalWrite(next)
+            mySeq = persistWriteSeq.incrementAndGet()
+        }
+        fireSettingsEvents(previous, next)
+        flushPendingFullPersist(mySeq)
     }
 
-    /**
-     * CAS 原子更新当前 Settings（基于最新 settingsFlow.value）。
-     *
-     * 与 [update] 的区别：已加载时直接用当前值（保持原有的「读最新、立刻改」语义），
-     * 只有**尚未加载完成**时才等一次，避免拿 dummy 当基底把盘上数据覆盖掉。
-     */
-    suspend fun patch(fn: (Settings) -> Settings) {
-        val base = if (settingsFlow.value.init) awaitLoaded() else settingsFlow.value
-        update(fn(base))
-    }
+    /** 原子更新当前 Settings（与 [update] 共用同一套无丢写原子路径）。 */
+    suspend fun patch(fn: (Settings) -> Settings) = update(fn)
 
     private suspend fun patchKey(
         key: Preferences.Key<String>,
         transform: (Settings) -> Settings,
         encode: (Settings) -> String,
     ): Boolean {
-        val current = settingsFlow.value
-        if (current.init) {
-            Log.w(TAG, "Cannot update dummy settings")
-            TavernRuntimeManager.appendLog("warn", "[settings] patchKey rejected: dummy (init=true) key=${key.name}")
-            return false
+        val current: Settings
+        val next: Settings
+        synchronized(stateLock) {
+            current = settingsFlow.value
+            if (current.init) {
+                Log.w(TAG, "Cannot update dummy settings")
+                TavernRuntimeManager.appendLog("warn", "[settings] patchKey rejected: dummy (init=true) key=${key.name}")
+                return false
+            }
+            next = transform(current).normalized()
+            if (next == current) return false
+            markLocalWrite(next)
+            persistWriteSeq.incrementAndGet()
         }
-        val next = transform(current)
-        if (next == current) return false
-        markLocalWrite(next)
-        persistWriteSeq.incrementAndGet()
         fireSettingsEvents(current, next)
-        // 同 update(): 内存已更新，落盘不能被取消，否则改动会丢。
         withContext(NonCancellable + Dispatchers.IO) {
             persistMutex.withLock {
                 val latest = settingsFlow.value
                 if (!latest.init) {
                     dataStore.edit { preferences ->
                         preferences[key] = encode(latest)
+                    }
+                    val prev = lastPersistedSettings
+                    if (prev != null) {
+                        lastPersistedSettings = when (key) {
+                            DISPLAY_SETTING -> prev.copy(displaySetting = latest.displaySetting)
+                            MESSAGE_STYLE -> prev.copy(messageStyle = latest.messageStyle)
+                            else -> prev
+                        }
                     }
                 }
             }
@@ -1175,9 +1232,7 @@ class SettingsStore internal constructor(
     }
 
     suspend fun updateAssistant(assistantId: Uuid) {
-        dataStore.edit { preferences ->
-            preferences[SELECT_ASSISTANT] = assistantId.toString()
-        }
+        update { it.copy(assistantId = assistantId) }
     }
 
     suspend fun updateAssistantModel(assistantId: Uuid, modelId: Uuid) {

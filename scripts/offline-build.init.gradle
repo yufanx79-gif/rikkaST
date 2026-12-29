@@ -1,0 +1,33 @@
+// Pure local offline Maven init script — ZERO network calls, ZERO third-party mirrors.
+// Generate the local Maven2 tree first with:
+//   python3 scripts/build-local-offline-m2.py /var/tmp/local-m2
+// Optionally override directory via -DlocalM2Dir=/path/to/m2 or env LOCAL_M2_DIR.
+def m2Path = System.getProperty("localM2Dir") ?: System.getenv("LOCAL_M2_DIR") ?: "/var/tmp/local-m2"
+def m2Uri = new File(m2Path).toURI()
+
+def applyLocalOnly = { handler ->
+    handler.clear()
+    handler.maven {
+        name = "PureLocalOfflineCache"
+        url = m2Uri
+    }
+    handler.mavenLocal()
+}
+
+gradle.beforeSettings { settings ->
+    applyLocalOnly(settings.pluginManagement.repositories)
+    applyLocalOnly(settings.dependencyResolutionManagement.repositories)
+}
+gradle.settingsEvaluated { settings ->
+    applyLocalOnly(settings.pluginManagement.repositories)
+    applyLocalOnly(settings.dependencyResolutionManagement.repositories)
+}
+allprojects {
+    tasks.withType(Test).configureEach {
+        def tmp = System.getProperty("java.io.tmpdir")
+        if (tmp) {
+            systemProperty "java.io.tmpdir", tmp
+            systemProperty "org.sqlite.tmpdir", tmp
+        }
+    }
+}
