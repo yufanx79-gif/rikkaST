@@ -118,6 +118,7 @@ internal object TavernChatJsonCache {
             nodeMap[key]?.let { return it to true }
         }
         val built = buildJsonObject {
+            put("id", node.id.toString())
             put("message_id", index)
             put("name", speakerName)
             put("is_user", isUser)

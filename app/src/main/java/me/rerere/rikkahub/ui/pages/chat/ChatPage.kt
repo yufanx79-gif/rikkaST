@@ -29,6 +29,9 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalContentColor
@@ -42,6 +45,7 @@ import androidx.compose.material3.PermanentNavigationDrawer
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -120,6 +124,7 @@ import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.LeftToRightListBullet
 import me.rerere.hugeicons.stroke.Menu03
 import me.rerere.hugeicons.stroke.MessageAdd01
+import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
@@ -204,6 +209,7 @@ fun ChatPage(
 
     // 酒馆运行时：注册当前会话上下文（变量 / MVU / 脚本宿主）
     val chatListState = rememberLazyListState()
+    val chatStreamController = remember { ChatStreamController() }
     val chatScrollMode = setting.displaySetting.chatScrollMode
     val scrollAnchor = remember(id, chatScrollMode) {
         ChatScrollAnchorState(
@@ -213,8 +219,12 @@ fun ChatPage(
     val scrollToBottomRequestId = vm.scrollToBottomRequestId
     LaunchedEffect(scrollToBottomRequestId) {
         if (scrollToBottomRequestId > 0) {
-            val targetIdx = vm.conversation.value.messageNodes.lastIndex.coerceAtLeast(0)
-            chatListState.scrollToBottomAligned(targetIdx)
+            if (setting.displaySetting.enableSingleWebViewChatStream) {
+                chatStreamController.scrollToBottom()
+            } else {
+                val targetIdx = vm.conversation.value.messageNodes.lastIndex.coerceAtLeast(0)
+                chatListState.scrollToBottomAligned(targetIdx)
+            }
         }
     }
     val tavernLatestConversation = rememberUpdatedState(conversation)
@@ -783,12 +793,20 @@ fun ChatPage(
             if (nodeId != null) {
                 val index = conversation.messageNodes.indexOfFirst { it.id == nodeId }
                 if (index >= 0) {
-                    chatListState.scrollToItem(index)
+                    if (setting.displaySetting.enableSingleWebViewChatStream) {
+                        chatStreamController.scrollToIndex(index)
+                    } else {
+                        chatListState.scrollToItem(index)
+                    }
                 }
             } else {
                 // 直接进入已有会话：定位到底部（旧实现用 requestScrollToItem，
                 // 会把最后一条对齐到视口顶部 = 用户看到「一进来就跳到最上面」）。
-                chatListState.scrollToBottomAligned(conversation.messageNodes.lastIndex.coerceAtLeast(0))
+                if (setting.displaySetting.enableSingleWebViewChatStream) {
+                    chatStreamController.scrollToBottom()
+                } else {
+                    chatListState.scrollToBottomAligned(conversation.messageNodes.lastIndex.coerceAtLeast(0))
+                }
             }
             vm.chatListInitialized = true
         }
@@ -866,6 +884,7 @@ fun ChatPage(
                     navController = navController,
                     vm = vm,
                     chatListState = chatListState,
+                    chatStreamController = chatStreamController,
                     scrollAnchor = scrollAnchor,
                     enableWebSearch = enableWebSearch,
                     currentChatModel = currentChatModel,
@@ -901,6 +920,7 @@ fun ChatPage(
                     navController = navController,
                     vm = vm,
                     chatListState = chatListState,
+                    chatStreamController = chatStreamController,
                     scrollAnchor = scrollAnchor,
                     enableWebSearch = enableWebSearch,
                     currentChatModel = currentChatModel,
@@ -927,6 +947,7 @@ private fun ChatPageContent(
     navController: Navigator,
     vm: ChatVM,
     chatListState: LazyListState,
+    chatStreamController: ChatStreamController,
     scrollAnchor: ChatScrollAnchorState,
     enableWebSearch: Boolean,
     currentChatModel: Model?,
@@ -1237,8 +1258,12 @@ private fun ChatPageContent(
         // 这同时修掉一个隐性浪费：绝大多数用户不开磨砂，却一直在付这份纹理代价。
         val isMemoryCritical = rememberIsMemoryCritical(enabled = setting.displaySetting.enableBlurEffect)
         val blurEffectOn = ChatBlurPolicy.shouldAttachDualHazeSources(setting.displaySetting.enableBlurEffect, isMemoryCritical)
-        val listScrolledUnderTopBar by remember(chatListState) {
-            derivedStateOf { chatListState.canScrollBackward }
+        val streamCanScrollBack by chatStreamController.canScrollBackward.collectAsStateWithLifecycle()
+        val listScrolledUnderTopBar by remember(chatListState, setting.displaySetting.enableSingleWebViewChatStream, streamCanScrollBack) {
+            derivedStateOf {
+                if (setting.displaySetting.enableSingleWebViewChatStream) streamCanScrollBack
+                else chatListState.canScrollBackward
+            }
         }
         AssistantBackground(
             setting = setting,
@@ -1261,6 +1286,22 @@ private fun ChatPageContent(
                     },
                     onClickMenu = {
                         previewMode = !previewMode
+                    },
+                    onToggleSingleWebView = { enabled ->
+                        vm.updateSettings { s ->
+                            s.copy(
+                                displaySetting = s.displaySetting.copy(
+                                    enableSingleWebViewChatStream = enabled,
+                                ),
+                            )
+                        }
+                        toaster.show(
+                            if (enabled) "已切换为单 WebView 完整聊天流模式" else "已切回原生 Compose 聊天模式",
+                            type = ToastType.Success,
+                        )
+                    },
+                    onOpenLogs = {
+                        navController.navigate(Screen.Log)
                     },
                     onUpdateTitle = {
                         vm.updateTitle(it)
@@ -1950,7 +1991,11 @@ private fun ChatPageContent(
                 onJumpToMessage = { index ->
                     previewMode = false
                     scope.launch {
-                        chatListState.requestScrollToItem(index)
+                        if (setting.displaySetting.enableSingleWebViewChatStream) {
+                            chatStreamController.scrollToIndex(index)
+                        } else {
+                            chatListState.requestScrollToItem(index)
+                        }
                     }
                 },
                 onToolApproval = { toolCallId, approved, reason ->
@@ -1969,6 +2014,7 @@ private fun ChatPageContent(
                     vm.updateConversation(conversation.copy(customSystemPrompt = newPrompt))
                     vm.saveConversationAsync()
                 },
+                chatStreamController = chatStreamController,
 
             )
 
@@ -2097,10 +2143,13 @@ private fun TopBar(
     previewMode: Boolean,
     onNewChat: () -> Unit,
     onClickMenu: () -> Unit,
+    onToggleSingleWebView: (Boolean) -> Unit,
+    onOpenLogs: () -> Unit,
     onUpdateTitle: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     val toaster = LocalToaster.current
+    var showOverflow by remember { mutableStateOf(false) }
     val titleState = useEditState<String> {
         onUpdateTitle(it)
     }
@@ -2174,6 +2223,50 @@ private fun TopBar(
                 }
                 IconButton(onClick = onNewChat) {
                     Icon(HugeIcons.MessageAdd01, contentDescription = null)
+                }
+                Box {
+                    IconButton(onClick = { showOverflow = true }) {
+                        Icon(HugeIcons.MoreVertical, contentDescription = "更多选项")
+                    }
+                    DropdownMenu(
+                        expanded = showOverflow,
+                        onDismissRequest = { showOverflow = false },
+                    ) {
+                        val singleWebViewOn = settings.displaySetting.enableSingleWebViewChatStream
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text("单 WebView 完整聊天流")
+                                    Text(
+                                        if (singleWebViewOn) "当前：路线 ③ 已开启" else "当前：原生 Compose 模式",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            },
+                            trailingIcon = {
+                                Switch(
+                                    checked = singleWebViewOn,
+                                    onCheckedChange = {
+                                        showOverflow = false
+                                        onToggleSingleWebView(it)
+                                    },
+                                )
+                            },
+                            onClick = {
+                                showOverflow = false
+                                onToggleSingleWebView(!singleWebViewOn)
+                            },
+                        )
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("诊断与运行日志") },
+                            onClick = {
+                                showOverflow = false
+                                onOpenLogs()
+                            },
+                        )
+                    }
                 }
             }
         },

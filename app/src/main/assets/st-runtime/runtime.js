@@ -8697,12 +8697,40 @@ function installPanelMode() {
             report();
         }, ms);
     };
+    let heightTransitionDisabled = false;
+    window.__rikkaSetHeightTransitionDisabled = (enabled) => {
+        heightTransitionDisabled = !!enabled;
+    };
+    const snapHeightTransition = (target, prop) => {
+        try {
+            if (!target || typeof target.getAnimations !== 'function') return false;
+            let snapped = false;
+            for (const anim of target.getAnimations()) {
+                const tp = anim && anim.transitionProperty ? String(anim.transitionProperty).toLowerCase() : '';
+                if (HEIGHT_TRANSITION_PROPS.test(tp) || (prop && tp === prop.toLowerCase())) {
+                    if (typeof anim.finish === 'function') {
+                        anim.finish();
+                        snapped = true;
+                    }
+                }
+            }
+            return snapped;
+        } catch (_e) { return false; }
+    };
     document.addEventListener('transitionrun', (ev) => {
         try {
             const target = ev && ev.target;
             const prop = ev && ev.propertyName ? String(ev.propertyName) : '';
             if (!target || !HEIGHT_TRANSITION_PROPS.test(prop)) return;
             if (root && !root.contains(target) && target !== root) return;
+            if (heightTransitionDisabled) {
+                const snapped = snapHeightTransition(target, prop);
+                if (snapped) {
+                    activeHeightTransitions.delete(target);
+                    requestAnimationFrame(() => report(false));
+                    return;
+                }
+            }
             activeHeightTransitions.add(target);
             // 展开时一次性预先扩展到目标终值，动画在稳定视口内完成（0 逐帧 resize / 0 透明闪帧）
             const predicted = predictTransitionTargetHeight(target, prop);
@@ -9584,13 +9612,19 @@ function installUniversalFloatingAndTtsBridge() {
 (async function boot() {
     try { emitToHost('runtime_imported', { mode: window.__RIKKA_PANEL_MODE__ ? 'panel' : (window.__RIKKA_EXT_SETTINGS_MODE__ ? 'ext-settings' : 'host') }); } catch (_e) { /* noop */ }
     // [v246] 合并官方 Tavern Helper API（补齐音频/角色卡/人设/预设 CRUD/脚本树/文件等 77 个）。
-    // 放在 boot 最前：后续所有装配（裸全局注入、脚本 iframe）都要看到完整 API 面。
-    // await 是必要的：脚本可能在首次渲染后立刻调用 playAudio / getPersona 之类，
-    // 异步合并未完成会命中 undefined。
-    try {
-        const added = await mergeTavernHelperApi();
-        console.log(`${LOG_PREFIX} Tavern Helper merged, +${added} APIs, total=${Object.keys(window.TavernHelper || {}).length}`);
-    } catch (_e) { /* 合并失败不影响主流程 */ }
+    // ext-settings 模式下先并发启动并在首屏设置 UI 挂载后再 await，避免 814KB 包阻塞设置页首屏；
+    // host 与 panel 模式仍保持在 boot 最前 await，确保脚本/卡片首次渲染立即可用完整 API。
+    const thMergePromise = (!window.__RIKKA_EXT_SETTINGS_MODE__)
+        ? null
+        : mergeTavernHelperApi()
+            .then((added) => console.log(`${LOG_PREFIX} [ext-settings] Tavern Helper merged async, +${added} APIs`))
+            .catch(() => {});
+    if (!window.__RIKKA_EXT_SETTINGS_MODE__) {
+        try {
+            const added = await mergeTavernHelperApi();
+            console.log(`${LOG_PREFIX} Tavern Helper merged, +${added} APIs, total=${Object.keys(window.TavernHelper || {}).length}`);
+        } catch (_e) { /* 合并失败不影响主流程 */ }
+    }
     // [10-19-21 深度适配] 扩展设置页模式：
     // 1. 杜绝二次进入白屏（退出时主动关闭全部 IndexedDB 连接并调用扩展 disable 钩子）；
     // 2. 杜绝预插重复 DOM 导致事件绑定失效；
@@ -10598,6 +10632,9 @@ function installUniversalFloatingAndTtsBridge() {
             try { window.dispatchEvent(new Event('rikka-st-refresh')); } catch (_eRf) { /* noop */ }
             await ensureExtensionSettingsUiMounted(extFolder);
             normalizeExtensionSettingsDom();
+            if (thMergePromise) {
+                try { await thMergePromise; } catch (_eTh) {}
+            }
             await loadThirdPartyExtensions(false);
             rebindHostTavernHelperShims();
             // 发射 ST 标准就绪事件链，驱动 JS-Slash-Runner / ST-Prompt-Template / st-memory-enhancement / LittleWhiteBox 挂载设置面板

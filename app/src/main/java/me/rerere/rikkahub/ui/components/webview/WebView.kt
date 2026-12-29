@@ -49,6 +49,8 @@ internal class MyWebChromeClient(private val state: WebViewState) : WebChromeCli
 }
 
 internal class MyWebViewClient(private val state: WebViewState) : WebViewClient() {
+    private var pageStartMs: Long = 0L
+
     override fun shouldOverrideUrlLoading(
         view: WebView,
         request: WebResourceRequest
@@ -71,17 +73,31 @@ internal class MyWebViewClient(private val state: WebViewState) : WebViewClient(
 
     override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
         super.onPageStarted(view, url, favicon)
+        pageStartMs = android.os.SystemClock.uptimeMillis()
         state.isLoading = true
         state.currentUrl = url // Update current URL
+        me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager.recordWebViewBootStage(
+            hostType = "external-webview",
+            hostId = "preview",
+            stage = "page_started",
+            detail = url.orEmpty().take(120),
+        )
     }
 
     override fun onPageFinished(view: WebView?, url: String?) {
         super.onPageFinished(view, url)
+        val elapsedMs = if (pageStartMs > 0L) android.os.SystemClock.uptimeMillis() - pageStartMs else -1L
         state.isLoading = false
         state.loadingProgress = 0f // Reset progress when finished
         state.pageTitle = view?.title // Update title
         state.canGoBack = view?.canGoBack() == true
         state.canGoForward = view?.canGoForward() == true
+        me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager.recordWebViewBootStage(
+            hostType = "external-webview",
+            hostId = "preview",
+            stage = "page_finished",
+            detail = "elapsed=${elapsedMs}ms url=${url.orEmpty().take(120)}",
+        )
     }
 }
 

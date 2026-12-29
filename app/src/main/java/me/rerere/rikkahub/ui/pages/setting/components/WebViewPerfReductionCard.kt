@@ -90,6 +90,57 @@ fun WebViewPerfReductionCard(
         title = { Text("WebView 渲染与性能降低设置") },
     ) {
         item(
+            headlineContent = { Text("单 WebView 完整聊天流模式（路线 ③）") },
+            supportingContent = {
+                Text("整条对话流在单一 WebView 内渲染，彻底消除 Compose×WebView 跨层合成闪烁；顶栏右上角 ⋯ 菜单也可一键切换。")
+            },
+            trailingContent = {
+                Switch(
+                    checked = displaySetting.enableSingleWebViewChatStream,
+                    onCheckedChange = { enabled ->
+                        onUpdateDisplaySetting(
+                            displaySetting.copy(enableSingleWebViewChatStream = enabled)
+                        )
+                    },
+                )
+            },
+        )
+
+        item(
+            headlineContent = { Text("通用防闪烁安全模式（路线 ①）") },
+            supportingContent = {
+                Text("含 WebView 面板的聊天自动避开全屏离屏遮罩与列表级模糊录制，并瞬时完成高度类 CSS 展开/折叠过渡（默认开启）。")
+            },
+            trailingContent = {
+                Switch(
+                    checked = displaySetting.enableWebViewAntiFlickerSafeMode,
+                    onCheckedChange = { enabled ->
+                        onUpdateDisplaySetting(
+                            displaySetting.copy(enableWebViewAntiFlickerSafeMode = enabled)
+                        )
+                    },
+                )
+            },
+        )
+
+        item(
+            headlineContent = { Text("快照优先 · 单活 WebView（路线 ②）") },
+            supportingContent = {
+                Text("所有已渲染静止的面板以高清快照显示（零并发 WebView），点击原地唤醒并回放点击；输入框/音视频播放中受保护不淘汰（手动覆盖上限＞0 时以手动为准）。")
+            },
+            trailingContent = {
+                Switch(
+                    checked = displaySetting.enableSnapshotFirstSingleWebView,
+                    onCheckedChange = { enabled ->
+                        onUpdateDisplaySetting(
+                            displaySetting.copy(enableSnapshotFirstSingleWebView = enabled)
+                        )
+                    },
+                )
+            },
+        )
+
+        item(
             headlineContent = { Text("性能降低开关") },
             supportingContent = {
                 Text("基础安全预算（首屏懒加载、活跃 WebView 数量上限、离屏暂停、快照内存上限）始终生效；这里选择历史楼层的额外降载方案。")

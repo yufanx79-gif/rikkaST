@@ -390,8 +390,8 @@ fun SettingPage(vm: SettingVM = koinViewModel()) {
                     item(
                         onClick = { navController.navigate(Screen.Log) },
                         leadingContent = { CardGroupIcon(HugeIcons.Bookshelf01, containerColor = containerColor, contentColor = contentColor) },
-                        supportingContent = { Text(stringResource(R.string.setting_page_request_logs_desc)) },
-                        headlineContent = { Text(stringResource(R.string.setting_page_request_logs)) },
+                        supportingContent = { Text("查看 tavern-runtime.log、WebView 加载耗时、HTTP 请求与崩溃日志") },
+                        headlineContent = { Text("诊断与运行日志") },
                     )
                     item(
                         onClick = { navController.navigate(Screen.SettingDonate) },

@@ -113,7 +113,7 @@ fun DebugPage(vm: DebugVM = koinViewModel()) {
                 when (DebugTab.entries[page]) {
                     DebugTab.MAIN -> MainPage(vm)
                     DebugTab.COLORS -> ColorsPage()
-                    DebugTab.LOGGING -> Box {}
+                    DebugTab.LOGGING -> me.rerere.rikkahub.ui.pages.log.LogPage()
                     DebugTab.RECOVERY -> RecoveryPage(vm)
                 }
             }

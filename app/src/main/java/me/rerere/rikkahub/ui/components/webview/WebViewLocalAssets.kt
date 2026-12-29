@@ -19,10 +19,24 @@ const val WEB_VIEW_ASSET_URL = "$WEB_VIEW_BASE_URL/assets"
 
 private const val ASSET_HOST = "rikkahub.local"
 private const val ASSET_PATH_PREFIX = "/assets/"
+private val OFFLINE_FONT_HOSTS = setOf(
+    "fonts.googleapis.com",
+    "fonts.gstatic.com",
+    "use.fontawesome.com",
+    "kit.fontawesome.com",
+    "ka-f.fontawesome.com",
+    "at.alicdn.com",
+)
 
 internal object WebViewLocalAssets {
     fun intercept(context: Context, uri: Uri): WebResourceResponse? {
-        if (!uri.host.equals(ASSET_HOST, ignoreCase = true)) return null
+        val host = uri.host?.lowercase().orEmpty()
+        if (host in OFFLINE_FONT_HOSTS) {
+            val isCss = host == "fonts.googleapis.com" || uri.path?.endsWith(".css", ignoreCase = true) == true
+            val mime = if (isCss) "text/css" else "application/octet-stream"
+            return WebResourceResponse(mime, if (isCss) "UTF-8" else null, java.io.ByteArrayInputStream(ByteArray(0)))
+        }
+        if (host != ASSET_HOST) return null
         val path = uri.path ?: return null
         if (!path.startsWith(ASSET_PATH_PREFIX)) return null
 

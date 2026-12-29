@@ -65,6 +65,28 @@ internal object ChatBlurPolicy {
     ): Boolean = true
 
     /**
+     * 路线 ①：当列表包含 WebView HTML 面板且开启防闪烁安全模式时，
+     * 避免将含 WebView 的整个 LazyColumn 作为 hazeSource(zIndex=1f) 录制到离屏 GraphicsLayer，
+     * 以消除与 Chromium 瓦片池的 GPU 争抢及 Haze 滚动降采样闪烁（背景层 zIndex=0f 仍保留给输入栏采样）。
+     */
+    fun shouldAttachListHazeSource(
+        enableBlurEffect: Boolean,
+        isMemoryCritical: Boolean = false,
+        hasWebViewPanels: Boolean = false,
+        antiFlickerSafeMode: Boolean = true,
+    ): Boolean = shouldAttachDualHazeSources(enableBlurEffect, isMemoryCritical) &&
+        !(antiFlickerSafeMode && hasWebViewPanels)
+
+    /**
+     * 路线 ①：自定义背景图/渐变背景下，若列表包含 WebView 面板且开启防闪烁安全模式，
+     * 不再对整个 LazyColumn 套 CompositingStrategy.Offscreen + BlendMode.DstIn，杜绝每帧全屏离屏 FBO 与 WebView 闪烁。
+     */
+    fun shouldAllowOffscreenFadingEdge(
+        hasWebViewPanels: Boolean = false,
+        antiFlickerSafeMode: Boolean = true,
+    ): Boolean = !(antiFlickerSafeMode && hasWebViewPanels)
+
+    /**
      * 对齐上游 rikkahub：开启模糊且未处于临界低内存时，容器底色恒为透明（0.0f），
      * 完全交由 Haze 2.1.0 BLUR / GLASS 负责铺底与着色；临界低内存时降级为 0.86f 半透明兜底。
      */

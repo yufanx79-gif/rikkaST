@@ -60,6 +60,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -154,6 +155,7 @@ fun ChatList(
     onToggleFavorite: ((MessageNode) -> Unit)? = null,
     onConversationSystemPromptChange: ((String?) -> Unit)? = null,
     scrollAnchor: ChatScrollAnchorState? = null,
+    chatStreamController: ChatStreamController? = null,
 ) {
     AnimatedContent(
         targetState = previewMode,
@@ -171,6 +173,31 @@ fun ChatList(
                 isMemoryCritical = isMemoryCritical,
                 onJumpToMessage = onJumpToMessage,
                 animatedVisibilityScope = this@AnimatedContent,
+            )
+        } else if (settings.displaySetting.enableSingleWebViewChatStream) {
+            val activeController = chatStreamController ?: remember { ChatStreamController() }
+            SingleWebViewChatStream(
+                innerPadding = innerPadding,
+                conversation = conversation,
+                loading = loading,
+                processingStatus = processingStatus,
+                settings = settings,
+                controller = activeController,
+                errors = errors,
+                onDismissError = onDismissError,
+                onRegenerate = onRegenerate,
+                onEdit = onEdit,
+                onForkMessage = onForkMessage,
+                onCreateCheckpointMessage = onCreateCheckpointMessage,
+                onDelete = onDelete,
+                onDeleteSwipe = onDeleteSwipe,
+                onUpdateMessage = onUpdateMessage,
+                onToggleHidden = onToggleHidden,
+                onClickSuggestion = onClickSuggestion,
+                onTranslate = onTranslate,
+                onClearTranslation = onClearTranslation,
+                onToolApproval = onToolApproval,
+                onToggleFavorite = onToggleFavorite,
             )
         } else {
             ChatListNormal(
@@ -214,6 +241,7 @@ fun ChatList(
 internal fun Modifier.topFadingEdge(
     height: Dp,
     solidBackgroundColor: Color? = null,
+    allowOffscreenMask: Boolean = true,
 ): Modifier = if (solidBackgroundColor != null) {
     this.drawWithCache {
         val fadeHeight = height.toPx()
@@ -229,6 +257,9 @@ internal fun Modifier.topFadingEdge(
             drawRect(scrim, size = Size(size.width, fadeHeight))
         }
     }
+} else if (!allowOffscreenMask) {
+    // 路线 ①：自定义背景 + 含 WebView 面板的防闪烁安全模式下，跳过全屏 Offscreen FBO + DstIn。
+    this
 } else {
     this
         .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
@@ -517,6 +548,27 @@ private fun ChatListNormal(
             )
         }
 
+        val activePanelKeys by me.rerere.rikkahub.ui.components.message.ActivePanelWebViewPool.activeKeysFlow.collectAsState()
+        val hasWebViewPanels = activePanelKeys.isNotEmpty() || remember(conversation.messageNodes) {
+            conversation.messageNodes.any { node ->
+                node.currentMessage.parts.any { p ->
+                    p is me.rerere.ai.ui.UIMessagePart.Text &&
+                        me.rerere.rikkahub.ui.components.message.shouldRenderAsHtmlPanel(p.text)
+                }
+            }
+        }
+        val antiFlickerSafeMode = settings.displaySetting.enableWebViewAntiFlickerSafeMode
+        val allowOffscreenFade = ChatBlurPolicy.shouldAllowOffscreenFadingEdge(
+            hasWebViewPanels = hasWebViewPanels,
+            antiFlickerSafeMode = antiFlickerSafeMode,
+        )
+        val attachListHaze = hazeState != null && ChatBlurPolicy.shouldAttachListHazeSource(
+            enableBlurEffect = settings.displaySetting.enableBlurEffect,
+            isMemoryCritical = isMemoryCritical,
+            hasWebViewPanels = hasWebViewPanels,
+            antiFlickerSafeMode = antiFlickerSafeMode,
+        )
+
         ChatFontProvider(displaySetting = settings.displaySetting) {
             LazyColumn(
                 state = state,
@@ -532,9 +584,10 @@ private fun ChatListNormal(
                     .topFadingEdge(
                         height = innerPadding.calculateTopPadding() + 24.dp,
                         solidBackgroundColor = if (hasCustomBackground) null else backgroundColor,
+                        allowOffscreenMask = allowOffscreenFade,
                     )
                     .then(
-                        if (hazeState != null && ChatBlurPolicy.shouldAttachDualHazeSources(settings.displaySetting.enableBlurEffect, isMemoryCritical)) {
+                        if (attachListHaze && hazeState != null) {
                             Modifier.hazeSource(state = hazeState, zIndex = 1f)
                         } else {
                             Modifier

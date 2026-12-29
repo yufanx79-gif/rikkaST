@@ -1778,7 +1778,16 @@ object TavernRuntimeManager {
     fun handleJsLifecycleEvent(name: String, payloadJson: String = "{}") {
         when (name) {
             "runtime_imported" -> {
-                recordWebViewBootStage("host-runtime", "main", "runtime_imported", payloadJson)
+                val mode = runCatching {
+                    (Json.parseToJsonElement(payloadJson) as? JsonObject)
+                        ?.get("mode")?.jsonPrimitive?.contentOrNull
+                }.getOrNull()?.ifBlank { "host" } ?: "host"
+                val (hostType, hostId) = when (mode) {
+                    "panel" -> "panel" to "aux"
+                    "ext-settings" -> "ext-settings" to "aux"
+                    else -> "host-runtime" to "main"
+                }
+                recordWebViewBootStage(hostType, hostId, "runtime_imported", payloadJson)
             }
             "script_ready" -> {
                 recordWebViewBootStage("host-runtime", "main", "script_ready", payloadJson)
@@ -2287,7 +2296,16 @@ object TavernRuntimeManager {
             if (assetPath.endsWith("index.html") && indexFirstByteAtMs == 0L) {
                 indexFirstByteAtMs = System.currentTimeMillis()
             }
-            val length = runCatching { ctx.assets.openFd(assetPath).use { it.length } }.getOrNull()
+            val lowerPath = assetPath.lowercase()
+            val skipFd = lowerPath.endsWith(".js") || lowerPath.endsWith(".mjs") ||
+                lowerPath.endsWith(".css") || lowerPath.endsWith(".html") ||
+                lowerPath.endsWith(".json") || lowerPath.endsWith(".svg") ||
+                lowerPath.endsWith(".txt") || lowerPath.endsWith(".md")
+            val length = if (skipFd) {
+                null
+            } else {
+                runCatching { ctx.assets.openFd(assetPath).use { it.length } }.getOrNull()
+            }
             val stream = ctx.assets.open(assetPath)
             WebResourceResponse(
                 mimeOf(assetPath),
@@ -2895,9 +2913,16 @@ object TavernRuntimeManager {
         broadcast("window.__rikkaReloadTavernScripts && window.__rikkaReloadTavernScripts();")
     }
 
+    @Volatile
+    private var cachedAllThirdPartyExtJson: String? = null
+    @Volatile
+    private var cachedAllThirdPartyExtAtMs: Long = 0L
+
     /** 重新扫描并通知主运行时与辅助 WebView 重载第三方扩展。 */
     fun reloadThirdPartyExtensions() {
         stPromptTemplateLoaded = false
+        cachedAllThirdPartyExtJson = null
+        cachedAllThirdPartyExtAtMs = 0L
         broadcast("window.__rikkaReloadThirdPartyExtensions && window.__rikkaReloadThirdPartyExtensions();")
         fireEvent(EVENT_SETTINGS_UPDATED, "{}")
     }
@@ -4798,10 +4823,18 @@ object TavernRuntimeManager {
         @JavascriptInterface
         fun getAllThirdPartyExtensionsJson(): String {
             val ctx = appContext ?: return getThirdPartyExtensionsJson()
+            val now = System.currentTimeMillis()
+            val cached = cachedAllThirdPartyExtJson
+            if (cached != null && now - cachedAllThirdPartyExtAtMs in 0L..2000L) {
+                return cached
+            }
             return runCatching {
                 val list = me.rerere.rikkahub.data.st.extensions.listExtensions(ctx)
-                me.rerere.rikkahub.data.st.extensions.buildRuntimeExtensionsJson(list, emptySet())
-            }.getOrDefault(getThirdPartyExtensionsJson())
+                val built = me.rerere.rikkahub.data.st.extensions.buildRuntimeExtensionsJson(list, emptySet())
+                cachedAllThirdPartyExtJson = built
+                cachedAllThirdPartyExtAtMs = now
+                built
+            }.getOrDefault(cached ?: getThirdPartyExtensionsJson())
         }
 
         /** 第三方扩展设置（extension_settings 非 variables 部分）。 */

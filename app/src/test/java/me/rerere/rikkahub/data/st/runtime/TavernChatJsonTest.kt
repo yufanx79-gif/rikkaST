@@ -64,6 +64,7 @@ class TavernChatJsonTest {
         assertEquals(2, arr.size)
 
         val first = arr[0].jsonObject
+        assertEquals(c.messageNodes[0].id.toString(), first["id"]!!.jsonPrimitive.content)
         assertEquals("assistant", first["name"]!!.jsonPrimitive.content)
         assertFalse(first["is_user"]!!.jsonPrimitive.boolean)
         assertEquals(2, first["swipe_id"]!!.jsonPrimitive.int)

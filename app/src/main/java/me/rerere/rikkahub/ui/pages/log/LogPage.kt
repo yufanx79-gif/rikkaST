@@ -63,25 +63,43 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Tab
+import androidx.compose.runtime.mutableIntStateOf
+import java.io.File
+
 @Composable
 fun LogPage() {
+    var selectedTab by remember { mutableIntStateOf(0) }
     var logs by remember { mutableStateOf(Logging.getRecentLogs()) }
     var requestLoggingEnabled by remember { mutableStateOf(Logging.isRequestLoggingEnabled()) }
+    var refreshToken by remember { mutableIntStateOf(0) }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior()
 
     Scaffold(
         topBar = {
             LargeFlexibleTopAppBar(
-                title = { Text("Logs") },
+                title = { Text("诊断与运行日志") },
                 navigationIcon = { BackButton() },
                 actions = {
+                    TextButton(onClick = {
+                        logs = Logging.getRecentLogs()
+                        refreshToken++
+                    }) { Text("刷新") }
                     IconButton(
                         onClick = {
                             Logging.clear()
                             logs = Logging.getRecentLogs()
+                            refreshToken++
                         }
                     ) {
-                        Icon(HugeIcons.Delete01, null)
+                        Icon(HugeIcons.Delete01, contentDescription = "清空 HTTP 日志")
                     }
                 },
                 scrollBehavior = scrollBehavior,
@@ -91,17 +109,224 @@ fun LogPage() {
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
         containerColor = CustomColors.topBarColors.containerColor,
     ) { contentPadding ->
-        UnifiedLogList(
-            logs = logs,
-            requestLoggingEnabled = requestLoggingEnabled,
-            onRequestLoggingChange = {
-                requestLoggingEnabled = it
-                Logging.setRequestLoggingEnabled(it)
-            },
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(contentPadding)
+                .padding(contentPadding),
+        ) {
+            PrimaryTabRow(selectedTabIndex = selectedTab) {
+                Tab(selected = selectedTab == 0, onClick = { selectedTab = 0 }, text = { Text("运行日志") })
+                Tab(selected = selectedTab == 1, onClick = { selectedTab = 1 }, text = { Text("加载耗时") })
+                Tab(selected = selectedTab == 2, onClick = { selectedTab = 2 }, text = { Text("请求与异常") })
+            }
+            when (selectedTab) {
+                0 -> RuntimeLogTab(refreshToken = refreshToken, modifier = Modifier.fillMaxSize())
+                1 -> BootTimelineTab(refreshToken = refreshToken, modifier = Modifier.fillMaxSize())
+                else -> UnifiedLogList(
+                    logs = logs,
+                    requestLoggingEnabled = requestLoggingEnabled,
+                    onRequestLoggingChange = {
+                        requestLoggingEnabled = it
+                        Logging.setRequestLoggingEnabled(it)
+                    },
+                    refreshToken = refreshToken,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuntimeLogTab(refreshToken: Int, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboard.current
+    val scope = rememberCoroutineScope()
+    var status by remember {
+        mutableStateOf(
+            TavernRuntimeManager.RuntimeLogStatus(
+                file = null,
+                path = "加载中…",
+                sizeBytes = 0L,
+                usedFallback = false,
+                error = null,
+            )
         )
+    }
+    var rawLines by remember { mutableStateOf<List<String>>(emptyList()) }
+    var search by remember { mutableStateOf("") }
+    var levelFilter by remember { mutableStateOf("ALL") }
+
+    suspend fun reload() {
+        val loaded = withContext(Dispatchers.IO) {
+            TavernRuntimeManager.flushLogsSync()
+            val st = TavernRuntimeManager.getRuntimeLogStatus(context)
+            val lines = st.file?.takeIf { it.isFile }?.let { f ->
+                runCatching { f.readText(Charsets.UTF_8).takeLast(120_000).lines().filter { it.isNotBlank() } }.getOrDefault(emptyList())
+            } ?: emptyList()
+            st to lines
+        }
+        status = loaded.first
+        rawLines = loaded.second.asReversed()
+    }
+
+    LaunchedEffect(context, refreshToken) { reload() }
+
+    val filtered = remember(rawLines, search, levelFilter) {
+        val q = search.trim()
+        rawLines.filter { line ->
+            val levelOk = when (levelFilter) {
+                "ERROR" -> line.contains("[error]", ignoreCase = true) || line.contains("ERROR")
+                "WARN" -> line.contains("[warn]", ignoreCase = true) || line.contains("WARN")
+                "PERF" -> line.contains("[perf]") || line.contains("[webview-boot]") || line.contains("[ext-settings]") || line.contains("[route3]")
+                "PANEL" -> line.contains("[panel")
+                else -> true
+            }
+            levelOk && (q.isEmpty() || line.contains(q, ignoreCase = true))
+        }
+    }
+
+    LazyColumn(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(16.dp),
+    ) {
+        item {
+            TavernRuntimeLogCard(
+                status = status,
+                onRefresh = { scope.launch { reload() } },
+                onClear = {
+                    scope.launch {
+                        withContext(Dispatchers.IO) {
+                            status.file?.takeIf { it.isFile }?.writeText("", Charsets.UTF_8)
+                        }
+                        reload()
+                    }
+                },
+                onCopyFiltered = {
+                    scope.launch {
+                        val txt = filtered.asReversed().joinToString("\n").takeLast(64_000)
+                        if (txt.isNotEmpty()) {
+                            runCatching {
+                                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("tavern-runtime.log", txt)))
+                                Toast.makeText(context, "已复制筛选后日志（${filtered.size} 行）", Toast.LENGTH_SHORT).show()
+                            }.onFailure {
+                                Toast.makeText(context, "复制失败，请使用分享/导出", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                },
+            )
+        }
+        item {
+            OutlinedTextField(
+                value = search,
+                onValueChange = { search = it },
+                placeholder = { Text("搜索关键词（如 [panel] / [ext-settings] / error）") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        item {
+            val chips = listOf("ALL" to "全部", "ERROR" to "错误", "WARN" to "警告", "PERF" to "耗时/路线③", "PANEL" to "面板")
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(chips) { (key, label) ->
+                    FilterChip(
+                        selected = levelFilter == key,
+                        onClick = { levelFilter = key },
+                        label = { Text(label) },
+                    )
+                }
+            }
+        }
+        if (filtered.isEmpty()) {
+            item {
+                Text(
+                    text = "暂无匹配日志",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(12.dp),
+                )
+            }
+        } else {
+            items(filtered.take(400)) { line ->
+                val color = when {
+                    line.contains("[error]", ignoreCase = true) -> MaterialTheme.colorScheme.error
+                    line.contains("[warn]", ignoreCase = true) -> MaterialTheme.colorScheme.tertiary
+                    line.contains("[webview-boot]") || line.contains("[perf]") -> MaterialTheme.colorScheme.primary
+                    else -> MaterialTheme.colorScheme.onSurface
+                }
+                SelectionContainer {
+                    Text(
+                        text = line,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetbrainsMono,
+                        color = color,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BootTimelineTab(refreshToken: Int, modifier: Modifier = Modifier) {
+    val records = remember(refreshToken) { TavernRuntimeManager.bootTimeline() }
+    val grouped = remember(records) {
+        records.groupBy { "${it.hostType}:${it.hostId}" }.entries.toList().asReversed()
+    }
+    val fmt = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault()) }
+
+    LazyColumn(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = PaddingValues(16.dp),
+    ) {
+        if (grouped.isEmpty()) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth(), colors = CustomColors.cardColorsOnSurfaceContainer) {
+                    Text(
+                        text = "暂无 WebView 启动耗时记录；打开聊天页、面板、扩展设置或外部网页预览后点右上角「刷新」。",
+                        style = MaterialTheme.typography.bodySmall,
+                        modifier = Modifier.padding(16.dp),
+                    )
+                }
+            }
+        } else {
+            items(grouped, key = { it.key }) { (groupKey, items) ->
+                val sorted = items.sortedBy { it.seq }
+                val firstTs = sorted.firstOrNull()?.timestampMs ?: 0L
+                val totalMs = ((sorted.lastOrNull()?.timestampMs ?: firstTs) - firstTs).coerceAtLeast(0L)
+                Card(modifier = Modifier.fillMaxWidth(), colors = CustomColors.cardColorsOnSurfaceContainer) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(groupKey, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                            Text("总跨度 ${totalMs}ms", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                        }
+                        HorizontalDivider()
+                        var prevTs = firstTs
+                        sorted.forEach { rec ->
+                            val delta = (rec.timestampMs - prevTs).coerceAtLeast(0L)
+                            prevTs = rec.timestampMs
+                            SelectionContainer {
+                                Text(
+                                    text = "${fmt.format(Date(rec.timestampMs))} (+${delta}ms) [${rec.stage}] ${rec.detail}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetbrainsMono,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -110,12 +335,22 @@ private fun UnifiedLogList(
     logs: List<LogEntry>,
     requestLoggingEnabled: Boolean,
     onRequestLoggingChange: (Boolean) -> Unit,
+    refreshToken: Int,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
     var selectedLog by remember { mutableStateOf<LogEntry.RequestLog?>(null) }
     val sheetState = rememberBottomSheetState(initialValue = SheetValue.Hidden, enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded))
     val scope = rememberCoroutineScope()
     val sortedLogs = remember(logs) { logs.sortedByDescending { it.timestamp } }
+    var crashFiles by remember { mutableStateOf<List<File>>(emptyList()) }
+
+    LaunchedEffect(context, refreshToken) {
+        crashFiles = withContext(Dispatchers.IO) {
+            val dir = File(context.filesDir, "crash_logs")
+            dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() }?.take(10) ?: emptyList()
+        }
+    }
 
     LazyColumn(
         modifier = modifier,
@@ -129,8 +364,32 @@ private fun UnifiedLogList(
             )
         }
 
-        item {
-            TavernRuntimeLogCard()
+        if (crashFiles.isNotEmpty()) {
+            item {
+                Card(modifier = Modifier.fillMaxWidth(), colors = CustomColors.cardColorsOnSurfaceContainer) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("最近异常/强杀记录（crash_logs）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        crashFiles.forEach { f ->
+                            Text(
+                                text = "${f.name} (${f.length()} B)",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetbrainsMono,
+                                modifier = Modifier.clickable {
+                                    runCatching {
+                                        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+                                        val intent = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_STREAM, uri)
+                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                        }
+                                        context.startActivity(Intent.createChooser(intent, f.name))
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+            }
         }
 
         items(sortedLogs, key = { it.id }, contentType = { it.javaClass.simpleName }) { log ->
@@ -146,6 +405,13 @@ private fun UnifiedLogList(
                 is LogEntry.TextLog -> TextLogCard(log = log)
             }
         }
+        if (sortedLogs.isEmpty()) {
+            item {
+                Box(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
+                    Text("暂无 HTTP 请求或文本日志", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
     }
 
     selectedLog?.let { log ->
@@ -159,28 +425,14 @@ private fun UnifiedLogList(
 }
 
 @Composable
-private fun TavernRuntimeLogCard() {
+private fun TavernRuntimeLogCard(
+    status: TavernRuntimeManager.RuntimeLogStatus,
+    onRefresh: () -> Unit,
+    onClear: () -> Unit,
+    onCopyFiltered: () -> Unit,
+) {
     val context = LocalContext.current
-    val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
-    var status by remember {
-        mutableStateOf(
-            TavernRuntimeManager.RuntimeLogStatus(
-                file = null,
-                path = "加载中…",
-                sizeBytes = 0L,
-                usedFallback = false,
-                error = null,
-            )
-        )
-    }
-
-    LaunchedEffect(context) {
-        status = withContext(Dispatchers.IO) {
-            TavernRuntimeManager.flushLogsSync()
-            TavernRuntimeManager.getRuntimeLogStatus(context)
-        }
-    }
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -221,33 +473,19 @@ private fun TavernRuntimeLogCard() {
                     color = MaterialTheme.colorScheme.error,
                 )
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(
-                    onClick = {
-                        scope.launch {
-                            status = withContext(Dispatchers.IO) {
-                                TavernRuntimeManager.flushLogsSync()
-                                TavernRuntimeManager.getRuntimeLogStatus(context)
-                            }
-                        }
-                    }
-                ) {
-                    Text("刷新")
-                }
+            Spacer(modifier = Modifier.height(2.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onRefresh) { Text("刷新") }
                 TextButton(
                     enabled = status.file != null,
                     onClick = {
                         scope.launch {
-                            val latest = withContext(Dispatchers.IO) {
-                                TavernRuntimeManager.flushLogsSync()
-                                TavernRuntimeManager.getRuntimeLogStatus(context)
-                            }
-                            status = latest
-                            val file = latest.file
+                            val file = status.file
                             if (file == null || !file.isFile) {
                                 Toast.makeText(context, "日志文件不存在", Toast.LENGTH_SHORT).show()
                                 return@launch
                             }
+                            withContext(Dispatchers.IO) { TavernRuntimeManager.flushLogsSync() }
                             runCatching {
                                 val uri = FileProvider.getUriForFile(
                                     context,
@@ -265,33 +503,9 @@ private fun TavernRuntimeLogCard() {
                             }
                         }
                     }
-                ) {
-                    Text("分享/导出")
-                }
-                TextButton(
-                    enabled = status.file != null,
-                    onClick = {
-                        scope.launch {
-                            val tail = withContext(Dispatchers.IO) {
-                                TavernRuntimeManager.flushLogsSync()
-                                val file = TavernRuntimeManager.getRuntimeLogStatus(context).file ?: return@withContext ""
-                                runCatching { file.readText(Charsets.UTF_8).takeLast(32_000) }.getOrDefault("")
-                            }
-                            if (tail.isNotEmpty()) {
-                                runCatching {
-                                    clipboard.setClipEntry(
-                                        ClipEntry(ClipData.newPlainText("tavern-runtime.log", tail))
-                                    )
-                                    Toast.makeText(context, "已复制最近日志", Toast.LENGTH_SHORT).show()
-                                }.onFailure {
-                                    Toast.makeText(context, "复制失败，请使用分享/导出", Toast.LENGTH_SHORT).show()
-                                }
-                            }
-                        }
-                    }
-                ) {
-                    Text("复制末尾")
-                }
+                ) { Text("分享/导出") }
+                TextButton(enabled = status.file != null, onClick = onCopyFiltered) { Text("复制筛选") }
+                TextButton(enabled = status.file != null, onClick = onClear) { Text("清空") }
             }
         }
     }

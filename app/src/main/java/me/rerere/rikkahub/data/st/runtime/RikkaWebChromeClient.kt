@@ -168,6 +168,9 @@ class RikkaWebChromeClient(
             val text = "[console:$sourceTag] ${cm.message()} (${cm.sourceId()}:${cm.lineNumber()})"
             TavernRuntimeManager.appendLog("error", text)
             onConsoleError?.invoke(cm.message().orEmpty())
+        } else if (level == ConsoleMessage.MessageLevel.WARNING) {
+            val text = "[console:$sourceTag] ${cm.message()} (${cm.sourceId()}:${cm.lineNumber()})"
+            TavernRuntimeManager.appendLog("warn", text)
         }
         return super.onConsoleMessage(cm)
     }

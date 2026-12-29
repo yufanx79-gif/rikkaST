@@ -172,4 +172,58 @@ class Unit6WebViewTierAndQuiescentTest {
         val text = HtmlPanelTierClassifier.extractPlainTextForNativeRender(html)
         assertEquals("&lt;script&gt;alert(1)&lt;/script&gt;", text)
     }
+
+    @Test
+    fun singleActivePoolEvictsLatestAndVisibleUnlessPinnedLive() {
+        ActivePanelWebViewPool.clearAll()
+        try {
+            // Unpinned LATEST_FLOOR panel A MUST be evicted when B acquires with forceSingleActiveEvict=true
+            ActivePanelWebViewPool.acquire(
+                key = "panel-a",
+                maxActive = 1,
+                priority = PanelPoolPriority.LATEST_FLOOR,
+                forceSingleActiveEvict = true,
+            )
+            assertTrue("panel-a" in ActivePanelWebViewPool.activeKeysFlow.value)
+
+            ActivePanelWebViewPool.acquire(
+                key = "panel-b",
+                maxActive = 1,
+                priority = PanelPoolPriority.VISIBLE,
+                forceSingleActiveEvict = true,
+            )
+            assertEquals(setOf("panel-b"), ActivePanelWebViewPool.activeKeysFlow.value)
+
+            // Pinned panel B (IME focused / media playing) MUST stay protected against single-active eviction
+            ActivePanelWebViewPool.setPinnedLive("panel-b", true)
+            ActivePanelWebViewPool.acquire(
+                key = "panel-c",
+                maxActive = 1,
+                priority = PanelPoolPriority.INTERACTING,
+                forceSingleActiveEvict = true,
+            )
+            assertTrue("panel-b" in ActivePanelWebViewPool.activeKeysFlow.value)
+            assertTrue("panel-c" in ActivePanelWebViewPool.activeKeysFlow.value)
+
+            // Unpinning allows normal single-active eviction again
+            ActivePanelWebViewPool.setPinnedLive("panel-b", false)
+            ActivePanelWebViewPool.acquire(
+                key = "panel-d",
+                maxActive = 1,
+                priority = PanelPoolPriority.INTERACTING,
+                forceSingleActiveEvict = true,
+            )
+            assertEquals(setOf("panel-d"), ActivePanelWebViewPool.activeKeysFlow.value)
+        } finally {
+            ActivePanelWebViewPool.clearAll()
+        }
+    }
+
+    @Test
+    fun displaySettingDefaultsEnableRoutesOneAndTwoAndKeepRouteThreeOptIn() {
+        val ds = me.rerere.rikkahub.data.datastore.DisplaySetting()
+        assertTrue(ds.enableWebViewAntiFlickerSafeMode)
+        assertTrue(ds.enableSnapshotFirstSingleWebView)
+        assertEquals(false, ds.enableSingleWebViewChatStream)
+    }
 }

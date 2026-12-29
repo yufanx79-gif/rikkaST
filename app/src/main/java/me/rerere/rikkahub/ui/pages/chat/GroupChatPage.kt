@@ -952,12 +952,37 @@ fun GroupChatPage(groupId: String) {
         },
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
     ) { innerPadding ->
+        val gcActiveKeys by me.rerere.rikkahub.ui.components.message.ActivePanelWebViewPool.activeKeysFlow.collectAsState()
+        val gcHasWebViewPanels = gcActiveKeys.isNotEmpty() || remember(messageNodes) {
+            messageNodes.any { node ->
+                node.currentMessage.parts.any { p ->
+                    p is UIMessagePart.Text && me.rerere.rikkahub.ui.components.message.shouldRenderAsHtmlPanel(p.text)
+                }
+            }
+        }
+        val gcAttachListHaze = ChatBlurPolicy.shouldAttachListHazeSource(
+            enableBlurEffect = settings.displaySetting.enableBlurEffect,
+            isMemoryCritical = gcMemoryCritical,
+            hasWebViewPanels = gcHasWebViewPanels,
+            antiFlickerSafeMode = settings.displaySetting.enableWebViewAntiFlickerSafeMode,
+        )
+        LaunchedEffect(listState.isScrollInProgress) {
+            me.rerere.rikkahub.ui.components.message.TavernPanelLoadScheduler.setListScrolling(listState.isScrollInProgress)
+        }
+        DisposableEffect(Unit) {
+            onDispose {
+                me.rerere.rikkahub.ui.components.message.TavernPanelLoadScheduler.setListScrolling(false)
+            }
+        }
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .fillMaxSize()
-                .topFadingEdge(innerPadding.calculateTopPadding() + 24.dp)
-                .then(if (gcBlurOn) Modifier.hazeSource(state = hazeState, zIndex = 1f) else Modifier),
+                .topFadingEdge(
+                    height = innerPadding.calculateTopPadding() + 24.dp,
+                    solidBackgroundColor = gcBgColor,
+                )
+                .then(if (gcAttachListHaze) Modifier.hazeSource(state = hazeState, zIndex = 1f) else Modifier),
             verticalArrangement = Arrangement.spacedBy(8.dp),
             contentPadding = PaddingValues(
                 start = 12.dp,

@@ -79,7 +79,7 @@
       if (enabled && !existing) {
         const st = document.createElement('style');
         st.id = 'rikka-gpu-reduction';
-        st.textContent = '*{backdrop-filter:none !important;-webkit-backdrop-filter:none !important;box-shadow:none !important;text-shadow:none !important;}';
+        st.textContent = '*,*::before,*::after{backdrop-filter:none !important;-webkit-backdrop-filter:none !important;box-shadow:none !important;text-shadow:none !important;filter:none !important;}';
         (document.head || document.documentElement).appendChild(st);
       } else if (!enabled && existing && existing.parentNode) {
         existing.parentNode.removeChild(existing);
@@ -87,6 +87,10 @@
     } catch (_) {}
   };
 
+  let heightTransitionDisabled = false;
+  root.__rikkaSetHeightTransitionDisabled = (enabled) => {
+    heightTransitionDisabled = !!enabled;
+  };
   let lastReportedHeight = 0, lastMountedHtml = '', resizeObserver = null, mutationObserver = null;
   const activeHeightTransitions = new Set();
   let transitionFallbackTimer = null;
@@ -181,6 +185,20 @@
       if (!target || !HEIGHT_TRANSITION_PROPS.test(prop)) return;
       const sc = getScope();
       if (sc && !sc.contains(target) && target !== sc) return;
+      if (heightTransitionDisabled && typeof target.getAnimations === 'function') {
+        let snapped = false;
+        for (const anim of target.getAnimations()) {
+          const tp = anim && anim.transitionProperty ? String(anim.transitionProperty).toLowerCase() : '';
+          if (HEIGHT_TRANSITION_PROPS.test(tp) || tp === prop.toLowerCase()) {
+            if (typeof anim.finish === 'function') { anim.finish(); snapped = true; }
+          }
+        }
+        if (snapped) {
+          activeHeightTransitions.delete(target);
+          if (origRaf) origRaf(() => reportHeightIfChanged(false)); else setTimeout(() => reportHeightIfChanged(false), 16);
+          return;
+        }
+      }
       activeHeightTransitions.add(target);
       const predicted = predictTransitionTargetHeight(target, prop);
       if (predicted > lastReportedHeight + 4) {
@@ -213,7 +231,11 @@
   root.__rikkaPanelMount = (html, reason) => {
     try {
       const nextHtml = String(html || '');
-      if (nextHtml === lastMountedHtml && reason !== 'force') return;
+      if (nextHtml === lastMountedHtml && reason !== 'force') {
+        reportHeightIfChanged(false);
+        root.__rikkaPanelAwaitSettled();
+        return;
+      }
       const container = getScope();
       if (!container) return;
       lastMountedHtml = nextHtml;
@@ -241,19 +263,27 @@
       };
       if (typeof MutationObserver === 'function' && !mutationObserver) {
         mutationObserver = new MutationObserver(scheduleMeasure);
-        mutationObserver.observe(container, { childList: true, subtree: true, attributes: true });
+        mutationObserver.observe(container, { childList: true, subtree: true, attributes: true, characterData: true });
       }
 
       const key = (root.RikkaPanel && typeof root.RikkaPanel.getPendingKey === 'function')
         ? String(root.RikkaPanel.getPendingKey() || 'panel-lite') : 'panel-lite';
       const emitReady = () => {
-        const h = measureHeight();
-        lastReportedHeight = h;
-        if (root.RikkaPanel && typeof root.RikkaPanel.onRenderReady === 'function') root.RikkaPanel.onRenderReady(key, h);
-        if (typeof root.__rikkaReportZones === 'function') root.__rikkaReportZones();
-        root.__rikkaPanelAwaitSettled();
+        const fire = () => {
+          const h = measureHeight();
+          lastReportedHeight = h;
+          if (root.RikkaPanel && typeof root.RikkaPanel.onRenderReady === 'function') root.RikkaPanel.onRenderReady(key, h);
+          if (typeof root.__rikkaReportZones === 'function') root.__rikkaReportZones();
+          root.__rikkaPanelAwaitSettled();
+        };
+        const waitFonts = (document.fonts && document.fonts.ready)
+          ? Promise.race([document.fonts.ready.catch(() => {}), new Promise((r) => setTimeout(r, 800))])
+          : Promise.resolve();
+        waitFonts.then(() => {
+          if (origRaf) origRaf(() => origRaf(fire)); else setTimeout(fire, 32);
+        });
       };
-      const pendingImgs = Array.from(container.querySelectorAll ? container.querySelectorAll('img') : []).filter((img) => !img.complete);
+      const pendingImgs = Array.from(container.querySelectorAll ? container.querySelectorAll('img') : []).filter((img) => !img.complete && img.loading !== 'lazy');
       if (pendingImgs.length === 0) {
         emitReady();
       } else {
@@ -279,11 +309,24 @@
 
   root.__rikkaPanelAwaitSettled = () => {
     try {
-      const notify = () => {
-        reportHeightIfChanged(true);
-        try { if (root.RikkaPanel && typeof root.RikkaPanel.onPanelResourcesSettled === 'function') root.RikkaPanel.onPanelResourcesSettled(false); } catch (_) {}
+      const start = Date.now();
+      let prevH = -1;
+      const poll = () => {
+        if (offscreenPaused) return;
+        const pending = Array.from(getScope().querySelectorAll ? getScope().querySelectorAll('img') : [])
+          .filter((img) => !img.complete && img.loading !== 'lazy');
+        const h = measureHeight();
+        const timedOut = (Date.now() - start) >= 2500;
+        const stable = h === prevH && pending.length === 0 && activeHeightTransitions.size === 0;
+        if (stable || timedOut) {
+          reportHeightIfChanged(true);
+          try { if (root.RikkaPanel && typeof root.RikkaPanel.onPanelResourcesSettled === 'function') root.RikkaPanel.onPanelResourcesSettled(timedOut && !stable); } catch (_) {}
+          return;
+        }
+        prevH = h;
+        setTimeout(poll, 80);
       };
-      if (origRaf) origRaf(() => origRaf(notify)); else setTimeout(notify, 16);
+      if (origRaf) origRaf(() => origRaf(poll)); else setTimeout(poll, 32);
     } catch (_) {}
   };
 

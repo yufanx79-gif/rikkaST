@@ -70,8 +70,10 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Bug01
 import me.rerere.hugeicons.stroke.FileImport
 import me.rerere.hugeicons.stroke.Refresh01
+import me.rerere.rikkahub.Screen
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.st.extensions.TavernExtensionInfo
@@ -85,6 +87,7 @@ import me.rerere.rikkahub.data.st.runtime.extractScriptsFromJson
 import me.rerere.rikkahub.data.st.runtime.listGlobalScripts
 import me.rerere.rikkahub.ui.components.chat.TavernFloatingWindowModal
 import me.rerere.rikkahub.ui.components.nav.BackButton
+import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.rikkahub.ui.context.LocalToaster
 import me.rerere.rikkahub.ui.theme.CustomColors
 import org.koin.compose.koinInject
@@ -109,6 +112,7 @@ private val extSettingsPersistScope = CoroutineScope(SupervisorJob() + Dispatche
 @Composable
 fun TavernExtensionSettingsPage(folder: String) {
     val context = LocalContext.current
+    val navController = LocalNavController.current
     val toaster = LocalToaster.current
     val settingsStore = koinInject<SettingsStore>()
     val settings by settingsStore.settingsFlow.collectAsStateWithLifecycle(initialValue = Settings())
@@ -261,7 +265,6 @@ fun TavernExtensionSettingsPage(folder: String) {
     DisposableEffect(settingsStore, folder) {
         val appCtx = context.applicationContext
         TavernRuntimeManager.ensureContext(appCtx)
-        TavernRuntimeManager.ensureStarted(appCtx)
         TavernRuntimeManager.thirdPartyExtensionsSupplier = {
             runtimeExtensionsJson
                 ?: buildRuntimeExtensionsJson(listExtensions(appCtx), latestSettings.value.tavernThirdPartyDisabled - folder)
@@ -283,6 +286,7 @@ fun TavernExtensionSettingsPage(folder: String) {
 
     fun triggerWebViewAction(action: String) {
         if (action == "open_iphonie_app") {
+            TavernRuntimeManager.ensureStarted(context.applicationContext)
             activeFloatingModalTarget = "iphonie"
             return
         }
@@ -299,6 +303,9 @@ fun TavernExtensionSettingsPage(folder: String) {
                 title = { Text(title) },
                 navigationIcon = { BackButton() },
                 actions = {
+                    IconButton(onClick = { navController.navigate(Screen.Log) }) {
+                        Icon(HugeIcons.Bug01, contentDescription = "查看诊断与运行日志")
+                    }
                     IconButton(onClick = { nativeJsonImportLauncher.launch(arrayOf("*/*")) }) {
                         Icon(HugeIcons.FileImport, contentDescription = "导入脚本或配置 JSON")
                     }
@@ -355,7 +362,13 @@ fun TavernExtensionSettingsPage(folder: String) {
                         .fillMaxWidth(),
                     factory = { ctx ->
                         TavernRuntimeManager.ensureContext(ctx)
-                        TavernRuntimeManager.ensureStarted(ctx)
+                        val createAtMs = android.os.SystemClock.uptimeMillis()
+                        TavernRuntimeManager.recordWebViewBootStage(
+                            hostType = "ext-settings",
+                            hostId = folder,
+                            stage = "webview_create",
+                            detail = "folder=$folder",
+                        )
                         WebView(ctx).apply {
                             setBackgroundColor(Color.parseColor("#121318"))
                             this.settings.javaScriptEnabled = true
@@ -372,9 +385,16 @@ fun TavernExtensionSettingsPage(folder: String) {
                                 ): WebResourceResponse? = TavernRuntimeManager.interceptAsset(request.url, request.requestHeaders)
 
                                 override fun onPageFinished(view: WebView, url: String) {
+                                    val elapsedMs = android.os.SystemClock.uptimeMillis() - createAtMs
+                                    TavernRuntimeManager.recordWebViewBootStage(
+                                        hostType = "ext-settings",
+                                        hostId = folder,
+                                        stage = "page_finished",
+                                        detail = "elapsed=${elapsedMs}ms url=$url",
+                                    )
                                     TavernRuntimeManager.appendLog(
                                         "info",
-                                        "[ext-settings] page ready folder=$folder url=$url",
+                                        "[ext-settings] page ready folder=$folder elapsed=${elapsedMs}ms url=$url",
                                     )
                                 }
 

@@ -35,6 +35,17 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.widget.Toast
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.TextButton
+import me.rerere.rikkahub.Screen
+import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
+import me.rerere.rikkahub.ui.context.LocalNavController
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.rikkahub.ui.components.nav.BackButton
 import me.rerere.rikkahub.ui.components.webview.WEB_VIEW_BASE_URL
@@ -47,6 +58,7 @@ import me.rerere.rikkahub.ui.theme.JetbrainsMono
 @Composable
 fun WebViewPage(url: String, contentId: String) {
     val context = LocalContext.current
+    val navController = LocalNavController.current
     val state = if (url.isNotEmpty()) {
         rememberWebViewState(
             url = url,
@@ -130,11 +142,18 @@ fun WebViewPage(url: String, contentId: String) {
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("Console Logs") },
+                                text = { Text("控制台与加载耗时") },
                                 leadingIcon = { Icon(HugeIcons.Bug01, contentDescription = null) },
                                 onClick = {
                                     showDropdown = false
                                     showConsoleSheet = true
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("诊断与运行日志") },
+                                onClick = {
+                                    showDropdown = false
+                                    navController.navigate(Screen.Log)
                                 }
                             )
                         }
@@ -152,6 +171,22 @@ fun WebViewPage(url: String, contentId: String) {
     }
 
     if (showConsoleSheet) {
+        val bootLines = remember(showConsoleSheet) {
+            TavernRuntimeManager.getWebViewBootRecords("external-webview").takeLast(6)
+        }
+        val fullDump = remember(showConsoleSheet, state.consoleMessages.size, bootLines) {
+            buildString {
+                if (bootLines.isNotEmpty()) {
+                    appendLine("=== 加载耗时 ===")
+                    bootLines.forEach { appendLine(it.toString()) }
+                    appendLine()
+                }
+                appendLine("=== Console Logs ===")
+                state.consoleMessages.forEach { m ->
+                    appendLine("${m.messageLevel().name}: ${m.message()} @${m.sourceId()}:${m.lineNumber()}")
+                }
+            }
+        }
         ModalBottomSheet(
             onDismissRequest = { showConsoleSheet = false },
             sheetState = sheetState
@@ -162,10 +197,39 @@ fun WebViewPage(url: String, contentId: String) {
                     .padding(16.dp)
             ) {
                 Text(
-                    text = "Console Logs",
+                    text = "控制台与加载耗时",
                     style = MaterialTheme.typography.headlineSmall,
-                    modifier = Modifier.padding(bottom = 16.dp)
+                    modifier = Modifier.padding(bottom = 8.dp)
                 )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = {
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("webview-logs", fullDump))
+                        Toast.makeText(context, "已复制控制台与耗时日志", Toast.LENGTH_SHORT).show()
+                    }) { Text("复制全部") }
+                    TextButton(onClick = {
+                        runCatching {
+                            val share = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, fullDump)
+                            }
+                            context.startActivity(Intent.createChooser(share, "分享 WebView 日志"))
+                        }
+                    }) { Text("分享") }
+                    TextButton(onClick = {
+                        showConsoleSheet = false
+                        navController.navigate(Screen.Log)
+                    }) { Text("完整诊断日志") }
+                }
+                if (bootLines.isNotEmpty()) {
+                    Text(
+                        text = bootLines.last().toString(),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = JetbrainsMono,
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
 
                 SelectionContainer {
                     LazyColumn {

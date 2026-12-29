@@ -1384,6 +1384,12 @@ data class DisplaySetting(
     val enableWebViewImageDownsample: Boolean = false,
     /** 方案二（实验）：纯净 WebView 预热温池（1~2 个空壳）与 Android 17 内存退出自适应降档，默认关闭。 */
     val enableWebViewWarmPool: Boolean = false,
+    /** 路线 ①：通用防闪烁安全模式（禁止 Offscreen FBO / Haze 包裹含 WebView 的列表，并瞬时完成高度类 CSS 过渡），默认开启。 */
+    val enableWebViewAntiFlickerSafeMode: Boolean = true,
+    /** 路线 ②：静态快照优先 + 全局单活交互 WebView（静止卡片零并发 WebView，点击原地唤醒并回放），默认开启。 */
+    val enableSnapshotFirstSingleWebView: Boolean = true,
+    /** 路线 ③：全聊天流单 WebView 模式（整条消息流在单一 WebView 内渲染，彻底消除 Compose×WebView 跨层合成边界），默认关闭。 */
+    val enableSingleWebViewChatStream: Boolean = false,
     val resourceNetworkMode: ResourceFetchMode = ResourceFetchMode.AUTO,
 )
 

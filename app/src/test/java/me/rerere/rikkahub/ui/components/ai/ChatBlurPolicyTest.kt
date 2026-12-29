@@ -148,4 +148,62 @@ class ChatBlurPolicyTest {
             ioExec.shutdownNow()
         }
     }
+
+    @Test
+    fun antiFlickerSafeModeDetachesListHazeAndOffscreenFadeWhenWebViewPanelsPresent() {
+        // Default safe mode ON + panels present -> no list haze recording, no offscreen fading edge FBO
+        assertFalse(
+            ChatBlurPolicy.shouldAttachListHazeSource(
+                enableBlurEffect = true,
+                isMemoryCritical = false,
+                hasWebViewPanels = true,
+                antiFlickerSafeMode = true,
+            ),
+        )
+        assertFalse(
+            ChatBlurPolicy.shouldAllowOffscreenFadingEdge(
+                hasWebViewPanels = true,
+                antiFlickerSafeMode = true,
+            ),
+        )
+        // Safe mode ON + NO panels -> preserve full blur & fading edge
+        assertTrue(
+            ChatBlurPolicy.shouldAttachListHazeSource(
+                enableBlurEffect = true,
+                isMemoryCritical = false,
+                hasWebViewPanels = false,
+                antiFlickerSafeMode = true,
+            ),
+        )
+        assertTrue(
+            ChatBlurPolicy.shouldAllowOffscreenFadingEdge(
+                hasWebViewPanels = false,
+                antiFlickerSafeMode = true,
+            ),
+        )
+        // Safe mode explicitly OFF -> preserve legacy behavior even with panels
+        assertTrue(
+            ChatBlurPolicy.shouldAttachListHazeSource(
+                enableBlurEffect = true,
+                isMemoryCritical = false,
+                hasWebViewPanels = true,
+                antiFlickerSafeMode = false,
+            ),
+        )
+        assertTrue(
+            ChatBlurPolicy.shouldAllowOffscreenFadingEdge(
+                hasWebViewPanels = true,
+                antiFlickerSafeMode = false,
+            ),
+        )
+        // Memory critical always disables list haze regardless of safe mode
+        assertFalse(
+            ChatBlurPolicy.shouldAttachListHazeSource(
+                enableBlurEffect = true,
+                isMemoryCritical = true,
+                hasWebViewPanels = false,
+                antiFlickerSafeMode = false,
+            ),
+        )
+    }
 }
