@@ -24,6 +24,7 @@ internal data class ModePatch(
     val priority: Int,
     val injectionOrder: Int? = null,
     val explicitOrder: Int? = null,
+    val clearExplicitOrder: Boolean = false,
 )
 internal data class LorePatch(val position: InjectionPosition, val depth: Int?, val priority: Int)
 internal data class PresetPromptPatch(val injectionPosition: Int, val injectionDepth: Int?, val injectionOrder: Int)
@@ -57,7 +58,7 @@ class PromptOrderSyncWriter(
                     injectDepth = p.depth ?: item.injectDepth,
                     priority = p.priority,
                     injectionOrder = p.injectionOrder ?: item.injectionOrder,
-                    explicitOrder = p.explicitOrder ?: item.explicitOrder,
+                    explicitOrder = if (p.clearExplicitOrder) null else (p.explicitOrder ?: item.explicitOrder),
                 )
             }
             val updatedInjections = current.promptInjections.map { item ->
@@ -67,7 +68,7 @@ class PromptOrderSyncWriter(
                     injectDepth = p.depth ?: item.injectDepth,
                     priority = p.priority,
                     injectionOrder = p.injectionOrder ?: item.injectionOrder,
-                    explicitOrder = p.explicitOrder ?: item.explicitOrder,
+                    explicitOrder = if (p.clearExplicitOrder) null else (p.explicitOrder ?: item.explicitOrder),
                 )
             }
             val updatedLorebooks = current.lorebooks.map { book ->
@@ -241,6 +242,7 @@ class PromptOrderSyncWriter(
                                 priority = prio,
                                 injectionOrder = stInjOrder,
                                 explicitOrder = if (!insideChat) index * 10 else null,
+                                clearExplicitOrder = insideChat,
                             )
                             if (activePresetGroup != null && origin.presetGroup == activePresetGroup && !origin.presetIdentifier.isNullOrBlank()) {
                                 presetPromptJsonPatches[origin.presetIdentifier] = PresetPromptPatch(
@@ -287,6 +289,7 @@ class PromptOrderSyncWriter(
                                 priority = prio,
                                 injectionOrder = stInjOrder,
                                 explicitOrder = if (!insideChat) index * 10 else null,
+                                clearExplicitOrder = insideChat,
                             )
                             presetPromptJsonPatches["jailbreak"] = PresetPromptPatch(
                                 injectionPosition = if (finalPos == InjectionPosition.AT_DEPTH) 1 else 0,

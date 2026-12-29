@@ -360,4 +360,72 @@ class PromptOrderSyncWriterTest {
         assertEquals(0, plan.presetPromptJsonPatches["jailbreak"]?.injectionPosition)
         assertEquals(listOf("main", "charDescription", "jailbreak", "chatHistory"), plan.presetIdentifierOrder)
     }
+
+    @Test
+    fun `dragging mode and jailbreak into chat region sets clearExplicitOrder`() {
+        val modeId = Uuid.random()
+        val blocks = listOf(
+            PromptPreviewBlock(
+                key = "chat_region_header",
+                origin = PromptSlotOrigin.ChatRegionHeader(totalMessageCount = 2, embeddedDepthCount = 2, expanded = false),
+                categoryLabel = "聊天记录",
+                title = "chat",
+                role = MessageRole.USER,
+                plainBodyPreview = "",
+                position = null,
+                injectDepth = null,
+                priority = null,
+                draggable = false,
+            ),
+            PromptPreviewBlock(
+                key = "mode_$modeId",
+                origin = PromptSlotOrigin.ModeInjectionItem(id = modeId, presetGroup = "P1", presetIdentifier = "m1"),
+                categoryLabel = "预设",
+                title = "Mode1",
+                role = MessageRole.SYSTEM,
+                plainBodyPreview = "M1",
+                position = InjectionPosition.AT_DEPTH,
+                injectDepth = 1,
+                priority = 10,
+                draggable = true,
+                isInsideChatHistory = true,
+            ),
+            PromptPreviewBlock(
+                key = "marker_jailbreak",
+                origin = PromptSlotOrigin.PresetMarker(group = "P1", identifier = "jailbreak"),
+                categoryLabel = "预设",
+                title = "JB",
+                role = MessageRole.SYSTEM,
+                plainBodyPreview = "JB",
+                position = InjectionPosition.AT_DEPTH,
+                injectDepth = 0,
+                priority = 20,
+                draggable = true,
+                isInsideChatHistory = true,
+            ),
+            PromptPreviewBlock(
+                key = "chat_region_footer",
+                origin = PromptSlotOrigin.ChatRegionFooter,
+                categoryLabel = "聊天记录",
+                title = "end",
+                role = MessageRole.USER,
+                plainBodyPreview = "",
+                position = null,
+                injectDepth = null,
+                priority = null,
+                draggable = false,
+            ),
+        )
+
+        val plan = PromptOrderSyncWriter.computeSyncPlan(
+            draftBlocks = blocks,
+            dirtyKeys = setOf("mode_$modeId", "marker_jailbreak"),
+            activePresetGroup = "P1",
+        )
+        val jbId = PromptOrderSyncWriter.deterministicPresetEntryId("P1", "jailbreak")
+        assertEquals(true, plan.modeUpdates[modeId]?.clearExplicitOrder)
+        assertEquals(null, plan.modeUpdates[modeId]?.explicitOrder)
+        assertEquals(true, plan.modeUpdates[jbId]?.clearExplicitOrder)
+        assertEquals(null, plan.modeUpdates[jbId]?.explicitOrder)
+    }
 }
