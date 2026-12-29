@@ -506,50 +506,41 @@ object TavernRuntimeManager {
         val timestampMs: Long = System.currentTimeMillis(),
     )
 
-    private val sendDiagnosticSeq = AtomicLong(0)
-    private val sendDiagnosticRecords = ConcurrentLinkedQueue<SendDiagnosticRecord>()
     private const val MAX_SEND_DIAG_RECORDS = 200
+    private val sendDiagnosticsBuffer = TavernSendDiagnosticsBuffer<SendDiagnosticStage, SendDiagnosticRecord>(
+        maxRecords = MAX_SEND_DIAG_RECORDS,
+        criticalWindowMs = 4_000L,
+        stepNumberOf = { it.stepNumber },
+        startsCriticalWindow = {
+            it == SendDiagnosticStage.STAGE_1_SEND_CLICKED ||
+                it == SendDiagnosticStage.STAGE_2_HANDLER_ENTERED ||
+                it == SendDiagnosticStage.STAGE_3_USER_MSG_PERSISTED ||
+                it == SendDiagnosticStage.STAGE_5_GENERATION_STARTED
+        },
+        endsCriticalWindow = {
+            it == SendDiagnosticStage.STAGE_6_MODEL_REQUEST_SENT ||
+                it == SendDiagnosticStage.STAGE_7_GENERATION_FINISHED
+        },
+        conversationIdOf = { it.conversationId },
+        seqOf = { it.seq },
+        stageOf = { it.stage },
+        recordFactory = { seq, stage, conversationId, detail, timestampMs ->
+            SendDiagnosticRecord(seq, stage, conversationId, detail, timestampMs)
+        },
+    )
 
-    @Volatile
-    var lastSendCriticalWindowStartMs: Long = 0L
-        private set
+    val lastSendCriticalWindowStartMs: Long
+        get() = sendDiagnosticsBuffer.lastCriticalWindowStartMs
 
     val isSendOrHookInFlight: Boolean
-        get() {
-            if (pendingGenHooks.isNotEmpty()) return true
-            val started = lastSendCriticalWindowStartMs
-            if (started <= 0L) return false
-            return (System.currentTimeMillis() - started) in 0L..4_000L
-        }
+        get() = pendingGenHooks.isNotEmpty() || sendDiagnosticsBuffer.isCriticalWindowActive()
 
     fun recordSendDiagnostic(
         stage: SendDiagnosticStage,
         conversationId: String,
         detail: String,
     ): SendDiagnosticRecord {
-        when (stage) {
-            SendDiagnosticStage.STAGE_1_SEND_CLICKED,
-            SendDiagnosticStage.STAGE_2_HANDLER_ENTERED,
-            SendDiagnosticStage.STAGE_3_USER_MSG_PERSISTED,
-            SendDiagnosticStage.STAGE_5_GENERATION_STARTED -> {
-                lastSendCriticalWindowStartMs = System.currentTimeMillis()
-            }
-            SendDiagnosticStage.STAGE_6_MODEL_REQUEST_SENT,
-            SendDiagnosticStage.STAGE_7_GENERATION_FINISHED -> {
-                lastSendCriticalWindowStartMs = 0L
-            }
-            else -> {}
-        }
-        val record = SendDiagnosticRecord(
-            seq = sendDiagnosticSeq.incrementAndGet(),
-            stage = stage,
-            conversationId = conversationId,
-            detail = detail,
-        )
-        sendDiagnosticRecords.offer(record)
-        while (sendDiagnosticRecords.size > MAX_SEND_DIAG_RECORDS) {
-            sendDiagnosticRecords.poll()
-        }
+        val record = sendDiagnosticsBuffer.record(stage, conversationId, detail)
         appendLog(
             "info",
             "[send-diag][#${record.seq}][S${stage.stepNumber}:${stage.name}] conv=$conversationId $detail",
@@ -557,55 +548,26 @@ object TavernRuntimeManager {
         return record
     }
 
-    fun getSendDiagnosticRecords(conversationId: String? = null): List<SendDiagnosticRecord> {
-        val all = sendDiagnosticRecords.toList()
-        return if (conversationId == null) all else all.filter { it.conversationId == conversationId }
-    }
+    fun getSendDiagnosticRecords(conversationId: String? = null): List<SendDiagnosticRecord> =
+        sendDiagnosticsBuffer.getRecords(conversationId)
 
     /** 该会话最后一条发送阶段记录（看门狗/开发者测试台用它判断「卡在哪一阶段」）。 */
-    fun lastSendStage(conversationId: String?): SendDiagnosticRecord? {
-        if (conversationId.isNullOrBlank()) return null
-        return sendDiagnosticRecords.toList().lastOrNull { it.conversationId == conversationId }
-    }
+    fun lastSendStage(conversationId: String?): SendDiagnosticRecord? =
+        sendDiagnosticsBuffer.lastStage(conversationId)
 
     /** 当前诊断序号（单调递增）。用于把「本轮的阶段记录」和上一轮的残留区分开。 */
-    fun currentSendDiagnosticSeq(): Long = sendDiagnosticSeq.get()
+    fun currentSendDiagnosticSeq(): Long = sendDiagnosticsBuffer.currentSeq()
 
-    /**
-     * 该会话在 [sinceSeq] **之后**产生的最后一条发送阶段记录。
-     *
-     * 用途：让发送看门狗只根据**本轮**的阶段记录判断「有没有真的发出请求」。
-     * `sendDiagnosticRecords` 是跨轮次共用的环形缓冲，上一轮的 STAGE_6/STAGE_7 会一直留在里面；
-     * 正常路径下本轮必先写入 STAGE_1/STAGE_2 因而无碍，但按序号过滤可以让判据在
-     * 「本轮一条记录都没有」时也不会被上一轮的残留误导。
-     */
-    fun lastSendStageSince(conversationId: String?, sinceSeq: Long): SendDiagnosticRecord? {
-        if (conversationId.isNullOrBlank()) return null
-        return sendDiagnosticRecords.toList()
-            .lastOrNull { it.conversationId == conversationId && it.seq > sinceSeq }
-    }
+    /** 该会话在 [sinceSeq] 之后产生的最后一条发送阶段记录。 */
+    fun lastSendStageSince(conversationId: String?, sinceSeq: Long): SendDiagnosticRecord? =
+        sendDiagnosticsBuffer.lastStageSince(conversationId, sinceSeq)
 
-    /**
-     * 该会话在本轮内**推进得最远**的阶段（按 stepNumber 取最大），而不是「最后写入的那一条」。
-     *
-     * 为什么不能用「最后一条」：STAGE_4（触发列表滚动）是 **UI 侧**埋点，由 ChatPage 在
-     * `onSendClick` 之后异步写入，天然晚于 ChatService 内的 STAGE_5。真机日志实证（2026-10-28 17:30）：
-     *   #30 S5 STAGE_5_GENERATION_STARTED  18.093
-     *   #31 S4 STAGE_4_SCROLL_TRIGGERED    18.103   ← 序号更大、写入更晚
-     * 于是「最后一条」= STAGE_4，看门狗把卡点误报成「卡在触发列表滚动」，
-     * 用户被引导去查网络/代理，而真实卡点在 STAGE_5 之后。
-     *
-     * 用 stepNumber 取最大后，卡点只会是「本轮真正到达过的最远阶段」，不会被 UI 埋点带偏。
-     */
-    fun furthestSendStageSince(conversationId: String?, sinceSeq: Long): SendDiagnosticRecord? {
-        if (conversationId.isNullOrBlank()) return null
-        return sendDiagnosticRecords.toList()
-            .filter { it.conversationId == conversationId && it.seq > sinceSeq }
-            .maxByOrNull { it.stage.stepNumber }
-    }
+    /** 该会话在本轮内推进得最远的阶段（按 stepNumber 取最大，防止异步 S4 滚动埋点覆盖 S5）。 */
+    fun furthestSendStageSince(conversationId: String?, sinceSeq: Long): SendDiagnosticRecord? =
+        sendDiagnosticsBuffer.furthestStageSince(conversationId, sinceSeq)
 
     fun clearSendDiagnosticRecords() {
-        sendDiagnosticRecords.clear()
+        sendDiagnosticsBuffer.clear()
     }
     private var jsResultSeq = 0L
 
@@ -5204,7 +5166,7 @@ object TavernRuntimeManager {
                 chat = chatMessages,
                 dynamicMacros = dynMacros,
                 outlets = me.rerere.rikkahub.data.ai.transformers.WorldInfoOutlets.snapshot(convId),
-                originalFn = originalText?.let { orig -> { orig } },
+                originalFn = { originalText },
             )
             me.rerere.rikkahub.data.st.macro.MacroEngine.evaluate(text, env)
         }.getOrDefault(text)

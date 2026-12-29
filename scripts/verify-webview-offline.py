@@ -434,7 +434,7 @@ def test_runtime_host_and_ext_settings(browser):
                 getRegexScriptsJson: () => '[]',
                 getQuickRepliesJson: () => '[]',
                 getTavernScriptsJson: () => '[]',
-                getAllThirdPartyExtensionsJson: () => '[]',
+                getAllThirdPartyExtensionsJson: () => '[{"folder":"ST-BaiBai-Image"}]',
                 getThirdPartyDisabledJson: () => '[]',
                 getVariablesJson: () => '{}',
                 getGlobalVariablesJson: () => '{}',
@@ -457,26 +457,30 @@ def test_runtime_host_and_ext_settings(browser):
                 timeout=5000,
             )
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
-        info = page.evaluate("""() => {
+        info = page.evaluate("""async () => {
             const ev = window.__emittedEvents.find(e => e.name === 'runtime_imported');
             const ctx = window.SillyTavern && typeof window.SillyTavern.getContext === 'function'
                 ? window.SillyTavern.getContext() : null;
+            const discRes = await fetch('/api/extensions/discover');
+            const discovered = discRes.ok ? await discRes.json() : null;
             return {
                 mode: ev && ev.payload ? ev.payload.mode : '',
                 hasCtx: !!ctx,
                 hasPresetMgr: !!(ctx && typeof ctx.getPresetManager === 'function'),
                 hasSlashParser: !!(ctx && ctx.SlashCommandParser && ctx.SlashCommandParser.commands),
                 hasSnapHook: typeof window.__rikkaSetHeightTransitionDisabled === 'function',
+                discovered,
             };
         }""")
         ctx.close()
         assert info["mode"] == expected_mode, f"{page_name}: expected mode={expected_mode}, got {info}"
         assert info["hasCtx"] and info["hasPresetMgr"] and info["hasSlashParser"], info
+        assert info["discovered"] == [{"type": "local", "name": "third-party/ST-BaiBai-Image"}], f"{page_name} bad /api/extensions/discover: {info['discovered']}"
         if expected_mode == "panel":
             assert info["hasSnapHook"], f"{page_name} missing __rikkaSetHeightTransitionDisabled: {info}"
         assert not blocked_ext, f"{page_name} leaked external requests: {blocked_ext}"
         assert not page_errors, f"{page_name} pageerror: {page_errors}"
-        print(f"  OK [{page_name}] mode={info['mode']} elapsed={elapsed_ms}ms snapHook={info['hasSnapHook']} local_hits={len(local_hits)} blocked_ext=0 errors=0")
+        print(f"  OK [{page_name}] mode={info['mode']} elapsed={elapsed_ms}ms snapHook={info['hasSnapHook']} discover=OK local_hits={len(local_hits)} blocked_ext=0 errors=0")
 
     if (ext_root / "manifest.json").is_file():
         manifest = json.loads((ext_root / "manifest.json").read_text(encoding="utf-8"))

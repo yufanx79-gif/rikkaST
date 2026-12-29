@@ -1052,6 +1052,20 @@ const LOG_PREFIX = '[RikkaTavern]';
                         isUpToDate: true,
                     }, 200));
                 }
+                if (p === '/api/extensions/discover' && method === 'GET') {
+                    // 对齐 SillyTavern src/endpoints/extensions.js GET /discover 返回形状
+                    let discovered = [];
+                    try {
+                        const raw = callBridge('getAllThirdPartyExtensionsJson') || callBridge('getThirdPartyExtensionsJson') || '[]';
+                        const parsed = raw ? JSON.parse(raw) : [];
+                        if (Array.isArray(parsed)) {
+                            discovered = parsed
+                                .filter((ext) => ext && typeof ext.folder === 'string' && ext.folder.trim())
+                                .map((ext) => ({ type: 'local', name: 'third-party/' + ext.folder.trim() }));
+                        }
+                    } catch (_e) { discovered = []; }
+                    return Promise.resolve(jsonResponse(discovered, 200));
+                }
                 if (p === '/api/users/me') {
                     const userName = (typeof state !== 'undefined' && state.userName) ? state.userName : 'User';
                     return Promise.resolve(jsonResponse({ handle: 'default-user', name: userName, admin: true }, 200));
