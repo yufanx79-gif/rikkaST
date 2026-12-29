@@ -556,6 +556,8 @@ private fun ExportCardDialog(
                                     val fileName = "rikkaST_${assistant.name.replace(" ", "_")}_${System.currentTimeMillis()}.json"
                                     saveToDownloads(context, fileName, "application/json", json.toByteArray())
                                     toaster.show(context.getString(R.string.tavern_export_json_success, "Download/$fileName"))
+                                } catch (e: kotlinx.coroutines.CancellationException) {
+                                    throw e
                                 } catch (e: Exception) {
                                     toaster.show(context.getString(R.string.tavern_export_failed, e.message.orEmpty()))
                                 }
@@ -638,6 +640,8 @@ private fun doPngExportInternal(
             val fileName = "rikkaST_${assistant.name.replace(" ", "_")}_${System.currentTimeMillis()}.png"
             saveToDownloads(context, fileName, "image/png", pngBytes)
             toaster.show("已导出 PNG: Download/$fileName")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             toaster.show(context.getString(R.string.tavern_export_failed, e.message.orEmpty()))
         }

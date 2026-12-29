@@ -77,6 +77,8 @@ class SkillsVM(
                 withContext(Dispatchers.Main) {
                     onResult(true, importedNames.joinToString())
                 }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) { onResult(false, e.message ?: "未知错误") }
             }
@@ -135,6 +137,8 @@ class SkillsVM(
 
                 _skills.value = skillManager.listSkills()
                 withContext(Dispatchers.Main) { onResult(true, name) }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
                 withContext(Dispatchers.Main) { onResult(false, e.message ?: "未知错误") }

@@ -763,6 +763,8 @@ private fun ImageGalleryScreen(
                                                                 message = context.getString(R.string.imggen_page_image_saved_success),
                                                                 type = ToastType.Success
                                                             )
+                                                        } catch (e: kotlinx.coroutines.CancellationException) {
+                                                            throw e
                                                         } catch (e: Exception) {
                                                             toaster.show(
                                                                 message = context.getString(

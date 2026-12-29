@@ -154,6 +154,8 @@ class SearchVM(
         try {
             if (request.debounce) delay(300L)
             results = conversationRepo.searchMessages(request.query, request.sort, request.assistantId)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             // v217 A3：原实现没有 catch —— 异常会冒泡杀掉 init 里的 collectLatest 协程，
             // 之后输入框再怎么改都不会再触发搜索（静默失效）。现在兜住并暴露成错误态。

@@ -126,6 +126,8 @@ class WebServerManager(
                 }
                 _state.value = _state.value.copy(isLoading = false)
                 Log.i(TAG, "Web server stopped")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to stop web server", e)
                 _state.value = _state.value.copy(isLoading = false, error = e.message)

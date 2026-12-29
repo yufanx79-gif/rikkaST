@@ -250,6 +250,8 @@ fun S3Tab(
                                 context.getString(R.string.backup_page_connection_success),
                                 type = ToastType.Success
                             )
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
                         } catch (e: Exception) {
                             e.printStackTrace()
                             toaster.show(

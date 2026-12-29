@@ -432,6 +432,8 @@ class ImgGenVM(
                 if (file.exists()) {
                     file.delete()
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to delete image", e)
                 _error.value = "Failed to delete image"

@@ -3,7 +3,9 @@ package me.rerere.rikkahub.data.knowledge
 import android.content.Context
 import android.net.Uri
 import android.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -219,6 +221,12 @@ class KnowledgeBaseService(
 
             Log.i(TAG, "Imported $fileName: ${parentEntities.size} parent chunks, ${childEntities.size} child chunks")
             sourceId
+        } catch (e: CancellationException) {
+            withContext(NonCancellable) {
+                try { dao.deleteSource(sourceId) } catch (_: Exception) {}
+                try { dao.deleteChunksBySource(sourceId) } catch (_: Exception) {}
+            }
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to import file: $fileName", e)
             // 清理已插入的源和chunks（避免显示空文件名但点删除崩溃）
@@ -298,16 +306,21 @@ class KnowledgeBaseService(
                     dao.deleteSource(sourceId)
                     dao.insertSource(source.copy(chunkCount = parentEntities.size))
                     imported++
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "Failed to import $name in folder", e)
                 }
             }
             Log.i(TAG, "Folder import complete: $imported files from $folderName")
-            importProgress.value = null
             imported
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to import folder: $folderName", e)
             0
+        } finally {
+            importProgress.value = null
         }
     }
 
@@ -356,6 +369,8 @@ class KnowledgeBaseService(
 
             Log.i(TAG, "Imported chat '$title': ${parentEntities.size} parent chunks, ${childEntities.size} child chunks")
             sourceId
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to import chat history", e)
             null
@@ -394,6 +409,8 @@ class KnowledgeBaseService(
 
             Log.i(TAG, "Imported text '$title': ${parentEntities.size} parent chunks, ${childEntities.size} child chunks")
             sourceId
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to import text", e)
             null
@@ -442,36 +459,41 @@ class KnowledgeBaseService(
         Log.i(TAG, "Embedding ${chunks.size} unembedded chunks (local=$useLocal)...")
         embeddingProgress.value = EmbeddingProgress(chunks.size, 0)
         val batchSize = if (useLocal) 8 else 5
-        chunks.chunked(batchSize).forEachIndexed { batchIndex, batch ->
-            embeddingProgress.value = EmbeddingProgress(chunks.size, batchIndex * batchSize)
-            try {
-                val texts = batch.map { it.text }
-                val (embeddings, err) = computeEmbeddings(texts, settings, isQuery = false)
-                if (embeddings == null) {
-                    Log.w(TAG, "Batch $batchIndex embedding skipped: $err")
-                    return@forEachIndexed
-                }
-                embeddings.forEachIndexed { i, embedding ->
-                    if (i < batch.size) {
-                        writableDb.execSQL(
-                            "UPDATE knowledge_chunks SET embedding = ?, embedding_dim = ? WHERE id = ?",
-                            arrayOf(
-                                KnowledgeChunkEntity.floatsToBytes(embedding),
-                                embedding.size,
-                                batch[i].id
+        try {
+            chunks.chunked(batchSize).forEachIndexed { batchIndex, batch ->
+                embeddingProgress.value = EmbeddingProgress(chunks.size, batchIndex * batchSize)
+                try {
+                    val texts = batch.map { it.text }
+                    val (embeddings, err) = computeEmbeddings(texts, settings, isQuery = false)
+                    if (embeddings == null) {
+                        Log.w(TAG, "Batch $batchIndex embedding skipped: $err")
+                        return@forEachIndexed
+                    }
+                    embeddings.forEachIndexed { i, embedding ->
+                        if (i < batch.size) {
+                            writableDb.execSQL(
+                                "UPDATE knowledge_chunks SET embedding = ?, embedding_dim = ? WHERE id = ?",
+                                arrayOf(
+                                    KnowledgeChunkEntity.floatsToBytes(embedding),
+                                    embedding.size,
+                                    batch[i].id
+                                )
                             )
-                        )
-                        synchronized(decodedEmbeddings) {
-                            decodedEmbeddings.remove(batch[i].id)
+                            synchronized(decodedEmbeddings) {
+                                decodedEmbeddings.remove(batch[i].id)
+                            }
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.e(TAG, "Failed to embed batch $batchIndex", e)
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to embed batch $batchIndex", e)
             }
+            Log.i(TAG, "Embedding complete: ${chunks.size} chunks")
+        } finally {
+            embeddingProgress.value = null
         }
-        Log.i(TAG, "Embedding complete: ${chunks.size} chunks")
-        embeddingProgress.value = null
         null
     }
 
@@ -580,6 +602,8 @@ class KnowledgeBaseService(
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Embedding search failed: ${e.message}")
             }
@@ -633,6 +657,8 @@ class KnowledgeBaseService(
             if (settings.displaySetting.autoEmbedOnImport) {
                 ensureEmbeddings(settings)
             }
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Exception) { }
     }
 
@@ -642,6 +668,9 @@ class KnowledgeBaseService(
             val chunks = dao.getChunksBySource(sourceId)
             if (chunks.isEmpty()) return@withContext null
             ensureEmbeddings(settings)
+        } catch (e: CancellationException) {
+            embeddingProgress.value = null
+            throw e
         } catch (e: Exception) {
             embeddingProgress.value = null
             Log.e(TAG, "Failed to embed source $sourceId", e)
@@ -655,6 +684,8 @@ class KnowledgeBaseService(
             val source = dao.getSourceById(sourceId) ?: return@withContext
             dao.insertSource(source.copy(name = newName))
             Log.i(TAG, "Renamed source $sourceId → $newName")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to rename source $sourceId", e)
         }
@@ -666,6 +697,8 @@ class KnowledgeBaseService(
             val source = dao.getSourceById(sourceId) ?: return@withContext
             dao.insertSource(source.copy(tags = tags))
             Log.i(TAG, "Updated tags for source $sourceId: $tags")
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.e(TAG, "Failed to update tags for $sourceId", e)
         }
@@ -803,6 +836,8 @@ class KnowledgeBaseService(
                             cursor.close()
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (_: Exception) {}
             }
 
@@ -833,6 +868,8 @@ class KnowledgeBaseService(
             }
             finalResults
 
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Log.w(TAG, "searchForInjection failed", e)
             emptyList()
@@ -878,6 +915,8 @@ class KnowledgeBaseService(
                     }
                 }
                 results
+            } catch (e: CancellationException) {
+                throw e
             } catch (_: Exception) {
                 emptyList()
             }
@@ -1008,6 +1047,9 @@ class KnowledgeBaseService(
             synchronized(decodedEmbeddings) { decodedEmbeddings.clear() }
             synchronized(searchMemo) { searchMemo.clear() }
             ensureEmbeddings(settings)
+        } catch (e: CancellationException) {
+            embeddingProgress.value = null
+            throw e
         } catch (e: Exception) {
             embeddingProgress.value = null
             Log.e(TAG, "rebuildAllEmbeddings failed", e)

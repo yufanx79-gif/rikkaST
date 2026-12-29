@@ -84,6 +84,8 @@ fun ImportExportTab(
                     } finally {
                         tempFile.delete()
                     }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     e.printStackTrace()
                     toaster.show(message = e.message ?: "导出上游兼容备份包失败", type = ToastType.Error)
