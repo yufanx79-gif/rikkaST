@@ -69,9 +69,8 @@ class StreamChunkHandler(private val model: Model? = null) {
      * @throws IllegalArgumentException 当 [messages] 为空时抛出
      */
     fun handle(messages: List<UIMessage>, chunk: StreamChunk): List<UIMessage> {
-        require(messages.isNotEmpty()) { "messages must not be empty" }
-
-        val targetMessages = if (messages.last().role != MessageRole.ASSISTANT) {
+        // 第 0 楼开场白重生成会传入空历史列表；按 GenerationLoop / ChatService 约定自动补建一条助手消息。
+        val targetMessages = if (messages.isEmpty() || messages.last().role != MessageRole.ASSISTANT) {
             messages + UIMessage(modelId = model?.id, role = MessageRole.ASSISTANT, parts = emptyList())
         } else {
             messages

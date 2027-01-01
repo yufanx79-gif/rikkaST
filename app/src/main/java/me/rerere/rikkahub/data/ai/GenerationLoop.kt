@@ -1354,6 +1354,18 @@ class GenerationLoop(
             enabledPresetGroups(assistant, settings, conversationModeInjectionIds),
         )
         var internalMessages = transformedMessages
+        // 第 0 楼（开场白）重生成时历史为空；若预设也未产生 user 轮次，
+        // Gemini / Anthropic 及严格 OpenAI 中转会拒绝空或纯 system 请求。
+        // 仅在出站 internalMessages 末尾补一条 synthetic user 触发指令，绝不写入聊天记录。
+        if (generationType == me.rerere.rikkahub.data.model.GenerationType.REGENERATE &&
+            messages.isEmpty() &&
+            internalMessages.none { it.role == MessageRole.USER }
+        ) {
+            TavernRuntimeManager.appendLog("info", "[regenerate] floor-0 empty history -> injecting synthetic user opening trigger")
+            internalMessages = internalMessages +
+                UIMessage.user(prompt = "Please write an opening message for this roleplay scene, staying in character.")
+                    .copy(isSynthetic = true)
+        }
         // 主动记忆提醒放在末尾而不是 system：不注入的轮次前缀完全不变，注入的轮次只在末尾多一段，
         // 不会被 DeepSeek 的前缀缓存判成整段失效。
         if (proactiveMemoryReminder != null) {

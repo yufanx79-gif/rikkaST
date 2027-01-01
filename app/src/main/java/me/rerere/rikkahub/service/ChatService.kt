@@ -1689,8 +1689,13 @@ class ChatService(
                     if (regenerateAssistantMsg) {
                         val nodeIndex = conversation.messageNodes.indexOfFirst { it.id == node.id }
                         if (nodeIndex <= 0) {
-                            // 第 0 楼没有可截断的上文，直接整轮重生成（等价于空 messageRange）
-                            handleMessageComplete(conversationId, generationType = GenerationType.REGENERATE)
+                            // 第 0 楼没有可截断的上文，必须显式传入空区间（IntRange.EMPTY）：
+                            // 否则 null 会把旧开场白 [assistant] 当成历史发给上游（易 400）且新增第 1 楼而非第 0 楼分支。
+                            handleMessageComplete(
+                                conversationId,
+                                messageRange = IntRange.EMPTY,
+                                generationType = GenerationType.REGENERATE,
+                            )
                         } else {
                             handleMessageComplete(
                                 conversationId,
@@ -2355,14 +2360,16 @@ class ChatService(
                 processingStatus = session.processingStatus,
                 messages = conversation.currentMessages.let { list ->
                     if (messageRange != null) {
-                        // [v243 BUGFIX B1] 越界防护：messageRange 是 messageNodes 的下标区间，
-                        // 而这里切的是 currentMessages；两者长度在 swipe / fork / 分支编辑后可能不一致，
-                        // 旧写法 subList(start, endInclusive + 1) 会抛 IndexOutOfBoundsException。
-                        // nodeIndex == 0（重新生成助手预设开场白）时区间是空的，切片结果就是空列表 ——
-                        // 由 StreamChunkHandler.handle() 的空列表分支兜底成「一条新助手消息」。
-                        val from = messageRange.start.coerceIn(0, list.size)
-                        val to = (messageRange.endInclusive + 1).coerceIn(from, list.size)
-                        list.subList(from, to).toList()
+                        if (messageRange.isEmpty()) {
+                            emptyList()
+                        } else {
+                            // [v243 BUGFIX B1] 越界防护：messageRange 是 messageNodes 的下标区间，
+                            // 而这里切的是 currentMessages；两者长度在 swipe / fork / 分支编辑后可能不一致，
+                            // 旧写法 subList(start, endInclusive + 1) 会抛 IndexOutOfBoundsException。
+                            val from = messageRange.start.coerceIn(0, list.size)
+                            val to = (messageRange.endInclusive + 1).coerceIn(from, list.size)
+                            list.subList(from, to).toList()
+                        }
                     } else {
                         list
                     }
