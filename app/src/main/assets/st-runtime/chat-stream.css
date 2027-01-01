@@ -1,3 +1,11 @@
+/*
+ * rikkaST Route 3 Single-WebView Chat Stream Styles
+ * Architectural patterns adapted from TauriTavern (9e19cdf, AGPL-3.0) and Luker (a2261b1, AGPL-3.0):
+ * - Avoid content-visibility: auto on #chat > .mes (prevents scrollHeight underestimation / jump).
+ * - Use flex-shrink: 0; contain: layout style; and overscroll-behavior: contain.
+ * - RikkaHub ChainOfThought-parity collapsible reasoning card with explicit chevron affordance.
+ */
+
 :root {
   --rikka-bg: #ffffff;
   --rikka-fg: #1d1b20;
@@ -13,6 +21,7 @@
   --rikka-pad-top: 72px;
   --rikka-pad-bottom: 112px;
   --rikka-font-scale: 1;
+  --rikka-panel-vh: 720px;
   --rikka-show-assistant-bubble: 1;
   --SmartThemeBodyColor: var(--rikka-fg);
   --SmartThemeBorderColor: var(--rikka-border);
@@ -63,8 +72,15 @@ html, body {
   height: 100%;
   overflow-y: auto;
   overflow-x: hidden;
+  overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
+  overflow-anchor: auto;
+  touch-action: pan-y;
   padding: calc(var(--rikka-pad-top) + 12px) 14px calc(var(--rikka-pad-bottom) + 20px) 14px;
+}
+
+#chat[data-rikka-bootstrapping="true"] {
+  overflow-anchor: none;
 }
 
 #chat-bottom-sentinel {
@@ -81,20 +97,17 @@ html, body {
   padding: 36px 20px;
 }
 
-/* SillyTavern 1.19.0 parity structure */
+/* SillyTavern parity structure without content-visibility: auto (avoids scrollHeight jump) */
 .mes {
   display: flex;
   flex-direction: column;
   gap: 6px;
   width: 100%;
+  flex-shrink: 0;
   position: relative;
   color: var(--rikka-fg);
+  contain: layout style;
   transition: opacity 0.18s ease;
-}
-
-.mes.auto_hide:not(.last_mes) {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 120px;
 }
 
 .mes[is_system="true"] {
@@ -202,40 +215,107 @@ html, body {
   background: var(--rikka-surface-user);
 }
 
+/* RikkaHub ChainOfThought-parity collapsible reasoning card */
 .mes_reasoning_details {
   border-radius: 12px;
   border: 1px solid var(--rikka-border);
   background: var(--rikka-surface-elevated);
   overflow: hidden;
+  width: fit-content;
+  max-width: 100%;
+  transition: border-color 0.16s ease, background-color 0.16s ease;
+}
+
+.mes_reasoning_details[open] {
+  width: 100%;
 }
 
 .mes_reasoning_summary {
   list-style: none;
   cursor: pointer;
-  padding: 7px 10px;
-  font-size: 12px;
+  padding: 7px 11px;
+  font-size: 12.5px;
   font-weight: 600;
   color: var(--rikka-muted);
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+  gap: 7px;
+  width: 100%;
   user-select: none;
+  line-height: 1.3;
 }
 
 .mes_reasoning_summary::-webkit-details-marker {
   display: none;
 }
 
-.mes_reasoning {
-  padding: 0 10px 9px 10px;
-  font-size: 0.88em;
-  color: var(--rikka-muted);
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  border-top: 1px dashed var(--rikka-border);
-  padding-top: 8px;
+.mes_reasoning_summary::marker {
+  content: "";
 }
+
+.mes_reasoning_icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--rikka-primary);
+  opacity: 0.9;
+}
+
+.mes_reasoning_label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mes_reasoning_details[data-loading="true"] .mes_reasoning_label {
+  background: linear-gradient(90deg, var(--rikka-muted) 0%, var(--rikka-fg) 50%, var(--rikka-muted) 100%);
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: rikkaShimmer 1.6s linear infinite;
+}
+
+@keyframes rikkaShimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+
+.mes_reasoning_chevron {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  color: var(--rikka-muted);
+  transition: transform 0.2s ease;
+}
+
+.mes_reasoning_details[open] .mes_reasoning_chevron {
+  transform: rotate(180deg);
+}
+
+.mes_reasoning {
+  padding: 8px 11px 10px 11px;
+  font-size: 0.86em;
+  line-height: 1.5;
+  color: var(--rikka-muted);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  border-top: 1px dashed var(--rikka-border);
+}
+
+.mes_reasoning_preview {
+  white-space: pre-wrap;
+  max-height: 112px;
+  overflow-y: auto;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 84%, transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 18%, #000 84%, transparent 100%);
+}
+
+.mes_reasoning_md > :first-child { margin-top: 0; }
+.mes_reasoning_md > :last-child { margin-bottom: 0; }
+.mes_reasoning_md p { margin: 0 0 6px 0; }
 
 .mes_text {
   overflow-wrap: anywhere;
@@ -321,6 +401,7 @@ html, body {
   width: 100%;
   max-width: 100%;
   overflow-x: auto;
+  contain: layout style;
 }
 
 iframe.rikka-panel-frame {
@@ -332,6 +413,12 @@ iframe.rikka-panel-frame {
   background: transparent;
   overflow: hidden;
   border-radius: 10px;
+  min-height: 24px;
+  contain: layout style;
+}
+
+iframe.rikka-panel-frame[data-rikka-pending-frame="1"] {
+  background: linear-gradient(90deg, rgba(128,128,128,0.06), rgba(128,128,128,0.12), rgba(128,128,128,0.06));
   min-height: 44px;
 }
 
@@ -490,6 +577,7 @@ iframe.rikka-panel-frame {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-shrink: 0;
 }
 
 .chat_loading_row {
@@ -499,6 +587,7 @@ iframe.rikka-panel-frame {
   font-size: 12px;
   color: var(--rikka-muted);
   padding: 4px 6px;
+  flex-shrink: 0;
 }
 .chat_spinner {
   width: 14px;
@@ -517,6 +606,7 @@ iframe.rikka-panel-frame {
   flex-wrap: wrap;
   gap: 8px;
   padding-top: 4px;
+  flex-shrink: 0;
 }
 .chat_suggestion_chip {
   appearance: none;
