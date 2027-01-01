@@ -79,14 +79,24 @@ function convertValueType(value, type) {
     }
 }
 
+// Prototype-pollution & strict scalar coercion guards aligned with Luker (a2261b1, AGPL-3.0).
+const FORBIDDEN_VARIABLE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const STRICT_JSON_NUMBER_RE = /^[+-]?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
+function isForbiddenVariableKey(key) {
+    return FORBIDDEN_VARIABLE_KEYS.has(String(key));
+}
+
 function normalizeGetVariableValue(val) {
     if (val === undefined || val === null) return '';
     if (typeof val === 'boolean' || typeof val === 'object') return val;
-    if (typeof val === 'number') return Number.isNaN(val) ? '' : val;
+    if (typeof val === 'number') return Number.isFinite(val) ? val : '';
     if (typeof val === 'string') {
-        if (val.trim() === '') return val;
+        if (val === '' || val.trim() !== val) return val;
+        if (!STRICT_JSON_NUMBER_RE.test(val)) return val;
         const n = Number(val);
-        return Number.isNaN(n) ? val : n;
+        if (!Number.isFinite(n)) return val;
+        if (!/[.eE]/.test(val) && !Number.isSafeInteger(n)) return val;
+        return n;
     }
     return val;
 }
@@ -158,10 +168,13 @@ function computeVariableAdd(cur, value) {
 
 function readIndexedValue(val, index) {
     try {
+        if (isForbiddenVariableKey(index)) return undefined;
         const parsed = typeof val === 'string' ? JSON.parse(val) : val;
         if (parsed && typeof parsed === 'object') {
             const numIndex = Number(index);
-            const sub = Number.isNaN(numIndex) ? parsed[index] : parsed[numIndex];
+            const key = Number.isNaN(numIndex) ? String(index) : numIndex;
+            if (!Object.prototype.hasOwnProperty.call(parsed, key)) return undefined;
+            const sub = parsed[key];
             return typeof sub === 'object' ? JSON.stringify(sub) : sub;
         }
     } catch (_e) {
@@ -187,6 +200,9 @@ function writeIndexedValue(cur, value, args) {
         } else {
             return { ok: false, stored: cur };
         }
+    }
+    if (isForbiddenVariableKey(args.index)) {
+        return { ok: false, stored: cur };
     }
     const numIndex = Number(args.index);
     const typedValue = convertValueType(value, args.as);
@@ -217,6 +233,7 @@ export function setLocalVariable(key, value, args = {}) {
     if (!key) {
         throw new Error('Variable name cannot be empty or undefined.');
     }
+    if (isForbiddenVariableKey(key)) return value;
     try {
         const hasIndex = Boolean(args && args.index !== undefined && args.index !== null);
         let finalValue = value;
@@ -307,6 +324,7 @@ export function setGlobalVariable(key, value, args = {}) {
     if (!key) {
         throw new Error('Variable name cannot be empty or undefined.');
     }
+    if (isForbiddenVariableKey(key)) return value;
     try {
         const hasIndex = Boolean(args && args.index !== undefined && args.index !== null);
         let finalValue = value;

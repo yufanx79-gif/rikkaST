@@ -350,9 +350,12 @@ function evalSingleMacro(innerRaw, env, nonce) {
         case 'weekday':
             return ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][new Date().getDay()];
         case 'getvar':
-            return String(local[args[0]] ?? '');
+            if (args[0] === '__proto__' || args[0] === 'constructor' || args[0] === 'prototype') return '';
+            return Object.prototype.hasOwnProperty.call(local, args[0]) ? String(local[args[0]] ?? '') : '';
         case 'setvar':
-            if (args[0] !== undefined) local[args[0]] = String(args[1] ?? '');
+            if (args[0] !== undefined && args[0] !== '__proto__' && args[0] !== 'constructor' && args[0] !== 'prototype') {
+                local[args[0]] = String(args[1] ?? '');
+            }
             return '';
         case 'hasvar':
         case 'varexists':
@@ -363,7 +366,7 @@ function evalSingleMacro(innerRaw, env, nonce) {
             return '';
         case 'addvar': {
             const k = args[0];
-            if (k !== undefined) {
+            if (k !== undefined && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
                 const cur = local[k];
                 const add = args[1] ?? '';
                 const n1 = Number(cur ?? 0);
@@ -376,7 +379,7 @@ function evalSingleMacro(innerRaw, env, nonce) {
         }
         case 'incvar': {
             const k = args[0];
-            if (k !== undefined) {
+            if (k !== undefined && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
                 const next = (Number(local[k]) || 0) + 1;
                 local[k] = String(next);
                 return String(next);
@@ -385,7 +388,7 @@ function evalSingleMacro(innerRaw, env, nonce) {
         }
         case 'decvar': {
             const k = args[0];
-            if (k !== undefined) {
+            if (k !== undefined && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
                 const next = (Number(local[k]) || 0) - 1;
                 local[k] = String(next);
                 return String(next);
@@ -393,9 +396,12 @@ function evalSingleMacro(innerRaw, env, nonce) {
             return '';
         }
         case 'getglobalvar':
-            return String(global[args[0]] ?? '');
+            if (args[0] === '__proto__' || args[0] === 'constructor' || args[0] === 'prototype') return '';
+            return Object.prototype.hasOwnProperty.call(global, args[0]) ? String(global[args[0]] ?? '') : '';
         case 'setglobalvar':
-            if (args[0] !== undefined) global[args[0]] = String(args[1] ?? '');
+            if (args[0] !== undefined && args[0] !== '__proto__' && args[0] !== 'constructor' && args[0] !== 'prototype') {
+                global[args[0]] = String(args[1] ?? '');
+            }
             return '';
         case 'hasglobalvar':
         case 'globalvarexists':
@@ -406,7 +412,7 @@ function evalSingleMacro(innerRaw, env, nonce) {
             return '';
         case 'addglobalvar': {
             const k = args[0];
-            if (k !== undefined) {
+            if (k !== undefined && k !== '__proto__' && k !== 'constructor' && k !== 'prototype') {
                 const cur = global[k];
                 const add = args[1] ?? '';
                 const n1 = Number(cur ?? 0);
