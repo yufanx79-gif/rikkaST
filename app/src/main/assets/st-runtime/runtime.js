@@ -8161,6 +8161,12 @@ function installPanelMode() {
                     const isExternalHttp = /^https?:\/\//i.test(origSrc) &&
                         !origSrc.includes('appassets.androidplatform.net') &&
                         !origSrc.includes('st.rikka.local');
+                    const hasCardOnError = typeof t2.onerror === 'function' || (t2.hasAttribute && t2.hasAttribute('onerror'));
+                    // 若角色卡自身已绑定 img.onerror / imgChain 回退链且当前为外链图床，
+                    // 优先放行卡片自有回退（如 gcore -> testingcf、别名切换），避免 capture 阶段 stopImmediatePropagation 抢跑劫持。
+                    if (isExternalHttp && hasCardOnError) {
+                        return;
+                    }
                     if (isExternalHttp) {
                         const noQuery = origSrc.split('?')[0];
                         const extMatch = noQuery.match(/\.(png|webp|jpg|jpeg|gif)$/i);

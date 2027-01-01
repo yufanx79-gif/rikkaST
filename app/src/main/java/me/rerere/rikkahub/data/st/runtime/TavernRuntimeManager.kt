@@ -2155,9 +2155,15 @@ object TavernRuntimeManager {
                 }
             }
         }
-        // 4) 若请求为 /characters/<id>.png 或当前角色头像别名，回退解析当前助手的 Avatar.Image
-        if (clean.startsWith("characters/") || queryTarget.endsWith(".png", ignoreCase = true)) {
-            resolveActiveAssistantAvatarFile(ctx, explicitAssistantId ?: activeAst?.id)?.let { return it }
+        // 4) 仅对显式 /characters/ 或当前助手精确头像别名 (<id>.png) 回退解析 Avatar.Image；
+        //    严禁对任意缺失的立绘/CG .png（如 /charx_assets/lookup/missing.png）返回 HTTP 200 封面/背景图，
+        //    否则会顶替立绘为聊天背景并阻断角色卡自身 img.onerror 回退链。
+        val resolvedAstId = explicitAssistantId ?: activeAst?.id
+        val baseTarget = queryTarget.substringAfterLast('/')
+        val isExactAvatarAlias = resolvedAstId != null &&
+            baseTarget.equals("$resolvedAstId.png", ignoreCase = true)
+        if (clean.startsWith("characters/") || isExactAvatarAlias) {
+            resolveActiveAssistantAvatarFile(ctx, resolvedAstId)?.let { return it }
         }
         return null
     }

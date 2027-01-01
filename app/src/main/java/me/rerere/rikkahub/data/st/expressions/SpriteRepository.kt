@@ -126,9 +126,15 @@ object SpriteRepository {
         if (assistantId != null) {
             searchInDir(File(File(context.filesDir, CHARX_ROOT), assistantId.toString()))?.let { return it }
             searchInDir(File(File(context.filesDir, SPRITE_ROOT), assistantId.toString()))?.let { return it }
+            // 指定助手时仅额外查找共享用户图床目录，严禁跨助手串图（防止误加载其他角色立绘/背景）
+            val userImages = File(File(context.filesDir, "tavern-user"), "images")
+            if (userImages.isDirectory) {
+                searchInDir(userImages)?.let { return it }
+            }
+            return null
         }
 
-        // 回退扫描所有助手的 charx_assets 与 sprites 目录，以及 tavern-user/images
+        // 未指定助手作用域时才扫描全局目录
         listOf(
             File(context.filesDir, CHARX_ROOT),
             File(context.filesDir, SPRITE_ROOT),
