@@ -33,6 +33,18 @@ of its respective license; all rights remain with the respective copyright holde
 - Source: https://github.com/rikkahub/rikkahub
 - Note: 本项目是其定制分支；逐文件差异见 [DIVERGENCE.md](DIVERGENCE.md)。
 
+### TauriTavern（架构与契约参考）
+- Copyright (C) Darkatse and TauriTavern contributors
+- License: **GNU Affero General Public License v3.0**
+- Source: https://github.com/Darkatse/TauriTavern（参考基线 `9e19cdf`）
+- Note: 路线 ③（`chat-stream.{html,css,js}` / `SingleWebViewChatStream.kt`）借鉴其聊天面契约（禁止 `.mes` 使用 `content-visibility: auto`、tail-first 1 iframe/rAF 限流、手势滚动挂起、同源 `window._`/`jQuery`/`TavernHelper` ABI、分层返回钩子）。
+
+### Luker（架构与行为契约参考）
+- Copyright (C) funnycups and Luker contributors
+- License: **GNU Affero General Public License v3.0**
+- Source: https://github.com/funnycups/Luker（参考基线 `2.11.0-rc.3` / `a2261b1`）
+- Note: `st-compat/variables.js`、`st-compat/macros/engine/MacroCstWalker.js` 与 `chat-stream.css` 参考其原型污染防护、严格标量保真（前导零/超大整数）与消息容器 `contain: layout style` 约束。
+
 ---
 
 ## 2. SQLite FTS5 中文分词器
