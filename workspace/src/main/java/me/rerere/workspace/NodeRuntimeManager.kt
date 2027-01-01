@@ -131,7 +131,7 @@ class NodeRuntimeManager(
         // Preserve already-extracted Node.js if present from a prior attempt
         val hadExtractedNode = File(existingNodeDir, "bin/node").exists()
         if (hadExtractedNode) {
-            preservedNodeDir.deleteRecursively()
+            preservedNodeDir.deleteRecursivelyNoFollow()
             if (!existingNodeDir.renameTo(preservedNodeDir)) {
                 existingNodeDir.copyRecursively(preservedNodeDir, overwrite = true)
             }
@@ -189,10 +189,10 @@ class NodeRuntimeManager(
             if (hadExtractedNode && File(preservedNodeDir, "bin/node").exists()) {
                 val targetNodeDir = File(linuxDir, "usr/local/node")
                 targetNodeDir.parentFile?.mkdirs()
-                targetNodeDir.deleteRecursively()
+                targetNodeDir.deleteRecursivelyNoFollow()
                 if (!preservedNodeDir.renameTo(targetNodeDir)) {
                     preservedNodeDir.copyRecursively(targetNodeDir, overwrite = true)
-                    preservedNodeDir.deleteRecursively()
+                    preservedNodeDir.deleteRecursivelyNoFollow()
                 }
                 restoreNodeExecutablePermissionsAndLinks(linuxDir, targetNodeDir)
                 appendLog("[rootfs] restored preserved /usr/local/node into rootfs")
@@ -326,7 +326,7 @@ class NodeRuntimeManager(
         val linuxDir = workspaceManager.linuxDir(root)
         val tempDir = workspaceManager.tempDir(root).apply { mkdirs() }
         val stagingDir = File(tempDir, "node-extract-staging").apply {
-            deleteRecursively()
+            deleteRecursivelyNoFollow()
             mkdirs()
         }
 
@@ -347,13 +347,13 @@ class NodeRuntimeManager(
 
             val targetNodeDir = File(linuxDir, "usr/local/node")
             targetNodeDir.parentFile?.mkdirs()
-            targetNodeDir.deleteRecursively()
+            targetNodeDir.deleteRecursivelyNoFollow()
             if (!extractedRoot.renameTo(targetNodeDir)) {
                 extractedRoot.copyRecursively(targetNodeDir, overwrite = true)
             }
             restoreNodeExecutablePermissionsAndLinks(linuxDir, targetNodeDir)
         } finally {
-            stagingDir.deleteRecursively()
+            stagingDir.deleteRecursivelyNoFollow()
         }
 
         onProgress("Running node & npm execution self-test")

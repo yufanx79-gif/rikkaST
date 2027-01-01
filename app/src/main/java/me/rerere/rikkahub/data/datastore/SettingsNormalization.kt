@@ -159,10 +159,13 @@ internal fun Settings.withoutInvalidReferences(): Settings {
             nextProviders.forEach { p -> p.models.forEach { m -> set.add(m.id) } }
         }
     }
-    val nextFavorites = if (favoriteModels.isEmpty() || favoriteModels.all { it in validModelIds.value }) {
+    val nextFavorites = if (
+        favoriteModels.isEmpty() ||
+        (favoriteModels.all { it in validModelIds.value } && favoriteModels.distinct().size == favoriteModels.size)
+    ) {
         favoriteModels
     } else {
-        favoriteModels.filter { it in validModelIds.value }
+        favoriteModels.filter { it in validModelIds.value }.distinct()
     }
 
     val nextModeInjections = distinctByKeepingIdentity(modeInjections) { it.id }

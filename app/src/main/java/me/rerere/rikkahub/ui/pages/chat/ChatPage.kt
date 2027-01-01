@@ -760,8 +760,9 @@ fun ChatPage(
     }
 
     // Clear input focus so popup transitions cannot reopen the keyboard.
-    LaunchedEffect(drawerState.isOpen) {
-        if (drawerState.isOpen) {
+    // 监听 targetValue 而非 isOpen，抽屉刚开始滑动就立刻收起键盘 (rikkahub ec23f9c3)
+    LaunchedEffect(drawerState.targetValue) {
+        if (drawerState.targetValue == DrawerValue.Open) {
             focusManager.clearFocus(force = true)
             softwareKeyboardController?.hide()
         }

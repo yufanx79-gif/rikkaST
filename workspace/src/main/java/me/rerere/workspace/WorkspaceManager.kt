@@ -6,6 +6,7 @@ import java.io.OutputStream
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
 
 class WorkspaceManager(
     private val baseDir: File,
@@ -45,7 +46,7 @@ class WorkspaceManager(
 
     fun rootfsShell(root: String): String = rootfsShell(linuxDir(root))
 
-    fun deleteWorkspace(root: String): Boolean = workspaceDir(root).deleteRecursively()
+    fun deleteWorkspace(root: String): Boolean = workspaceDir(root).deleteRecursivelyNoFollow()
 
     fun listFiles(
         root: String,
@@ -239,11 +240,18 @@ class WorkspaceManager(
             val root = dir.name
             if (!root.matches(ROOT_NAME_REGEX)) continue
             // PRoot temp files
-            tempDir(root).let { if (it.exists()) it.deleteRecursively() }
-            // Rootfs /tmp and /var/tmp
-            File(linuxDir(root), "tmp").let { if (it.exists()) it.deleteRecursively() }
-            File(linuxDir(root), "var/tmp").let { if (it.exists()) it.deleteRecursively() }
+            deleteTempDir(tempDir(root))
+            // Rootfs /tmp and /var/tmp (never follow symlinks, rikkahub 5b0ce000)
+            val linuxDir = linuxDir(root)
+            deleteTempDir(File(linuxDir, "tmp"))
+            if (!Files.isSymbolicLink(File(linuxDir, "var").toPath())) {
+                deleteTempDir(File(linuxDir, "var/tmp"))
+            }
         }
+    }
+
+    private fun deleteTempDir(dir: File) {
+        if (Files.isDirectory(dir.toPath(), LinkOption.NOFOLLOW_LINKS)) dir.deleteRecursivelyNoFollow()
     }
 
     companion object {
