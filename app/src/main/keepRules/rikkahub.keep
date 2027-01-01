@@ -34,8 +34,13 @@
 -keep class com.fasterxml.jackson.** { *; }
 -keep class com.auth0.jwt.** { *; }
 
-# Keep JlatexMath
--keep class org.scilab.forge.jlatexmath.** { *; }
+# JLatexMath looks up \newcommand macros and the Greek/Cyrillic alphabet registrations by class name.
+-keep class org.scilab.forge.jlatexmath.NewCommandMacro {
+    <init>();
+    java.lang.String executeMacro(org.scilab.forge.jlatexmath.TeXParser, java.lang.String[]);
+}
+-keep class org.scilab.forge.jlatexmath.cyrillic.CyrillicRegistration { <init>(); }
+-keep class org.scilab.forge.jlatexmath.greek.GreekRegistration { <init>(); }
 
 # rikkaST keep rules
 -keep class me.rerere.rikkahub.data.ai.python.PythonBridge { *; }
