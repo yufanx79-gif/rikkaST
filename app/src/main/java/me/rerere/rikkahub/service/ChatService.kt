@@ -2588,6 +2588,17 @@ class ChatService(
                     conversationId,
                     title = context.getString(R.string.error_title_generation),
                 )
+            } else if (it is OutOfMemoryError) {
+                // 组装请求体时一次性分配过大（如多张原图 base64）会触发 OOM；抛出后大分配随栈展开释放，提示用户缩减图片或新建对话 (rikkahub f37f66b3)
+                addError(
+                    IllegalStateException(
+                        "Out of memory while building the request. The conversation likely contains too many " +
+                            "or too large images; remove some of them or start a new conversation.",
+                        it,
+                    ),
+                    conversationId,
+                    title = context.getString(R.string.error_title_generation),
+                )
             } else {
                 addError(it, conversationId, title = context.getString(R.string.error_title_generation))
             }
