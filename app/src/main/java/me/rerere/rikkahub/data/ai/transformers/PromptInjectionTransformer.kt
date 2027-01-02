@@ -1084,9 +1084,13 @@ internal fun collectInjections(
         val charName = assistant.tavernData?.nickname?.takeIf { it.isNotBlank() } ?: assistant.name
         val resolvedUserName = userName.ifBlank { "User" }
         val wiMacroSub: (String) -> String = { s ->
-            val basic = s.replace("{{char}}", charName, ignoreCase = true)
-                .replace("{{user}}", resolvedUserName, ignoreCase = true)
-            macroSubstitute?.invoke(basic) ?: basic
+            if (!s.contains("{{")) {
+                s
+            } else {
+                val basic = s.replace("{{char}}", charName, ignoreCase = true)
+                    .replace("{{user}}", resolvedUserName, ignoreCase = true)
+                macroSubstitute?.invoke(basic) ?: basic
+            }
         }
 
         // 记录每条目的所属世界书名与 sortedEntries 中的策略位次（保留 worldInfoCharacterStrategy 顺序）
@@ -1434,6 +1438,12 @@ internal fun collectInjections(
             PromptInjectionTransformer.recordActivatedAutomationIds(scopeKey ?: "${assistant.id}:default", autoIds)
         }
 
+        val wiPromptScripts = regexScripts.filter {
+            !it.disabled && it.promptOnly && RegexPlacement.WORLD_INFO in it.placement
+        }
+        val wiRegexStartNs = System.nanoTime()
+        var slowestEntryName = ""
+        var slowestEntryMs = 0L
         val finalActivatedForEvent = mutableListOf<PromptInjection.RegexInjection>()
         for (entry in activatedEntries) {
             if ("worldInfoBefore" in disabledMarkers && entry.position == InjectionPosition.BEFORE_CHARACTER) {
@@ -1442,16 +1452,23 @@ internal fun collectInjections(
             if ("worldInfoAfter" in disabledMarkers && entry.position == InjectionPosition.AFTER_CHARACTER) {
                 continue
             }
-            val regexedContent = if (regexScripts.isNotEmpty() && entry.content.isNotEmpty()) {
-                RegexScriptEngine.getRegexedString(
+            val regexedContent = if (wiPromptScripts.isNotEmpty() && entry.content.isNotEmpty()) {
+                val t0 = System.nanoTime()
+                val out = RegexScriptEngine.getRegexedString(
                     rawString = entry.content,
-                    scripts = regexScripts,
+                    scripts = wiPromptScripts,
                     placement = RegexPlacement.WORLD_INFO,
                     isMarkdown = false,
                     isPrompt = true,
                     depth = if (entry.position == InjectionPosition.AT_DEPTH) entry.injectDepth else null,
                     substitute = wiMacroSub,
                 )
+                val dtMs = (System.nanoTime() - t0) / 1_000_000L
+                if (dtMs > slowestEntryMs) {
+                    slowestEntryMs = dtMs
+                    slowestEntryName = entry.name
+                }
+                out
             } else {
                 entry.content
             }
@@ -1468,6 +1485,7 @@ internal fun collectInjections(
             }
             finalActivatedForEvent.add(formattedEntry)
         }
+        val wiRegexMs = (System.nanoTime() - wiRegexStartNs) / 1_000_000L
 
         // 对齐上游 world-info.js:5274 `timedEffects.setTimedEffects(allActivatedEntries)`：
         // dry run 绝不修改 timedEffects 状态。
@@ -1501,13 +1519,24 @@ internal fun collectInjections(
 
         // 对齐上游 world-info.js:900-903 `WORLD_INFO_ACTIVATED`：
         // 仅在非 dry-run 且有激活条目时广播，供 JS-Slash-Runner WI Tracer 与 LittleWhiteBox 消费。
+        var wiEventMs = 0L
         if (!isDryRun && finalActivatedForEvent.isNotEmpty()) {
+            val evStartNs = System.nanoTime()
             worldInfoEventSink?.invoke(
                 TavernWorldInfoEvents.EVENT_WORLD_INFO_ACTIVATED,
                 TavernWorldInfoEvents.activatedPayload(
                     entries = finalActivatedForEvent,
                     worldByEntryId = worldByEntryId,
                 ),
+            )
+            wiEventMs = (System.nanoTime() - evStartNs) / 1_000_000L
+        }
+        if (wiRegexMs + wiEventMs >= 200L) {
+            TavernRuntimeManager.appendLog(
+                "warn",
+                "[worldinfo] slow post-process regexMs=$wiRegexMs eventMs=$wiEventMs " +
+                    "entries=${activatedEntries.size} wiScripts=${wiPromptScripts.size} " +
+                    "allScripts=${regexScripts.size} slowest=$slowestEntryName(${slowestEntryMs}ms)",
             )
         }
     }

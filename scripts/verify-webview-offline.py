@@ -316,6 +316,108 @@ def test_chat_stream(browser):
     assert compat_and_anchor["hasParentGlobals"], "Missing host-level SillyTavern/TavernHelper/tavern_events"
     assert abs(compat_and_anchor["delta"] - 450) <= 2, f"Scroll anchor failed on iframe resize: {compat_and_anchor}"
 
+    # Verify __rikkaChatStreamInsets updates CSS vars without reloading iframe, unboxed HTML panel, footer pill, and viewport shrink bottom-stick
+    layout_checks = page.evaluate("""() => {
+        const beforeBoot = document.querySelector('iframe')?.contentWindow?.__bootId || '';
+        window.__rikkaChatStreamInsets(40, 80);
+        const padTop = document.documentElement.style.getPropertyValue('--rikka-pad-top');
+        const padBottom = document.documentElement.style.getPropertyValue('--rikka-pad-bottom');
+        const afterBoot = document.querySelector('iframe')?.contentWindow?.__bootId || '';
+        const panelBlock = document.querySelector('.mes[data-node-id="n-1"] .mes_block');
+        const panelCs = panelBlock ? getComputedStyle(panelBlock) : null;
+        const footerEl = document.querySelector('.mes[data-node-id="n-1"] .mes_footer');
+        const footerCs = footerEl ? getComputedStyle(footerEl) : null;
+        const chNameEl = document.querySelector('.mes[data-node-id="n-1"] .ch_name');
+        const chNameCs = chNameEl ? getComputedStyle(chNameEl) : null;
+        return {
+            insetOk: padTop === '40px' && padBottom === '80px' && beforeBoot === afterBoot,
+            hasHtmlPanelClass: !!(panelBlock && panelBlock.classList.contains('has-html-panel')),
+            panelBg: panelCs ? panelCs.backgroundColor : '',
+            panelPadding: panelCs ? panelCs.paddingTop : '',
+            footerBg: footerCs ? footerCs.backgroundColor : '',
+            chNameBg: chNameCs ? chNameCs.backgroundColor : '',
+        };
+    }""")
+    assert layout_checks["insetOk"], f"__rikkaChatStreamInsets failed or reloaded iframe: {layout_checks}"
+    assert layout_checks["hasHtmlPanelClass"], f"Missing .has-html-panel class: {layout_checks}"
+    assert layout_checks["panelBg"] == "rgba(0, 0, 0, 0)" and layout_checks["panelPadding"] == "0px", f"Double-box outer bubble still present: {layout_checks}"
+    assert layout_checks["footerBg"] not in ("", "rgba(0, 0, 0, 0)"), f"Footer missing pill backdrop: {layout_checks}"
+    assert layout_checks["chNameBg"] not in ("", "rgba(0, 0, 0, 0)"), f"Header name missing pill backdrop: {layout_checks}"
+
+    # Verify generic jsDelivr -> raw.githubusercontent.com fallback in host, Shadow DOM, iframe, onerror-remove, pass-through on raw fail, and reused img element
+    import base64
+    TINY_PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+    gh_hits = []
+    def gh_router(route):
+        url = route.request.url
+        if "jsdelivr.net/gh/" in url:
+            route.fulfill(status=403, body="blocked")
+        elif "raw.githubusercontent.com/demo/repo/main/ok" in url or "raw.githubusercontent.com/demo/repo/main/second" in url:
+            gh_hits.append(url)
+            route.fulfill(status=200, content_type="image/png", body=TINY_PNG)
+        elif "raw.githubusercontent.com/demo/repo/main/dead" in url:
+            gh_hits.append(url)
+            route.fulfill(status=404, body="missing")
+        else:
+            route.fallback()
+    page.route("https://testingcf.jsdelivr.net/**", gh_router)
+    page.route("https://gcore.jsdelivr.net/**", gh_router)
+    page.route("https://raw.githubusercontent.com/**", gh_router)
+
+    node3_fb = {
+        "nodeId": "n-3", "messageId": "m-3", "index": 3, "hash": "h3",
+        "role": "assistant", "name": "ImgTest", "modelName": "", "timestamp": "12:02",
+        "usageSummary": "", "isHidden": False, "isFavorite": False,
+        "selectIndex": 0, "swipeCount": 1, "translation": "", "isEditLocked": False,
+        "blocks": [
+            {"type": "text", "isHtmlPanel": True, "hasScript": False, "html": '<img id="shadow-ok" src="https://testingcf.jsdelivr.net/gh/demo/repo@main/ok_shadow.png" onerror="this.remove()">'},
+            {"type": "text", "isHtmlPanel": True, "hasScript": True, "html": (
+                '<img id="frame-ok" src="https://gcore.jsdelivr.net/gh/demo/repo@main/ok_frame.png" onerror="this.remove()">'
+                '<img id="frame-dead" src="https://gcore.jsdelivr.net/gh/demo/repo@main/dead.png" onerror="this.dataset.cardFallback=\'1\'">'
+                '<script>window.__swapImg = () => { const im = document.getElementById("frame-ok"); im.src = "https://testingcf.jsdelivr.net/gh/demo/repo@main/second.png"; };</script>'
+            )},
+        ],
+    }
+    page.evaluate("(p) => window.__rikkaChatStreamSync(p)", {**payload1, "nodes": [node0, node1, node2c, node3_fb], "loading": False})
+    page.wait_for_timeout(500)
+    fb_check = page.evaluate("""() => {
+        const sh = document.querySelector('.mes[data-node-id="n-3"] .rikka-shadow-host')?.shadowRoot;
+        const shImg = sh ? sh.getElementById('shadow-ok') : null;
+        const fr = document.querySelector('.mes[data-node-id="n-3"] iframe')?.contentWindow?.document;
+        const fOk = fr ? fr.getElementById('frame-ok') : null;
+        const fDead = fr ? fr.getElementById('frame-dead') : null;
+        return {
+            shadowSrc: shImg ? shImg.src : '',
+            shadowLoaded: !!(shImg && shImg.complete && shImg.naturalWidth > 0),
+            frameSrc: fOk ? fOk.src : '',
+            frameLoaded: !!(fOk && fOk.complete && fOk.naturalWidth > 0),
+            deadPassedToCard: !!(fDead && fDead.dataset && fDead.dataset.cardFallback === '1'),
+        };
+    }""")
+    assert fb_check["shadowLoaded"] and "raw.githubusercontent.com/demo/repo/main/ok_shadow.png" in fb_check["shadowSrc"], f"Shadow DOM jsDelivr fallback failed: {fb_check}"
+    assert fb_check["frameLoaded"] and "raw.githubusercontent.com/demo/repo/main/ok_frame.png" in fb_check["frameSrc"], f"Iframe jsDelivr fallback failed: {fb_check}"
+    assert fb_check["deadPassedToCard"], f"Failed GitHub Raw did not fall through to card onerror: {fb_check}"
+
+    # Verify reused <img> element retries raw.githubusercontent.com for a second portrait URL
+    page.evaluate("() => document.querySelector('.mes[data-node-id=\"n-3\"] iframe').contentWindow.__swapImg()")
+    page.wait_for_timeout(350)
+    swap_check = page.evaluate("""() => {
+        const fOk = document.querySelector('.mes[data-node-id="n-3"] iframe')?.contentWindow?.document?.getElementById('frame-ok');
+        return { src: fOk ? fOk.src : '', loaded: !!(fOk && fOk.complete && fOk.naturalWidth > 0) };
+    }""")
+    assert swap_check["loaded"] and "raw.githubusercontent.com/demo/repo/main/second.png" in swap_check["src"], f"Reused img jsDelivr fallback failed: {swap_check}"
+
+    # Verify IME viewport shrink keeps chat pinned at bottom when user was near bottom
+    page.evaluate("() => { window.__rikkaChatStreamInsets(0, 0); window.__rikkaChatStreamScroll.toBottom(); }")
+    page.wait_for_timeout(120)
+    page.set_viewport_size({"width": 412, "height": 520})
+    page.wait_for_timeout(200)
+    ime_stick = page.evaluate("""() => {
+        const c = document.getElementById('chat');
+        return { scrollTop: c.scrollTop, maxScroll: Math.max(0, c.scrollHeight - c.clientHeight) };
+    }""")
+    assert ime_stick["maxScroll"] - ime_stick["scrollTop"] <= 8, f"Viewport shrink lost bottom pin: {ime_stick}"
+
     after = page.evaluate("""() => ({
         bootId: document.querySelector('iframe')?.contentWindow?.__bootId || '',
         panelCmds: window.__panelCmds,
@@ -326,8 +428,10 @@ def test_chat_stream(browser):
     assert any(c.get("kind") == "send_message" for c in after["panelCmds"])
     assert any(a.get("type") == "tool_approve" and a.get("toolCallId") == "tc_1" for a in after["actions"])
     assert any(a.get("type") == "suggestion" for a in after["actions"])
-    assert not page_errors and not console_errors
-    print(f"  OK: shadow=1 iframe_preserved=True autoClose=True userToggle=True anchor=+450 katex=1 cmds={len(after['panelCmds'])} actions={len(after['actions'])}")
+    # Ignore intentionally triggered 403/404 image fallback console errors from gh_router
+    unexpected_console_errors = [e for e in console_errors if "403" not in e and "404" not in e and "Failed to load resource" not in e]
+    assert not page_errors and not unexpected_console_errors, f"Unexpected errors: page={page_errors} console={unexpected_console_errors}"
+    print(f"  OK: shadow=1 iframe_preserved=True autoClose=True userToggle=True anchor=+450 insets=True unboxed_panel=True footer_pill=True gh_fallback={len(gh_hits)} ime_stick=True katex=1 cmds={len(after['panelCmds'])} actions={len(after['actions'])}")
 
 
 def test_panel_lite_anti_flicker(browser):

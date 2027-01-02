@@ -24,6 +24,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -463,8 +464,8 @@ fun SingleWebViewChatStream(
         }
     }
 
-    val topPadPx = with(density) { innerPadding.calculateTopPadding().toPx().toInt() }
-    val bottomPadPx = with(density) { innerPadding.calculateBottomPadding().toPx().toInt() }
+    val topPad = innerPadding.calculateTopPadding()
+    val bottomPad = innerPadding.calculateBottomPadding()
 
     LaunchedEffect(
         pageReady,
@@ -479,8 +480,6 @@ fun SingleWebViewChatStream(
         settings.displaySetting.showAssistantBubble,
         settings.displaySetting.enableAutoScroll,
         settings.displaySetting.autoCloseThinking,
-        topPadPx,
-        bottomPadPx,
         userName,
         assistantName,
         assistantAvatarUrl,
@@ -687,8 +686,8 @@ fun SingleWebViewChatStream(
                         put("surfaceUser", colorScheme.primaryContainer.copy(alpha = 0.72f).toCssHex())
                         put("surfaceElevated", colorScheme.surfaceContainerHighest.copy(alpha = 0.85f).toCssHex())
                         put("border", colorScheme.outlineVariant.copy(alpha = 0.45f).toCssHex())
-                        put("padTopPx", topPadPx)
-                        put("padBottomPx", bottomPadPx)
+                        put("padTopPx", 0)
+                        put("padBottomPx", 0)
                         put("fontScale", settings.displaySetting.fontSizeRatio.toDouble())
                         put("showAssistantBubble", settings.displaySetting.showAssistantBubble)
                         put("viewportHeightPx", viewportHeightPx)
@@ -742,7 +741,9 @@ fun SingleWebViewChatStream(
 
     androidx.compose.runtime.key(rendererEpoch) {
         AndroidView(
-            modifier = modifier.fillMaxSize(),
+            modifier = modifier
+                .fillMaxSize()
+                .padding(top = topPad, bottom = bottomPad),
             factory = { ctx ->
                 TavernRuntimeManager.ensureContext(ctx)
                 TavernRuntimeManager.ensureStarted(ctx)

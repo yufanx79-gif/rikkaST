@@ -8150,6 +8150,17 @@ function installPanelMode() {
                     try { t2.referrerPolicy = 'no-referrer'; } catch (_e) { /* noop */ }
                 }
                 if (origSrc && step < 5) {
+                    const ghMatch = curSrc.trim().match(/^https?:\/\/(?:cdn|gcore|fastly|testingcf|originfastly)\.jsdelivr\.net\/gh\/([^/]+)\/([^/@]+)@([^/]+)\/([^?#]+)(?:[?#].*)?$/i);
+                    if (ghMatch) {
+                        const ghRawUrl = 'https://raw.githubusercontent.com/' + ghMatch[1] + '/' + ghMatch[2] + '/' + ghMatch[3] + '/' + ghMatch[4].replace(/^\/+/, '');
+                        if (t2.dataset.rikkaGhTriedUrl !== ghRawUrl) {
+                            t2.dataset.rikkaGhTriedUrl = ghRawUrl;
+                            try { ev.stopImmediatePropagation(); } catch (_e) { /* noop */ }
+                            t2.src = ghRawUrl;
+                            setTimeout(report, 150);
+                            return;
+                        }
+                    }
                     let baseName = '';
                     try {
                         const cleanPath = decodeURIComponent(origSrc.split('?')[0].split('#')[0]);

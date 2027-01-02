@@ -900,6 +900,7 @@ fun ChatPage(
         else -> {
             ModalNavigationDrawer(
                 drawerState = drawerState,
+                gesturesEnabled = if (setting.displaySetting.enableSingleWebViewChatStream) drawerState.isOpen else true,
                 drawerContent = {
                     ChatDrawerContent(
                         navController = navController,
@@ -1277,7 +1278,7 @@ private fun ChatPageContent(
                     settings = setting,
                     conversation = conversation,
                     hazeState = hazeState,
-                    showCapsuleBackground = listScrolledUnderTopBar,
+                    showCapsuleBackground = listScrolledUnderTopBar || setting.displaySetting.enableSingleWebViewChatStream,
                     isMemoryCritical = isMemoryCritical,
                     bigScreen = bigScreen,
                     drawerState = drawerState,
@@ -2159,6 +2160,20 @@ private fun TopBar(
     TopAppBar(
         title = {
             val editTitleWarning = stringResource(R.string.chat_page_edit_title_warning)
+            val route3Active = settings.displaySetting.enableSingleWebViewChatStream
+            val titlePillColor = if (route3Active) {
+                MaterialTheme.colorScheme.surfaceContainerLow.copy(alpha = 0.88f)
+            } else {
+                Color.Transparent
+            }
+            val titlePillBorder = if (route3Active) {
+                androidx.compose.foundation.BorderStroke(
+                    1.dp,
+                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                )
+            } else {
+                null
+            }
             Surface(
                 onClick = {
                     if (conversation.messageNodes.isNotEmpty()) {
@@ -2167,9 +2182,17 @@ private fun TopBar(
                         toaster.show(editTitleWarning, type = ToastType.Warning)
                     }
                 },
-                color = Color.Transparent,
+                shape = RoundedCornerShape(18.dp),
+                border = titlePillBorder,
+                color = titlePillColor,
             ) {
-                Column {
+                Column(
+                    modifier = if (route3Active) {
+                        Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                    } else {
+                        Modifier
+                    },
+                ) {
                     val assistant = settings.getCurrentAssistant()
                     val model = settings.getCurrentChatModel()
                     val provider = model?.findProvider(providers = settings.providers, checkOverwrite = false)

@@ -207,6 +207,34 @@
     });
   }
 
+  function jsDelivrToGitHubRawFallback(url) {
+    const s = String(url || '').trim();
+    const m = s.match(/^https?:\/\/(?:cdn|gcore|fastly|testingcf|originfastly)\.jsdelivr\.net\/gh\/([^/]+)\/([^/@]+)@([^/]+)\/([^?#]+)(?:[?#].*)?$/i);
+    if (!m) return null;
+    return 'https://raw.githubusercontent.com/' + m[1] + '/' + m[2] + '/' + m[3] + '/' + m[4].replace(/^\/+/, '');
+  }
+
+  function installJsDelivrImgFallback(win) {
+    if (!win || win.__rikkaGhImgFallbackInstalled) return;
+    win.__rikkaGhImgFallbackInstalled = true;
+    win.addEventListener('error', (ev) => {
+      try {
+        const img = ev && ev.target;
+        if (!img || img === win || img.tagName !== 'IMG') return;
+        const curSrc = String(img.getAttribute('src') || img.src || '');
+        const rawUrl = jsDelivrToGitHubRawFallback(curSrc);
+        if (!rawUrl || img.dataset.rikkaGhTriedUrl === rawUrl) return;
+        img.dataset.rikkaGhTriedUrl = rawUrl;
+        if (!img.referrerPolicy || img.referrerPolicy !== 'no-referrer') {
+          try { img.referrerPolicy = 'no-referrer'; } catch (_) {}
+        }
+        try { ev.stopImmediatePropagation(); } catch (_) {}
+        img.src = rawUrl;
+      } catch (_) {}
+    }, true);
+  }
+  installJsDelivrImgFallback(window);
+
   function convertPanelVh(content) {
     if (typeof content !== 'string' || content.indexOf('vh') < 0) return content;
     const toVar = (value) => String(value).replace(/(\d+(?:\.\d+)?)d?vh\b/gi, (match, num) => {
@@ -581,6 +609,23 @@
   if (!window.toastr) {
     window.toastr = { info: function(){}, success: function(){}, warning: function(){}, error: function(){}, clear: function(){}, remove: function(){} };
   }
+  window.addEventListener('error', function(ev) {
+    try {
+      var img = ev && ev.target;
+      if (!img || img === window || img.tagName !== 'IMG') return;
+      var curSrc = String(img.getAttribute('src') || img.src || '');
+      var m = curSrc.trim().match(/^https?:\\/\\/(?:cdn|gcore|fastly|testingcf|originfastly)\\.jsdelivr\\.net\\/gh\\/([^/]+)\\/([^/@]+)@([^/]+)\\/([^?#]+)(?:[?#].*)?$/i);
+      if (!m) return;
+      var rawUrl = 'https://raw.githubusercontent.com/' + m[1] + '/' + m[2] + '/' + m[3] + '/' + m[4].replace(/^\\/+/, '');
+      if (img.dataset && img.dataset.rikkaGhTriedUrl === rawUrl) return;
+      if (img.dataset) img.dataset.rikkaGhTriedUrl = rawUrl;
+      if (!img.referrerPolicy || img.referrerPolicy !== 'no-referrer') {
+        try { img.referrerPolicy = 'no-referrer'; } catch(_) {}
+      }
+      try { ev.stopImmediatePropagation(); } catch(_) {}
+      img.src = rawUrl;
+    } catch(_) {}
+  }, true);
   var EVENTS = (host && host.events) || {
     APP_READY: 'app_ready',
     CHAT_CHANGED: 'chat_id_changed',
@@ -1014,7 +1059,7 @@ img { max-width: 100%; height: auto; }
     }
     if (blk.type === 'text') {
       const textWrap = document.createElement('div');
-      textWrap.className = 'mes_text';
+      textWrap.className = blk.isHtmlPanel ? 'mes_text is-html-panel' : 'mes_text';
       if (blk.isHtmlPanel) {
         if (blk.hasScript) {
           const frameId = `${node.nodeId}_${bIdx}`;
@@ -1031,6 +1076,7 @@ img { max-width: 100%; height: auto; }
         const host = document.createElement('div');
         host.className = 'rikka-shadow-host';
         const shadow = host.attachShadow({ mode: 'open' });
+        installJsDelivrImgFallback(shadow);
         const st = document.createElement('style');
         st.textContent = ':host{display:block;color:var(--rikka-fg);overflow-wrap:anywhere;contain:layout style;}img{max-width:100%;height:auto;}';
         shadow.appendChild(st);
@@ -1285,8 +1331,10 @@ img { max-width: 100%; height: auto; }
     }
 
     // Update attributes & classes
+    const hasHtmlPanel = contentBlocks.some((b) => b.type === 'text' && b.isHtmlPanel);
     entry.el.classList.toggle('last_mes', isLast);
     entry.el.classList.toggle('no-assistant-bubble', node.role === 'assistant' && !state.showAssistantBubble);
+    entry.bodyEl.classList.toggle('has-html-panel', hasHtmlPanel);
     entry.el.setAttribute('mesid', String(node.index));
     entry.el.setAttribute('data-node-id', node.nodeId);
     entry.el.setAttribute('ch_name', node.name || '');
@@ -1564,11 +1612,26 @@ img { max-width: 100%; height: auto; }
     return false;
   };
 
+  window.__rikkaChatStreamInsets = function(topPx, bottomPx) {
+    const root = document.documentElement.style;
+    if (typeof topPx === 'number' && isFinite(topPx)) root.setProperty('--rikka-pad-top', Math.max(0, Math.round(topPx)) + 'px');
+    if (typeof bottomPx === 'number' && isFinite(bottomPx)) root.setProperty('--rikka-pad-bottom', Math.max(0, Math.round(bottomPx)) + 'px');
+    if (state.autoScroll && !userTouching && userNearBottom) {
+      requestAnimationFrame(() => {
+        if (!userTouching && userNearBottom) chatEl.scrollTop = chatEl.scrollHeight;
+      });
+    }
+  };
+
+  let lastClientHeight = chatEl.clientHeight || 0;
   function reportScrollState() {
     scrollRaf = 0;
     const maxScroll = Math.max(0, chatEl.scrollHeight - chatEl.clientHeight);
     const atBottom = (maxScroll - chatEl.scrollTop) <= 64;
-    userNearBottom = atBottom;
+    // Do not clear userNearBottom mid-resize when keyboard shrinks clientHeight before ResizeObserver pins scrollTop.
+    if (Math.abs((chatEl.clientHeight || 0) - lastClientHeight) <= 1) {
+      userNearBottom = atBottom;
+    }
     const canBack = chatEl.scrollTop > 8;
     const canFwd = (maxScroll - chatEl.scrollTop) > 8;
     try {
@@ -1577,6 +1640,20 @@ img { max-width: 100%; height: auto; }
       }
     } catch (_) {}
   }
+
+  function handleViewportResize() {
+    const nextH = chatEl.clientHeight || 0;
+    const shrank = nextH < lastClientHeight - 1;
+    lastClientHeight = nextH;
+    if (shrank && state.autoScroll && !userTouching && userNearBottom) {
+      chatEl.scrollTop = chatEl.scrollHeight;
+    }
+    reportScrollState();
+  }
+  if (typeof ResizeObserver === 'function') {
+    try { new ResizeObserver(handleViewportResize).observe(chatEl); } catch (_) {}
+  }
+  window.addEventListener('resize', handleViewportResize, { passive: true });
 
   chatEl.addEventListener('scroll', () => {
     if (!scrollRaf) scrollRaf = requestAnimationFrame(reportScrollState);

@@ -18,8 +18,8 @@
   --rikka-on-primary: #ffffff;
   --rikka-error: #b3261e;
   --rikka-error-bg: rgba(179, 38, 30, 0.1);
-  --rikka-pad-top: 72px;
-  --rikka-pad-bottom: 112px;
+  --rikka-pad-top: 0px;
+  --rikka-pad-bottom: 0px;
   --rikka-font-scale: 1;
   --rikka-panel-vh: 720px;
   --rikka-show-assistant-bubble: 1;
@@ -76,7 +76,7 @@ html, body {
   -webkit-overflow-scrolling: touch;
   overflow-anchor: auto;
   touch-action: pan-y;
-  padding: calc(var(--rikka-pad-top) + 12px) 14px calc(var(--rikka-pad-bottom) + 20px) 14px;
+  padding: calc(var(--rikka-pad-top) + 8px) 12px calc(var(--rikka-pad-bottom) + 12px) 12px;
 }
 
 #chat[data-rikka-bootstrapping="true"] {
@@ -149,11 +149,15 @@ html, body {
 }
 
 .ch_name {
-  display: flex;
+  display: inline-flex;
   align-items: baseline;
   gap: 6px;
   min-width: 0;
-  flex: 1;
+  max-width: calc(100% - 36px);
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--rikka-surface-elevated);
+  border: 1px solid var(--rikka-border);
 }
 
 .mes[is_user="true"] .ch_name {
@@ -202,7 +206,21 @@ html, body {
   border: 1px solid var(--rikka-border);
 }
 
-.mes[is_assistant="true"].no-assistant-bubble .mes_block {
+.mes[is_assistant="true"].no-assistant-bubble .mes_block,
+.mes[is_assistant="true"] .mes_block.has-html-panel {
+  background: transparent;
+  border-color: transparent;
+  padding: 0;
+}
+
+.mes[is_assistant="true"] .mes_block.has-html-panel .mes_text:not(.is-html-panel) {
+  border-radius: 14px;
+  padding: 10px 13px;
+  background: var(--rikka-surface);
+  border: 1px solid var(--rikka-border);
+}
+
+.mes[is_assistant="true"].no-assistant-bubble .mes_block.has-html-panel .mes_text:not(.is-html-panel) {
   background: transparent;
   border-color: transparent;
   padding: 2px 0;
@@ -507,40 +525,50 @@ iframe.rikka-panel-frame[data-rikka-pending-frame="1"] {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
-  min-height: 26px;
+  min-height: 28px;
+  padding: 3px 8px;
+  border-radius: 14px;
+  background: var(--rikka-surface-elevated);
+  border: 1px solid var(--rikka-border);
 }
 .mes[is_user="true"] .mes_footer {
   flex-direction: row-reverse;
+  align-self: flex-end;
+  width: fit-content;
+  max-width: 100%;
 }
 .mes_buttons {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
   flex-wrap: wrap;
 }
 .mes_btn {
   appearance: none;
   border: 0;
   background: transparent;
-  color: var(--rikka-muted);
-  font-size: 12px;
-  padding: 4px 7px;
+  color: var(--rikka-fg);
+  opacity: 0.82;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 3px 6px;
   border-radius: 8px;
   cursor: pointer;
   line-height: 1.2;
 }
 .mes_btn:active {
   background: var(--rikka-surface);
-  color: var(--rikka-fg);
+  opacity: 1;
 }
 .mes_meta {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   font-size: 11px;
-  color: var(--rikka-muted);
+  color: var(--rikka-fg);
+  opacity: 0.72;
 }
 .swipeRightBlock {
   display: inline-flex;
@@ -548,10 +576,10 @@ iframe.rikka-panel-frame[data-rikka-pending-frame="1"] {
   gap: 2px;
   border-radius: 999px;
   border: 1px solid var(--rikka-border);
-  background: var(--rikka-surface-elevated);
+  background: var(--rikka-surface);
   padding: 1px 4px;
   font-size: 11px;
-  color: var(--rikka-muted);
+  color: var(--rikka-fg);
 }
 .swipe_btn {
   appearance: none;

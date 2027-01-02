@@ -1179,15 +1179,14 @@ class ChatService(
                 // The ordinary autoplay collector must not read a late voice reply again.
                 if (queued.reply == null) _generationDoneFlow.emit(conversationId)
             } catch (e: Exception) {
-                TavernRuntimeManager.appendLog(
-                    "error",
-                    "[send-stage] abort step=$currentStep error=${e.javaClass.simpleName}:${e.message} conv=$conversationId",
-                )
                 session.isExecutingSendTurn = false
                 if (!userMessagePersisted) queued.persisted?.complete(false)
                 queued.reply?.completeExceptionally(e)
-                e.printStackTrace()
                 if (e is CancellationException) {
+                    TavernRuntimeManager.appendLog(
+                        "info",
+                        "[send-stage] cancelled step=$currentStep reason=${e.message} conv=$conversationId",
+                    )
                     TavernRuntimeManager.recordSendDiagnostic(
                         stage = TavernRuntimeManager.SendDiagnosticStage.STAGE_7_GENERATION_FINISHED,
                         conversationId = conversationId.toString(),
@@ -1195,6 +1194,11 @@ class ChatService(
                     )
                     throw e
                 }
+                TavernRuntimeManager.appendLog(
+                    "error",
+                    "[send-stage] abort step=$currentStep error=${e.javaClass.simpleName}:${e.message} conv=$conversationId",
+                )
+                e.printStackTrace()
                 session.messageQueue.pause()
                 TavernRuntimeManager.recordSendDiagnostic(
                     stage = TavernRuntimeManager.SendDiagnosticStage.STAGE_7_GENERATION_FINISHED,

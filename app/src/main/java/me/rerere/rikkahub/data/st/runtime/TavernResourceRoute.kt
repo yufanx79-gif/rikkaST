@@ -275,14 +275,47 @@ object TavernResourceRoute {
         return CachedResource(file, mime)
     }
 
+    /**
+     * Generic CDN fallback: when *.jsdelivr.net/gh/<owner>/<repo>@<ref>/<path> fails (e.g. HTTP 403),
+     * derive https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>.
+     * Returns null for non-jsDelivr URLs or URLs missing @<ref>.
+     */
+    internal fun jsDelivrToGitHubRawFallback(url: String): String? {
+        val m = JSDELIVR_GH_PATTERN.matchEntire(url.trim()) ?: return null
+        val owner = m.groupValues[1]
+        val repo = m.groupValues[2]
+        val ref = m.groupValues[3]
+        val path = m.groupValues[4].trimStart('/')
+        if (owner.isEmpty() || repo.isEmpty() || ref.isEmpty() || path.isEmpty()) return null
+        return "https://raw.githubusercontent.com/$owner/$repo/$ref/$path"
+    }
+
+    private val JSDELIVR_GH_PATTERN = Regex(
+        """^https?://(?:cdn|gcore|fastly|testingcf|originfastly)\.jsdelivr\.net/gh/([^/]+)/([^/@]+)@([^/]+)/([^?#]+)(?:[?#].*)?$""",
+        RegexOption.IGNORE_CASE,
+    )
+
     private suspend fun fetchToCache(context: Context, url: String): CachedResource? {
         val key = cacheKey(url)
         val deferred = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
                 readCache(context, url) ?: run {
-                    // 同时最多 3 个外链下载，避免 20 图面板把 20 份 byte[] 同时塞进内存。
-                    val result = downloadSemaphore.withPermit { fetchRacing(context, url) }
-                        ?: return@async null
+                    // 同时最多 2 个外链下载，避免 20 图面板把多份 byte[] 同时塞进内存。
+                    val result = downloadSemaphore.withPermit {
+                        fetchRacing(context, url) ?: run {
+                            val fallbackUrl = jsDelivrToGitHubRawFallback(url) ?: return@withPermit null
+                            TavernRuntimeManager.appendLog(
+                                "info",
+                                "[net] jsDelivr failed, retrying GitHub Raw fallback url=${fallbackUrl.take(120)}",
+                            )
+                            fetchRacing(context, fallbackUrl)?.also {
+                                TavernRuntimeManager.appendLog(
+                                    "info",
+                                    "[net] jsDelivr->GitHub Raw fallback OK bytes=${it.bytes.size} url=${url.substringBefore('?').take(120)}",
+                                )
+                            }
+                        }
+                    } ?: return@async null
                     writeCache(context, url, result)
                 }
             } catch (e: Exception) {

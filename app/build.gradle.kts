@@ -57,7 +57,7 @@ android {
         applicationId = "me.rerere.rikkahub.st"  // 独立包名：可与官方 RikkaHub 共存，互不覆盖（debug 变体自动加 .debug 后缀）
         minSdk = 26
         targetSdk = 37
-        versionCode = 247 // 2.5.17：立绘/背景通用修复 + 第0楼重生成 + 路线③全面重做(TavernHelper/折叠竞态/轴向锁/锚定) + Luker标量防护 + RikkaHub Tier-1精选移植
+        versionCode = 248 // 2.5.17-r2：修复反馈视频8项根因(IME风暴/顶底栏遮挡/抽屉误滑/jsDelivr403回退GitHubRaw/双框去重/底栏胶囊/WI正则预筛/取消日志)
         versionName = "2.5.17"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
