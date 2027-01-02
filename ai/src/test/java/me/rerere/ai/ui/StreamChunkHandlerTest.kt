@@ -175,4 +175,14 @@ class StreamChunkHandlerTest {
         assertEquals("raw", tool.metadata?.get("call")?.jsonPrimitive?.content)
         assertEquals("raw", tool.metadata?.get("result")?.jsonPrimitive?.content)
     }
+
+    @Test
+    fun `empty history creates assistant message for floor zero regeneration`() {
+        val handler = StreamChunkHandler(model)
+        val result = handler.handle(emptyList(), StreamChunk.TextDelta("open-1", "Opening scene."))
+        assertEquals(1, result.size)
+        assertEquals(MessageRole.ASSISTANT, result.single().role)
+        assertEquals("Opening scene.", result.single().toText())
+        assertEquals(model.id, result.single().modelId)
+    }
 }
