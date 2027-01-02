@@ -255,12 +255,66 @@ def test_chat_stream(browser):
     page.locator(".chat_suggestion_chip").first.click()
     page.wait_for_timeout(100)
 
-    node2 = {**node0, "nodeId": "n-2", "messageId": "m-2", "index": 2, "hash": "h2a", "role": "assistant", "blocks": [{"type": "text", "isHtmlPanel": False, "hasScript": False, "raw": "流式输出中..."}]}
+    node2 = {**node0, "nodeId": "n-2", "messageId": "m-2", "index": 2, "hash": "h2a", "role": "assistant", "blocks": [
+        {"type": "reasoning", "id": "n-2:r0", "title": "思考过程", "text": "流式思考中", "finished": False, "durationSec": 0.0, "open": True},
+        {"type": "text", "isHtmlPanel": False, "hasScript": False, "raw": "流式输出中..."},
+    ]}
     page.evaluate("(p) => window.__rikkaChatStreamSync(p)", {**payload1, "nodes": [node0, node1, node2], "loading": True, "suggestions": []})
     page.wait_for_timeout(120)
-    node2b = {**node2, "hash": "h2b", "blocks": [{"type": "text", "isHtmlPanel": False, "hasScript": False, "raw": "流式输出完成。"}]}
+    node2b = {**node2, "hash": "h2b", "blocks": [
+        {"type": "reasoning", "id": "n-2:r0", "title": "思考过程", "text": "思考完成", "finished": True, "durationSec": 1.2, "open": False},
+        {"type": "text", "isHtmlPanel": False, "hasScript": False, "raw": "流式输出完成。"},
+    ]}
     page.evaluate("(p) => window.__rikkaChatStreamSync(p)", {**payload1, "nodes": [node0, node1, node2b], "loading": False})
+    page.wait_for_timeout(150)
+
+    # Verify autoCloseThinking collapses reasoning when user never clicked (guards async <details> toggle race)
+    r2_auto_closed = page.evaluate("""() => {
+        const d = document.querySelector('details[data-reasoning-key="n-2:r0"]');
+        return !!d && d.open === false;
+    }""")
+    assert r2_auto_closed, "Reasoning autoCloseThinking failed (async toggle race)"
+
+    # Verify explicit user click persists across subsequent updates
+    page.locator('details[data-reasoning-key="n-2:r0"] summary').click()
+    page.wait_for_timeout(100)
+    node2c = {**node2b, "hash": "h2c", "blocks": [
+        {"type": "reasoning", "id": "n-2:r0", "title": "思考过程", "text": "思考完成(更新)", "finished": True, "durationSec": 1.3, "open": False},
+        {"type": "text", "isHtmlPanel": False, "hasScript": False, "raw": "流式输出完成。"},
+    ]}
+    page.evaluate("(p) => window.__rikkaChatStreamSync(p)", {**payload1, "nodes": [node0, node1, node2c], "loading": False})
     page.wait_for_timeout(120)
+    r2_user_kept_open = page.evaluate("""() => {
+        const d = document.querySelector('details[data-reasoning-key="n-2:r0"]');
+        return !!d && d.open === true;
+    }""")
+    assert r2_user_kept_open, "User reasoning toggle was overwritten by streaming update"
+
+    # Verify parent SillyTavern/TavernHelper globals & JS scroll anchor compensation on iframe resize
+    compat_and_anchor = page.evaluate("""() => {
+        const hasParentGlobals = !!(window.SillyTavern && window.SillyTavern.getContext && window.TavernHelper && window.tavern_events);
+        const chat = document.getElementById('chat');
+        const iframe = document.querySelector('iframe');
+        const mes0 = document.querySelector('.mes[data-node-id="n-0"]');
+        const mes2 = document.querySelector('.mes[data-node-id="n-2"]');
+        chat.style.overflowAnchor = 'none';
+        if (mes0) mes0.style.minHeight = '600px';
+        if (iframe) iframe.style.height = '200px';
+        if (mes2) mes2.style.minHeight = '1400px';
+        chat.scrollTop = (mes2 ? mes2.offsetTop + 100 : 1500);
+        return new Promise((resolve) => {
+            requestAnimationFrame(() => {
+                const beforeTop = chat.scrollTop;
+                const fid = iframe ? iframe.getAttribute('data-frame-id') : '';
+                window.postMessage({ type: 'rikka-frame-height', id: fid, h: 650 }, '*');
+                setTimeout(() => {
+                    resolve({ hasParentGlobals, delta: Math.round(chat.scrollTop - beforeTop), beforeTop, maxScroll: chat.scrollHeight - chat.clientHeight });
+                }, 80);
+            });
+        });
+    }""")
+    assert compat_and_anchor["hasParentGlobals"], "Missing host-level SillyTavern/TavernHelper/tavern_events"
+    assert abs(compat_and_anchor["delta"] - 450) <= 2, f"Scroll anchor failed on iframe resize: {compat_and_anchor}"
 
     after = page.evaluate("""() => ({
         bootId: document.querySelector('iframe')?.contentWindow?.__bootId || '',
@@ -273,7 +327,7 @@ def test_chat_stream(browser):
     assert any(a.get("type") == "tool_approve" and a.get("toolCallId") == "tc_1" for a in after["actions"])
     assert any(a.get("type") == "suggestion" for a in after["actions"])
     assert not page_errors and not console_errors
-    print(f"  OK: shadow=1 iframe_preserved=True katex=1 cmds={len(after['panelCmds'])} actions={len(after['actions'])}")
+    print(f"  OK: shadow=1 iframe_preserved=True autoClose=True userToggle=True anchor=+450 katex=1 cmds={len(after['panelCmds'])} actions={len(after['actions'])}")
 
 
 def test_panel_lite_anti_flicker(browser):

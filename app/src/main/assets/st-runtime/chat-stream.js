@@ -241,6 +241,8 @@
   }
 
   function captureScrollAnchor() {
+    const maxScroll = Math.max(0, chatEl.scrollHeight - chatEl.clientHeight);
+    const atBottomNow = (maxScroll - chatEl.scrollTop) <= 64;
     const items = chatEl.querySelectorAll('.mes');
     const chatRect = chatEl.getBoundingClientRect();
     for (let i = 0; i < items.length; i++) {
@@ -250,11 +252,11 @@
         return {
           nodeId: el.getAttribute('data-node-id'),
           offset: r.top - chatRect.top,
-          atBottom: userNearBottom,
+          atBottom: atBottomNow,
         };
       }
     }
-    return { nodeId: null, offset: 0, atBottom: userNearBottom };
+    return { nodeId: null, offset: 0, atBottom: atBottomNow };
   }
 
   function restoreScrollAnchor(anchor) {
@@ -264,7 +266,10 @@
       return;
     }
     if (!anchor.nodeId) return;
-    const el = chatEl.querySelector(`.mes[data-node-id="${anchor.nodeId}"]`);
+    const selId = (window.CSS && typeof CSS.escape === 'function')
+      ? CSS.escape(anchor.nodeId)
+      : String(anchor.nodeId).replace(/["\\]/g, '\\$&');
+    const el = chatEl.querySelector(`.mes[data-node-id="${selId}"]`);
     if (!el) return;
     const chatRect = chatEl.getBoundingClientRect();
     const curOffset = el.getBoundingClientRect().top - chatRect.top;
@@ -459,6 +464,97 @@
       return '';
     },
   };
+
+  // Expose host-level SillyTavern / TavernHelper / tavern_events so cards calling window.parent.SillyTavern work in Route 3.
+  (function exposeParentCompatGlobals(host) {
+    function parseHostRange(range, total) {
+      if (range === undefined || range === null || range === '') return [0, Math.max(-1, total - 1)];
+      if (typeof range === 'number') {
+        const idx = range < 0 ? total + range : range;
+        return [idx, idx];
+      }
+      const m = String(range).trim().match(/^(-?\d+)(?:\s*-\s*(-?\d+))?$/);
+      if (!m) return [0, Math.max(-1, total - 1)];
+      let a = parseInt(m[1], 10);
+      let b = m[2] !== undefined ? parseInt(m[2], 10) : a;
+      if (a < 0) a = total + a;
+      if (b < 0) b = total + b;
+      return [a, b];
+    }
+    const getLastMessageId = () => Math.max(0, host.getChatSnapshot().length - 1);
+    const getChatMessages = (range) => {
+      const chat = host.getChatSnapshot();
+      const [lo, hi] = parseHostRange(range, chat.length);
+      const out = [];
+      for (let i = Math.max(0, lo); i <= Math.min(chat.length - 1, hi); i++) {
+        const m = chat[i];
+        if (!m) continue;
+        out.push(Object.assign({ message_id: i, role: m.is_user ? 'user' : 'assistant', message: m.mes || m.message || '' }, m));
+      }
+      return out;
+    };
+    const setChatMessages = (updates) => Promise.resolve(host.updateChatMessages(updates));
+    const setChatMessage = (update, msgId) => setChatMessages([Object.assign({ message_id: msgId !== undefined ? msgId : getLastMessageId() }, update || {})]);
+    const createChatMessages = (msgs) => Promise.resolve(host.insertChatMessages(msgs));
+    const deleteChatMessages = (ids) => Promise.resolve(host.deleteChatMessages(ids));
+    const substitudeMacros = (text) => String(text == null ? '' : text)
+      .replace(/\{\{user\}\}/gi, host.getUserName())
+      .replace(/\{\{char\}\}/gi, host.getAssistantName());
+    const eventEmit = (name, ...args) => host.busEmit(name, ...args);
+    window.tavern_events = window.tavern_events || host.events;
+    window.TavernHelper = Object.assign(window.TavernHelper || {}, {
+      getTavernHelperVersion: () => '4.11.3-rikka-r3',
+      getTavernVersion: () => host.getVersion(),
+      getCurrentMessageId: getLastMessageId,
+      getLastMessageId,
+      getChatMessages,
+      setChatMessages,
+      setChatMessage,
+      createChatMessages,
+      deleteChatMessages,
+      getVariables: (opts) => host.getVariables(opts),
+      replaceVariables: (data, opts) => Promise.resolve(host.replaceVariables(data, opts)),
+      updateVariablesWith: (updater, opts) => {
+        const cur = host.getVariables(opts);
+        const next = typeof updater === 'function' ? (updater(cur) || cur) : cur;
+        return Promise.resolve(host.replaceVariables(next, opts));
+      },
+      getCurrentCharacterName: () => host.getAssistantName(),
+      getWorldNames: () => host.getWorldNames(),
+      getWorldbookNames: () => host.getWorldNames(),
+      triggerSlash: (cmd) => host.triggerSlash(cmd),
+      substitudeMacros,
+      eventOn: host.busOn,
+      eventOnce: host.busOnce,
+      eventRemoveListener: host.busOff,
+      eventEmit,
+      tavern_events: host.events,
+    });
+    window.SillyTavern = window.SillyTavern || {
+      getContext: () => {
+        const ch = host.getCharacter();
+        return {
+          messageId: getLastMessageId(),
+          chat: host.getChatSnapshot(),
+          name1: host.getUserName(),
+          name2: host.getAssistantName(),
+          characters: ch && ch.name ? [ch] : [],
+          characterId: 0,
+          executeSlashCommandsWithOptions: (c) => Promise.resolve({ pipe: host.triggerSlash(c) }),
+          executeSlashCommands: (c) => Promise.resolve({ pipe: host.triggerSlash(c) }),
+          substituteParams: substitudeMacros,
+          eventTypes: host.events,
+          eventSource: {
+            on: host.busOn,
+            once: host.busOnce,
+            removeListener: host.busOff,
+            emit: eventEmit,
+          },
+          saveChat: () => Promise.resolve(),
+        };
+      },
+    };
+  })(window.__rikkaRoute3HostApi);
 
   function buildIframeSrcDoc(frameId, msgIndex, rawHtml) {
     const bodyHtml = normalizePanelHtml(rawHtml);
@@ -733,7 +829,18 @@ img { max-width: 100%; height: auto; }
     const iframe = frameMap.get(d.id);
     if (!iframe) return;
     const h = Math.max(24, Math.min(Number(d.h) || 0, 24000));
-    if (h > 0) iframe.style.height = h + 'px';
+    if (h > 0 && iframe.style.height !== h + 'px') {
+      const maxScroll = Math.max(0, chatEl.scrollHeight - chatEl.clientHeight);
+      const nearBottomNow = (maxScroll - chatEl.scrollTop) <= 64;
+      const stickBottom = state.autoScroll && !userTouching && nearBottomNow;
+      const anchor = (!stickBottom && state.bootstrapped) ? captureScrollAnchor() : null;
+      iframe.style.height = h + 'px';
+      if (stickBottom) {
+        chatEl.scrollTop = chatEl.scrollHeight;
+      } else if (anchor) {
+        restoreScrollAnchor(anchor);
+      }
+    }
   });
 
   // Forward panelCommand ACKs from TavernRuntimeManager.broadcast to active iframes
@@ -845,6 +952,7 @@ img { max-width: 100%; height: auto; }
     const isLoading = blk.finished === false;
     d.setAttribute('data-loading', isLoading ? 'true' : 'false');
     const desiredOpen = reasoningOpenState.has(rKey) ? reasoningOpenState.get(rKey) : !!blk.open;
+    d._expectedOpen = desiredOpen;
     d.open = desiredOpen;
 
     const sum = document.createElement('summary');
@@ -857,6 +965,10 @@ img { max-width: 100%; height: auto; }
     updateReasoningBody(body, blk, isLoading);
 
     d.addEventListener('toggle', () => {
+      // Chromium dispatches `toggle` asynchronously after programmatic `d.open = ...`;
+      // ignore matching programmatic updates so autoCloseThinking still collapses on finish.
+      if (d.open === d._expectedOpen) return;
+      d._expectedOpen = d.open;
       reasoningOpenState.set(rKey, d.open);
       sum.setAttribute('aria-expanded', String(d.open));
     });
@@ -884,7 +996,9 @@ img { max-width: 100%; height: auto; }
     d.setAttribute('data-loading', isLoading ? 'true' : 'false');
     // Respect explicit user toggle choice; only apply default auto-close when user never toggled.
     if (!reasoningOpenState.has(rKey)) {
-      d.open = !!blk.open;
+      const nextOpen = !!blk.open;
+      d._expectedOpen = nextOpen;
+      d.open = nextOpen;
     }
     const label = d.querySelector('.mes_reasoning_label');
     if (label) label.textContent = buildReasoningLabel(blk);
@@ -1393,7 +1507,10 @@ img { max-width: 100%; height: auto; }
     const prevCount = state.nodes.length;
     const nextNodes = Array.isArray(payload.nodes) ? payload.nodes : [];
     state.nodes = nextNodes;
-    const shouldStick = state.autoScroll && !userTouching && (userNearBottom || prevCount === 0);
+    const maxScrollNow = Math.max(0, chatEl.scrollHeight - chatEl.clientHeight);
+    const nearBottomNow = (maxScrollNow - chatEl.scrollTop) <= 64;
+    const shouldStick = state.autoScroll && !userTouching && (nearBottomNow || prevCount === 0);
+    const anchor = (wasBoot && !shouldStick) ? captureScrollAnchor() : null;
     reconcileNodes(nextNodes);
     if (!wasBoot) {
       state.bootstrapped = true;
@@ -1403,6 +1520,8 @@ img { max-width: 100%; height: auto; }
       requestAnimationFrame(() => {
         if (!userTouching) chatEl.scrollTop = chatEl.scrollHeight;
       });
+    } else if (anchor) {
+      restoreScrollAnchor(anchor);
     }
     reportScrollState();
   };

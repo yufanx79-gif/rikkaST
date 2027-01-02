@@ -78,14 +78,14 @@ if [[ $# -ge 1 ]]; then
     ERRORS=$((ERRORS + 1))
   else
     CERT_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK")"
-    echo "$CERT_OUT" | grep -E "Verifies|Verified using v2|certificate DN|certificate SHA-256 digest"
-    if echo "$CERT_OUT" | grep -q "$EXPECTED_CERT_SHA256"; then
+    grep -E "Verifies|Verified using v2|certificate DN|certificate SHA-256 digest" <<<"$CERT_OUT"
+    if grep -q "$EXPECTED_CERT_SHA256" <<<"$CERT_OUT"; then
       echo "OK: matches official rikkaST cert SHA-256"
     else
       echo "FAIL: cert SHA-256 does NOT match official key ($EXPECTED_CERT_SHA256)"
       ERRORS=$((ERRORS + 1))
     fi
-    "$AAPT2" dump badging "$APK" | head -n 3
+    "$AAPT2" dump badging "$APK" | sed -n '1,3p'
     echo "SHA-256: $(sha256sum "$APK" | awk '{print $1}')"
     stat -c "Bytes: %s  Modified: %y" "$APK"
     python3 - "$APK" "$HEAD_FULL" <<'PY'

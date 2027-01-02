@@ -10,7 +10,7 @@ Default OUT_DIR: /var/tmp/local-m2
 Then build with:
     ./gradlew :app:testDebugUnitTest \
       --init-script scripts/offline-build.init.gradle \
-      -PlocalM2Dir=/var/tmp/local-m2 \
+      -DlocalM2Dir=/var/tmp/local-m2 \
       --offline --no-daemon
 """
 import json
